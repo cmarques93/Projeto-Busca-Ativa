@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, lazy, Suspense } from 'react';
 import {
   Settings,
   Users,
@@ -40,39 +40,116 @@ import {
   Phone,
   UserCheck,
   AlertCircle,
-  X
+  X,
+  FlaskConical,
+  Archive,
+  Copy,
+  Download,
+  Upload,
+  Bell,
+  Sliders,
+  Unlock,
+  RotateCcw
 } from 'lucide-react';
-import { SchoolClass, Student, UserAccount, UserRole, UserSession, School as SchoolType, SchoolModulesConfig, isModuleEnabled } from '../types';
-import { storageService, getRoleLabel, validateMasterPassword } from '../data/storageService';
+import {
+  AttendanceRecord,
+  GateRecord,
+  InterventionCase,
+  ParentAlert,
+  SchoolClass,
+  Student,
+  UserAccount,
+  UserRole,
+  UserSession,
+  School as SchoolType,
+  SchoolModulesConfig,
+  SchoolYearAccessProfile,
+  DEFAULT_ACADEMIC_YEAR,
+  getSchoolAcademicCycle,
+  isAcademicYearArchived,
+  isModuleEnabled,
+} from '../types';
+import { storageService, getRoleLabel } from '../data/storageService';
 import { DEFAULT_SCHOOL_ID } from '../data/fallbackData';
 import { firestoreService } from '../lib/firestoreService';
+import { MASTER_ADMIN_EMAIL } from '../lib/firebase';
 import {
   carregarOcorrenciasSeguro,
   salvarConfigOcorrenciasSeguro,
   carregarTabletsSeguro,
-  salvarReservaTabletsSeguro,
   lerCacheOcorrencias,
-  lerCacheTablets
+  lerCacheTablets,
+  salvarCacheOcorrencias,
 } from '../lib/sheetsSyncService';
 import {
   GRADE_HORARIOS_PADRAO,
-  HorarioAula,
   OcorrenciasDatabase
-} from './OcorrenciasManager';
+} from '../data/ocorrenciasDefaults';
 import {
   verificarStatusIA
 } from '../lib/geminiClient';
 import ocorrenciasBaseline from '../data/ocorrenciasBaseline.json';
-import tabletsBaseline from '../data/tabletsBaseline.json';
-import { CurriculumCalendarModule } from './CurriculumCalendarModule';
+import { ModuleHeaderShell, ModuleSubTabs, ModuleTabItem } from './ModuleLayout';
+import { InfoTooltip } from './InfoTooltip';
+import type { MainModuleType } from './Header';
+
+import { planningFirestoreService } from '../lib/planningFirestoreService';
+import type { PrioritizedCurriculumEntry } from '../types';
+
+const ClassesManager = lazy(() =>
+  import('./ClassesManager').then(m => ({ default: m.ClassesManager }))
+);
+const EquipmentInventoryManager = lazy(() =>
+  import('./EquipmentInventoryManager').then(m => ({ default: m.EquipmentInventoryManager }))
+);
+const PrioritizedCurriculumManager = lazy(() =>
+  import('./PrioritizedCurriculumManager').then(m => ({ default: m.PrioritizedCurriculumManager }))
+);
+const LgpdAuditTab = lazy(() =>
+  import('./LgpdAuditTab').then(m => ({ default: m.LgpdAuditTab }))
+);
+const MasterControlTower = lazy(() =>
+  import('./MasterControlTower').then(m => ({ default: m.MasterControlTower }))
+);
+const AnnualSnapshotPanel = lazy(() =>
+  import('./AnnualSnapshotPanel').then(m => ({ default: m.AnnualSnapshotPanel }))
+);
+const YearTransitionTab = lazy(() =>
+  import('./YearTransitionTab').then(m => ({ default: m.YearTransitionTab }))
+);
+const SchoolScheduleConfigTab = lazy(() =>
+  import('./SchoolScheduleConfigTab').then(m => ({ default: m.SchoolScheduleConfigTab }))
+);
+const SchoolCalendarPanel = lazy(() =>
+  import('./SchoolCalendarPanel').then(m => ({ default: m.SchoolCalendarPanel }))
+);
+import {
+  provisionNewSchoolWithOnboarding,
+  releaseAcademicYear2027,
+} from '../lib/masterGovernanceService';
+import { matchesAcademicYear } from '../lib/academicYearState';
+import { registrarAuditoria } from '../lib/auditService';
+import { isDemoModeActive } from '../lib/demoSimulationStore';
+import {
+  DEFAULT_AREA_OPTIONS,
+  autoLinkTeacherToPendingDemands,
+  getAllCatalogDisciplines,
+} from '../utils/timetableEngine';
+import { MasterSchoolCriteriaModal } from './MasterSchoolCriteriaModal';
 
 export type SystemConfigSubTab =
+  | 'hub'
   | 'escolas'
+  | 'virada_2027'
+  | 'horarios_escola'
+  | 'calendario_letivo'
+  | 'curriculo_priorizado'
   | 'busca_ativa'
   | 'ocorrencias'
   | 'tablets'
   | 'usuarios'
-  | 'integracoes';
+  | 'integracoes'
+  | 'auditoria_lgpd';
 
 interface SystemConfigManagerProps {
   currentUser: UserSession;
@@ -80,13 +157,28 @@ interface SystemConfigManagerProps {
   students: Student[];
   currentSchool?: SchoolType;
   schools?: SchoolType[];
+  activeAcademicYear?: number;
   onSelectSchool?: (schoolId: string) => void;
+  onChangeAcademicYear?: (year: number) => void;
+  onNavigateToModule?: (module: MainModuleType, targetYear?: number) => void;
+  onSchoolUpdated?: (school: SchoolType) => void;
   onOpenSchoolOperationalPanel?: () => void;
   onRefresh: () => void;
+  onOpenStudentDetail?: (id: string) => void;
   onOpenStudentRegistration: () => void;
   onOpenWhatsAppIntegration: () => void;
   onOpenResetAllModal?: () => void;
+  onOpenCalendarModule?: () => void;
   onOpenFirebaseStatus?: () => void;
+  onStartDemoSimulation?: () => void;
+  onExportOfflineBackup?: () => void;
+  onOpenRestoreBackup?: () => void;
+  onOpenNotifications?: () => void;
+  notificationCount?: number;
+  urgentNotificationCount?: number;
+  isDemoMode?: boolean;
+  resetToHubKey?: number;
+  initialSubTab?: SystemConfigSubTab;
 }
 
 export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
@@ -95,19 +187,46 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   students,
   currentSchool,
   schools: propSchools,
+  activeAcademicYear = DEFAULT_ACADEMIC_YEAR,
   onSelectSchool,
+  onChangeAcademicYear,
+  onNavigateToModule,
+  onSchoolUpdated,
   onOpenSchoolOperationalPanel,
   onRefresh,
+  onOpenStudentDetail,
   onOpenStudentRegistration,
   onOpenWhatsAppIntegration,
   onOpenResetAllModal,
+  onOpenCalendarModule,
   onOpenFirebaseStatus,
+  onStartDemoSimulation,
+  onExportOfflineBackup,
+  onOpenRestoreBackup,
+  onOpenNotifications,
+  notificationCount = 0,
+  urgentNotificationCount = 0,
+  isDemoMode = false,
+  resetToHubKey,
+  initialSubTab,
 }) => {
   const isUniversalMaster = currentUser.role === 'super_admin' || (currentUser as any).isUniversal === true;
+  const canManageYearTurnaround =
+    isUniversalMaster || currentUser.role === 'admin_escola' || currentUser.role === 'admin';
 
-  const [activeSubTab, setActiveSubTab] = useState<SystemConfigSubTab>(() =>
-    isUniversalMaster ? 'escolas' : 'busca_ativa'
-  );
+  const [activeSubTab, setActiveSubTab] = useState<SystemConfigSubTab>(initialSubTab || 'hub');
+  const prevResetKeyRef = useRef(resetToHubKey);
+  useEffect(() => {
+    if (resetToHubKey !== prevResetKeyRef.current) {
+      prevResetKeyRef.current = resetToHubKey;
+      setActiveSubTab('hub');
+    }
+  }, [resetToHubKey]);
+  useEffect(() => {
+    if (initialSubTab) {
+      setActiveSubTab(initialSubTab);
+    }
+  }, [initialSubTab]);
   const [mensagem, setMensagem] = useState<{ texto: string; tipo: 'sucesso' | 'erro' | '' }>({
     texto: '',
     tipo: '',
@@ -130,6 +249,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
 
   const [isSchoolModalOpen, setIsSchoolModalOpen] = useState(false);
   const [editingSchool, setEditingSchool] = useState<SchoolType | null>(null);
+  const [criteriaModalSchool, setCriteriaModalSchool] = useState<SchoolType | null>(null);
   const [schoolToDelete, setSchoolToDelete] = useState<SchoolType | null>(null);
   const [isSavingSchool, setIsSavingSchool] = useState(false);
 
@@ -141,6 +261,17 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   const [schoolFormPhone, setSchoolFormPhone] = useState('');
   const [schoolFormDirector, setSchoolFormDirector] = useState('');
   const [schoolFormSeedDefaults, setSchoolFormSeedDefaults] = useState(true);
+  const [schoolFormCloneTemplate, setSchoolFormCloneTemplate] = useState(true);
+  const [schoolFormTemplateId, setSchoolFormTemplateId] = useState<string>('__PEI_DEFAULT__');
+  const [schoolFormFirstAdminName, setSchoolFormFirstAdminName] = useState('');
+  const [schoolFormFirstAdminEmail, setSchoolFormFirstAdminEmail] = useState('');
+  const [isArchiveModalOpen, setIsArchiveModalOpen] = useState(false);
+  const [archiveModalSchoolId, setArchiveModalSchoolId] = useState<string>('');
+  const [schoolFormAnoVigente, setSchoolFormAnoVigente] = useState<number>(DEFAULT_ACADEMIC_YEAR);
+  const [schoolFormAno2027Liberado, setSchoolFormAno2027Liberado] = useState<boolean>(false);
+  const [schoolFormPerfilAcesso2027, setSchoolFormPerfilAcesso2027] =
+    useState<SchoolYearAccessProfile>('apenas_gestao_master');
+  const [schoolFormCiclo2026EncerradoEm, setSchoolFormCiclo2026EncerradoEm] = useState<string | undefined>(undefined);
   const [schoolFormModules, setSchoolFormModules] = useState<SchoolModulesConfig>({
     diario: true,
     portaria: true,
@@ -148,8 +279,67 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     ocorrencias: true,
     tablets: true,
     grade_calendario: true,
+    planejamento: true,
+    agenda_docente: true,
+    sintese_bimestral: true,
+    tutoria: true,
+    educacao_especial: true,
     relatorios: true,
+    recursos_ia: false,
   });
+
+  // Estados Globais de Ciclo Letivo e Transição (Painel Master)
+  const [globalAno2027Liberado, setGlobalAno2027Liberado] = useState<boolean>(() =>
+    allSchools.some(s => getSchoolAcademicCycle(s).ano2027Liberado)
+  );
+  const [globalPerfilAcesso2027, setGlobalPerfilAcesso2027] = useState<SchoolYearAccessProfile>(() => {
+    const firstEnabled = allSchools.find(s => getSchoolAcademicCycle(s).ano2027Liberado);
+    return firstEnabled ? getSchoolAcademicCycle(firstEnabled).perfilAcesso2027 : 'apenas_gestao_master';
+  });
+  const [isApplyingGlobalCycle, setIsApplyingGlobalCycle] = useState(false);
+
+  // Modal de Confirmação Dupla para "Definir 2027 como Ano Vigente (Encerrar ciclo 2026)"
+  const [transitionModalTarget, setTransitionModalTarget] = useState<
+    | { scope: 'single'; school: SchoolType }
+    | { scope: 'global' }
+    | null
+  >(null);
+  const [transitionStep1Checked, setTransitionStep1Checked] = useState(false);
+  const [transitionConfirmText, setTransitionConfirmText] = useState('');
+  const [isExecutingTransition, setIsExecutingTransition] = useState(false);
+
+  const [masterCurricula, setMasterCurricula] = useState<PrioritizedCurriculumEntry[]>([]);
+  const [lgpdAttendance, setLgpdAttendance] = useState<AttendanceRecord[]>([]);
+  const [lgpdGate, setLgpdGate] = useState<GateRecord[]>([]);
+  const [lgpdAlerts, setLgpdAlerts] = useState<ParentAlert[]>([]);
+  const [lgpdInterventions, setLgpdInterventions] = useState<InterventionCase[]>([]);
+
+  useEffect(() => {
+    if (activeSubTab !== 'curriculo_priorizado') return;
+    const unsub = planningFirestoreService.subscribeCurricula(activeSchoolId, setMasterCurricula);
+    return () => unsub();
+  }, [activeSubTab, activeSchoolId]);
+
+  useEffect(() => {
+    if (activeSubTab !== 'auditoria_lgpd') return;
+    let cancelled = false;
+    const sId = activeSchoolId || currentSchool?.id || DEFAULT_SCHOOL_ID;
+    Promise.all([
+      firestoreService.getAttendanceRecords(undefined, sId, false).catch(() => storageService.getAttendanceRecords(undefined, undefined, sId)),
+      firestoreService.getGateRecords(undefined, sId).catch(() => storageService.getGateRecords(undefined, undefined, sId)),
+      firestoreService.getAlerts(sId).catch(() => storageService.getAlerts(sId)),
+      firestoreService.getInterventions(sId).catch(() => storageService.getInterventions(sId)),
+    ]).then(([att, gt, al, iv]) => {
+      if (cancelled) return;
+      setLgpdAttendance(Array.isArray(att) ? att : []);
+      setLgpdGate(Array.isArray(gt) ? gt : []);
+      setLgpdAlerts(Array.isArray(al) ? al : []);
+      setLgpdInterventions(Array.isArray(iv) ? iv : []);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSubTab, activeSchoolId, currentSchool?.id]);
 
   useEffect(() => {
     if (propSchools && propSchools.length > 0) {
@@ -173,6 +363,14 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     setSchoolFormPhone('');
     setSchoolFormDirector('');
     setSchoolFormSeedDefaults(true);
+    setSchoolFormCloneTemplate(true);
+    setSchoolFormTemplateId(allSchools[0]?.id || '__PEI_DEFAULT__');
+    setSchoolFormFirstAdminName('');
+    setSchoolFormFirstAdminEmail('');
+    setSchoolFormAnoVigente(DEFAULT_ACADEMIC_YEAR);
+    setSchoolFormAno2027Liberado(false);
+    setSchoolFormPerfilAcesso2027('apenas_gestao_master');
+    setSchoolFormCiclo2026EncerradoEm(undefined);
     setSchoolFormModules({
       diario: true,
       portaria: true,
@@ -180,12 +378,19 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       ocorrencias: true,
       tablets: true,
       grade_calendario: true,
+      planejamento: true,
+      agenda_docente: true,
+      sintese_bimestral: true,
+      tutoria: true,
+      educacao_especial: true,
       relatorios: true,
+      recursos_ia: false,
     });
     setIsSchoolModalOpen(true);
   };
 
   const openEditSchoolModal = (sch: SchoolType) => {
+    const cycle = getSchoolAcademicCycle(sch);
     setEditingSchool(sch);
     setSchoolFormName(sch.name);
     setSchoolFormCodeCie(sch.codeCie || '');
@@ -195,14 +400,24 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     setSchoolFormPhone(sch.phone || '');
     setSchoolFormDirector(sch.directorName || '');
     setSchoolFormSeedDefaults(false);
-    setSchoolFormModules(sch.modules || {
-      diario: true,
-      portaria: true,
-      busca_ativa: true,
-      ocorrencias: true,
-      tablets: true,
-      grade_calendario: true,
-      relatorios: true,
+    setSchoolFormAnoVigente(cycle.anoVigente);
+    setSchoolFormAno2027Liberado(cycle.ano2027Liberado);
+    setSchoolFormPerfilAcesso2027(cycle.perfilAcesso2027);
+    setSchoolFormCiclo2026EncerradoEm(sch.ciclo2026EncerradoEm);
+    setSchoolFormModules({
+      diario: sch.modules?.diario !== false,
+      portaria: sch.modules?.portaria !== false,
+      busca_ativa: sch.modules?.busca_ativa !== false,
+      ocorrencias: sch.modules?.ocorrencias !== false,
+      tablets: sch.modules?.tablets !== false,
+      grade_calendario: sch.modules?.grade_calendario !== false,
+      planejamento: sch.modules?.planejamento !== false,
+      agenda_docente: sch.modules?.agenda_docente !== false,
+      sintese_bimestral: sch.modules?.sintese_bimestral !== false,
+      tutoria: sch.modules?.tutoria !== false,
+      educacao_especial: sch.modules?.educacao_especial !== false,
+      relatorios: sch.modules?.relatorios !== false,
+      recursos_ia: sch.modules?.recursos_ia === true,
     });
     setIsSchoolModalOpen(true);
   };
@@ -218,6 +433,9 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     try {
       const schId = editingSchool?.id || `sch-${schoolFormName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]/g, '-').replace(/-+/g, '-').substring(0, 30)}-${Date.now().toString().slice(-4)}`;
 
+      const effectiveAnoVigente = schoolFormAnoVigente === 2027 ? 2027 : DEFAULT_ACADEMIC_YEAR;
+      const effectiveAno2027Liberado = effectiveAnoVigente === 2027 ? true : schoolFormAno2027Liberado;
+
       const newSchoolObj: SchoolType = {
         id: schId,
         name: schoolFormName.trim(),
@@ -229,58 +447,145 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         directorName: schoolFormDirector.trim() || undefined,
         modules: schoolFormModules,
         active: true,
+        anoVigente: effectiveAnoVigente,
+        ano2027Liberado: effectiveAno2027Liberado,
+        perfilAcesso2027: schoolFormPerfilAcesso2027,
+        ciclo2026EncerradoEm: schoolFormCiclo2026EncerradoEm,
         createdAt: editingSchool?.createdAt || new Date().toISOString()
       };
 
-      storageService.saveSchool(newSchoolObj);
-      await firestoreService.saveSchool(newSchoolObj);
-
-      if (!editingSchool) {
-        // Cria automaticamente o perfil de Administrador da Unidade Escolar para esta nova escola
-        const adminId = `usr-admin-${schId.substring(0, 15)}`;
-        const cleanSchoolShort = schoolFormName.split(' ')[0] || 'Escolar';
-        const initialAdminUser: UserAccount = {
-          id: adminId,
-          name: `Admin Escolar (${cleanSchoolShort})`,
-          username: `admin.${schId.replace(/[^a-z0-9]/g, '').substring(0, 12)}`,
-          role: 'admin_escola',
-          roleLabel: 'Administrador da Unidade Escolar',
-          pin: '1234',
-          createdAt: new Date().toISOString(),
-          active: true,
-          schoolId: schId,
-          notes: `Administrador institucional da unidade ${schoolFormName}.`
-        };
-        storageService.createUser(initialAdminUser);
-      }
-
-      if (!editingSchool && schoolFormSeedDefaults) {
-        const seedClasses: SchoolClass[] = [
-          { id: `6A-${schId.substring(0, 6)}`, name: '6º Ano A', grade: 'Ensino Fundamental II', shift: 'Manhã', totalStudents: 30, presentToday: 0, absentToday: 0, attendanceRateToday: 100, studentsAtRiskCount: 0, schoolId: schId },
-          { id: `7A-${schId.substring(0, 6)}`, name: '7º Ano A', grade: 'Ensino Fundamental II', shift: 'Manhã', totalStudents: 30, presentToday: 0, absentToday: 0, attendanceRateToday: 100, studentsAtRiskCount: 0, schoolId: schId },
-          { id: `8A-${schId.substring(0, 6)}`, name: '8º Ano A', grade: 'Ensino Fundamental II', shift: 'Manhã', totalStudents: 30, presentToday: 0, absentToday: 0, attendanceRateToday: 100, studentsAtRiskCount: 0, schoolId: schId },
-          { id: `9A-${schId.substring(0, 6)}`, name: '9º Ano A', grade: 'Ensino Fundamental II', shift: 'Manhã', totalStudents: 30, presentToday: 0, absentToday: 0, attendanceRateToday: 100, studentsAtRiskCount: 0, schoolId: schId },
-          { id: `1EM-${schId.substring(0, 6)}`, name: '1ª Série EM', grade: 'Ensino Médio', shift: 'Integral', totalStudents: 32, presentToday: 0, absentToday: 0, attendanceRateToday: 100, studentsAtRiskCount: 0, schoolId: schId },
-        ];
-        storageService.setClasses(seedClasses, schId);
-        for (const sc of seedClasses) {
-          await firestoreService.saveClass(sc, schId);
+      if (editingSchool) {
+        storageService.saveSchool(newSchoolObj);
+        await firestoreService.saveSchool(newSchoolObj);
+      } else {
+        const cleanAdminEmail = schoolFormFirstAdminEmail.trim().toLowerCase();
+        if (cleanAdminEmail && !cleanAdminEmail.includes('@')) {
+          showToast('Informe um e-mail Google válido para o Administrador Escolar.', 'erro');
+          setIsSavingSchool(false);
+          return;
         }
+        const onboardingRes = await provisionNewSchoolWithOnboarding({
+          newSchool: newSchoolObj,
+          cloneTemplateConfig: schoolFormCloneTemplate,
+          templateSchoolId: schoolFormTemplateId,
+          seedInitialClasses: schoolFormSeedDefaults,
+          firstAdminName: schoolFormFirstAdminName.trim() || schoolFormDirector.trim() || undefined,
+          firstAdminEmail: cleanAdminEmail || undefined,
+          operatorName: currentUser.name,
+        });
+
+        const updatedSchools = storageService.getSchools();
+        setAllSchools(updatedSchools);
+        setIsSchoolModalOpen(false);
+        onRefresh();
+        showToast(
+          `Nova unidade implantada com sucesso! Aplicado: ${onboardingRes.clonedSummary.join(' • ') || 'cadastro base'}.`,
+          'sucesso',
+          7000
+        );
+        if (onSelectSchool) {
+          onSelectSchool(schId);
+        }
+        return;
       }
 
       const updatedSchools = storageService.getSchools();
       setAllSchools(updatedSchools);
       setIsSchoolModalOpen(false);
-      showToast(editingSchool ? 'Dados da escola atualizados com sucesso!' : 'Nova unidade escolar cadastrada com sucesso!');
-      
-      if (!editingSchool && onSelectSchool) {
-        onSelectSchool(schId);
-      }
+      onRefresh();
+      showToast('Dados da escola e ciclo letivo atualizados com sucesso!');
     } catch (err) {
       console.error('Erro ao salvar escola:', err);
       showToast('Erro ao salvar unidade escolar na nuvem.', 'erro');
     } finally {
       setIsSavingSchool(false);
+    }
+  };
+
+  const handleApplyGlobalCycleConfig = async () => {
+    setIsApplyingGlobalCycle(true);
+    try {
+      const updatedList: SchoolType[] = [];
+      for (const sch of allSchools) {
+        const cycle = getSchoolAcademicCycle(sch);
+        const updatedSchool: SchoolType = {
+          ...sch,
+          anoVigente: cycle.anoVigente,
+          ano2027Liberado: cycle.anoVigente === 2027 ? true : globalAno2027Liberado,
+          perfilAcesso2027: globalPerfilAcesso2027,
+        };
+        storageService.saveSchool(updatedSchool);
+        await firestoreService.saveSchool(updatedSchool);
+        updatedList.push(updatedSchool);
+      }
+      setAllSchools(updatedList);
+      onRefresh();
+      showToast(
+        globalAno2027Liberado
+          ? `Ambiente de planejamento 2027 liberado globalmente (${globalPerfilAcesso2027 === 'toda_escola' ? 'Toda a escola' : 'Apenas Gestão e Master'}).`
+          : 'Configuração global do ciclo letivo aplicada a todas as escolas (2026 vigente).'
+      );
+    } catch (err) {
+      console.error('Erro ao aplicar ciclo letivo global:', err);
+      showToast('Erro ao atualizar configuração global de ciclo letivo.', 'erro');
+    } finally {
+      setIsApplyingGlobalCycle(false);
+    }
+  };
+
+  const openTransition2027Modal = (target: { scope: 'single'; school: SchoolType } | { scope: 'global' }) => {
+    setTransitionModalTarget(target);
+    setTransitionStep1Checked(false);
+    setTransitionConfirmText('');
+  };
+
+  const handleExecuteTransitionTo2027 = async () => {
+    if (!transitionModalTarget) return;
+    if (!transitionStep1Checked || transitionConfirmText.trim().toUpperCase() !== 'ENCERRAR 2026') {
+      return;
+    }
+
+    setIsExecutingTransition(true);
+    try {
+      const closedAt = new Date().toISOString();
+      const targets =
+        transitionModalTarget.scope === 'global'
+          ? allSchools
+          : [transitionModalTarget.school];
+
+      for (const sch of targets) {
+        const updatedSchool: SchoolType = {
+          ...sch,
+          anoVigente: 2027,
+          ano2027Liberado: true,
+          perfilAcesso2027: sch.perfilAcesso2027 || 'toda_escola',
+          ciclo2026EncerradoEm: closedAt,
+        };
+        storageService.saveSchool(updatedSchool);
+        await firestoreService.saveSchool(updatedSchool);
+      }
+
+      const refreshed = storageService.getSchools();
+      setAllSchools(refreshed);
+      if (editingSchool && transitionModalTarget.scope === 'single' && editingSchool.id === transitionModalTarget.school.id) {
+        setSchoolFormAnoVigente(2027);
+        setSchoolFormAno2027Liberado(true);
+        setSchoolFormCiclo2026EncerradoEm(closedAt);
+      }
+      setTransitionModalTarget(null);
+      setTransitionStep1Checked(false);
+      setTransitionConfirmText('');
+      onRefresh();
+      showToast(
+        transitionModalTarget.scope === 'global'
+          ? 'Ciclo 2026 encerrado! 2027 foi definido como Ano Vigente para todas as escolas.'
+          : `Ciclo 2026 encerrado para ${transitionModalTarget.school.name}. 2027 agora é o Ano Vigente.`
+      );
+    } catch (err) {
+      console.error('Erro ao encerrar ciclo 2026:', err);
+      showToast('Erro ao executar a transição de ciclo letivo.', 'erro');
+    } finally {
+      setIsExecutingTransition(false);
     }
   };
 
@@ -309,32 +614,9 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   };
 
   // ==========================================
-  // ESTADOS: SUB-ABA 1 - BUSCA ATIVA & TURMAS
-  // ==========================================
-  const [abaBuscaAtivaSub, setAbaBuscaAtivaSub] = useState<'turmas' | 'estudantes' | 'parametros'>('turmas');
-  const [buscaEstudanteTexto, setBuscaEstudanteTexto] = useState('');
-  const [filtroTurmaEstudante, setFiltroTurmaEstudante] = useState('todas');
-  const [editingStudent, setEditingStudent] = useState<Student | null>(null);
-  const [studentToDelete, setStudentToDelete] = useState<Student | null>(null);
-  const [isDeletingStudent, setIsDeletingStudent] = useState(false);
-
-  // Modal de Nova Turma e Edição de Turma
-  const [isNewClassModalOpen, setIsNewClassModalOpen] = useState(false);
-  const [editingClass, setEditingClass] = useState<SchoolClass | null>(null);
-  const [classToDelete, setClassToDelete] = useState<SchoolClass | null>(null);
-  const [isDeletingClass, setIsDeletingClass] = useState(false);
-
-  // Form de Turma
-  const [classFormId, setClassFormId] = useState('');
-  const [classFormName, setClassFormName] = useState('');
-  const [classFormGrade, setClassFormGrade] = useState('9º Ano');
-  const [classFormShift, setClassFormShift] = useState<'manha' | 'tarde' | 'integral'>('integral');
-  const [classFormRoom, setClassFormRoom] = useState('Sala 01');
-
-  // ==========================================
   // ESTADOS: SUB-ABA 2 - OCORRÊNCIAS ESCOLARES
   // ==========================================
-  const [abaOcorrenciasSub, setAbaOcorrenciasSub] = useState<'motivos' | 'medidas' | 'horarios' | 'grade_docente' | 'ia_gemini'>('motivos');
+  const [abaOcorrenciasSub, setAbaOcorrenciasSub] = useState<'motivos' | 'medidas' | 'ia_gemini'>('motivos');
   const [ocorrenciasDb, setOcorrenciasDb] = useState<OcorrenciasDatabase>(() => {
     const activeSchoolId = storageService.getActiveSchoolId();
     try {
@@ -363,74 +645,26 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   const [itemParaExcluir, setItemParaExcluir] = useState<{ tipo: 'ocorrencia' | 'medida'; index: number; valor: string } | null>(null);
   const [salvandoConfigOcorrencias, setSalvandoConfigOcorrencias] = useState(false);
 
-  // Grade de Horários das Aulas e Intervalos
-  const [gradeHorarios, setGradeHorarios] = useState<HorarioAula[]>(() => {
-    if (ocorrenciasDb.gradeHorarios && ocorrenciasDb.gradeHorarios.length > 0) {
-      return ocorrenciasDb.gradeHorarios;
-    }
-    return GRADE_HORARIOS_PADRAO;
-  });
-  const [novoHorarioNome, setNovoHorarioNome] = useState('');
-  const [novoHorarioInicio, setNovoHorarioInicio] = useState('07:00');
-  const [novoHorarioFim, setNovoHorarioFim] = useState('07:45');
-  const [novoHorarioTipo, setNovoHorarioTipo] = useState<'aula' | 'intervalo'>('aula');
-  const [salvandoHorarios, setSalvandoHorarios] = useState(false);
-
   // Status da IA integrada no servidor
   const [testandoGemini, setTestandoGemini] = useState(false);
   const [resultadoTesteGemini, setResultadoTesteGemini] = useState<{ success: boolean; message: string } | null>(null);
 
   // ==========================================
-  // ESTADOS: SUB-ABA 3 - TABLETS
+  // CONTADOR: SUB-ABA 3 - INVENTÁRIO CENTRAL DE EQUIPAMENTOS
   // ==========================================
-  const [tabletsDb, setTabletsDb] = useState<{
-    agendamentos: any[];
-    horarios: string[];
-    feriados: Array<{ data: string; motivo: string }>;
-    maxTablets?: number;
-  }>(() => {
-    const activeSchoolId = storageService.getActiveSchoolId();
+  const [equipmentInventoryCount, setEquipmentInventoryCount] = useState<number>(() => {
+    const sId = storageService.getActiveSchoolId();
     try {
-      const parsed = lerCacheTablets(activeSchoolId);
-      if (parsed && parsed.horarios) return parsed;
+      const parsed = lerCacheTablets(sId);
+      if (parsed && Array.isArray(parsed.equipamentos)) {
+        return parsed.equipamentos.length;
+      }
+      if (parsed && typeof parsed.maxTablets === 'number') {
+        return parsed.maxTablets;
+      }
     } catch {}
-    const emptyDefault = {
-      agendamentos: [],
-      horarios: [
-        '1ª Aula - (07h as 7h50)',
-        '2ª Aula - (07h50 as 8h40)',
-        '3ª Aula - (08h40 as 9h30)',
-        'Intervalo - 09h30 as 9h45',
-        '4ª Aula - (09h45 as 10h35)',
-        '5ª Aula - (10h35 as 11h25)',
-        '6ª Aula - (11h25 as 12h15)',
-        'Almoço - 12h15 as 13h15',
-        '7ª Aula - (13h15 as 14h05)',
-        '8ª Aula - (14h05 as 14h55)',
-        'Intervalo - 14h55 as 15h10',
-        '9ª Aula - (15h10 as 16h)',
-      ],
-      turmas: [],
-      feriados: [],
-      maxTablets: 23,
-    };
-    return activeSchoolId === DEFAULT_SCHOOL_ID
-      ? ((tabletsBaseline as any) || emptyDefault)
-      : emptyDefault;
+    return 0;
   });
-
-  const [abaTabletsSub, setAbaTabletsSub] = useState<'turmas' | 'horarios' | 'feriados' | 'capacidade'>('turmas');
-  const [novaTurmaTablet, setNovaTurmaTablet] = useState('');
-  const [turmaEditandoIndex, setTurmaEditandoIndex] = useState<number | null>(null);
-  const [turmaEditandoNome, setTurmaEditandoNome] = useState('');
-  const [turmaParaExcluir, setTurmaParaExcluir] = useState<string | null>(null);
-  const [buscaTurmaTablet, setBuscaTurmaTablet] = useState('');
-  const [capacidadeTabletsInput, setCapacidadeTabletsInput] = useState<number>(23);
-
-  const [novoHorarioTablet, setNovoHorarioTablet] = useState('');
-  const [novoFeriadoData, setNovoFeriadoData] = useState('');
-  const [novoFeriadoMotivo, setNovoFeriadoMotivo] = useState('');
-  const [salvandoTablets, setSalvandoTablets] = useState(false);
 
   // ==========================================
   // ESTADOS: SUB-ABA 4 - USUÁRIOS & PERFIS
@@ -444,20 +678,25 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   });
   const [buscaUsuarios, setBuscaUsuarios] = useState('');
   const [filtroRoleUsuario, setFiltroRoleUsuario] = useState('todos');
-  const [revealedPins, setRevealedPins] = useState<Record<string, boolean>>({});
 
-  // Modais de Usuário
-  const [isNovoUsuarioModalOpen, setIsNovoUsuarioModalOpen] = useState(false);
-  const [novoNomeUsuario, setNovoNomeUsuario] = useState('');
-  const [novoCargoUsuario, setNovoCargoUsuario] = useState<UserRole>('professor');
-  const [novoPinUsuario, setNovoPinUsuario] = useState('1234');
-  const [novoNotasUsuario, setNovoNotasUsuario] = useState('');
+  // Modal de Cadastro / Edição de Usuário (Login Exclusivo por E-mail Google)
+  const [isUserFormModalOpen, setIsUserFormModalOpen] = useState(false);
+  const [editingUserAccount, setEditingUserAccount] = useState<UserAccount | null>(null);
+  const [formUserName, setFormUserName] = useState('');
+  const [formUserEmail, setFormUserEmail] = useState('');
+  const [formUserRole, setFormUserRole] = useState<UserRole>('professor');
+  const [formUserSchoolId, setFormUserSchoolId] = useState<string>(
+    activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID
+  );
+  const [formUserActive, setFormUserActive] = useState<boolean>(true);
+  const [formUserIsAeeSpecialist, setFormUserIsAeeSpecialist] = useState<boolean>(false);
+  const [formUserArea, setFormUserArea] = useState<string>('LGG');
+  const [formUserDisciplines, setFormUserDisciplines] = useState<string[]>([]);
+  const [formUserCustomDiscipline, setFormUserCustomDiscipline] = useState<string>('');
+  const [formUserWeeklyLimit, setFormUserWeeklyLimit] = useState<number>(32);
+  const [formUserNotes, setFormUserNotes] = useState('');
+  const [isSavingUser, setIsSavingUser] = useState(false);
 
-  const [selectedUserForPin, setSelectedUserForPin] = useState<UserAccount | null>(null);
-  const [novoPinEdit, setNovoPinEdit] = useState('');
-  const [showMasterPinModal, setShowMasterPinModal] = useState(false);
-
-  const [selectedUserForEdit, setSelectedUserForEdit] = useState<UserAccount | null>(null);
   const [userToDelete, setUserToDelete] = useState<UserAccount | null>(null);
   const [isDeletingUser, setIsDeletingUser] = useState(false);
 
@@ -470,19 +709,17 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
           ...prev,
           ...res.data,
         }));
-        if (res.data.gradeHorarios && res.data.gradeHorarios.length > 0) {
-          setGradeHorarios(res.data.gradeHorarios);
-        }
       }
     }).catch(() => {});
 
-    // 2. Tablets
+    // 2. Equipamentos (contador do inventário central)
     carregarTabletsSeguro().then(res => {
       if (res && res.data) {
-        setTabletsDb(prev => ({
-          ...prev,
-          ...res.data,
-        }));
+        if (Array.isArray(res.data.equipamentos)) {
+          setEquipmentInventoryCount(res.data.equipamentos.length);
+        } else if (typeof res.data.maxTablets === 'number') {
+          setEquipmentInventoryCount(res.data.maxTablets);
+        }
       }
     }).catch(() => {});
 
@@ -494,125 +731,6 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       }
     }).catch(() => {});
   }, []);
-
-  // ==========================================
-  // HANDLERS: BUSCA ATIVA (TURMAS E ALUNOS)
-  // ==========================================
-  const handleOpenNewClassModal = () => {
-    setClassFormId('');
-    setClassFormName('');
-    setClassFormGrade('9º Ano');
-    setClassFormShift('integral');
-    setClassFormRoom('Sala ' + (classes.length + 1));
-    setEditingClass(null);
-    setIsNewClassModalOpen(true);
-  };
-
-  const handleEditClass = (c: SchoolClass) => {
-    setEditingClass(c);
-    setClassFormId(c.id);
-    setClassFormName(c.name);
-    setClassFormGrade(c.grade || '9º Ano');
-    setClassFormShift(c.shift || 'integral');
-    setClassFormRoom(c.room || '');
-    setIsNewClassModalOpen(true);
-  };
-
-  const handleSaveClass = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!classFormName.trim()) {
-      showToast('⚠️ Informe o nome da turma.', 'erro');
-      return;
-    }
-
-    const id = editingClass ? editingClass.id : (classFormId.trim() || `T-${Date.now()}`);
-    const updatedClass: SchoolClass = {
-      id,
-      name: classFormName.trim(),
-      grade: classFormGrade,
-      shift: classFormShift,
-      room: classFormRoom.trim(),
-      totalStudents: editingClass ? editingClass.totalStudents : 0,
-      attendanceRate: editingClass ? editingClass.attendanceRate : 100,
-    };
-
-    let updatedList: SchoolClass[] = [];
-    if (editingClass) {
-      updatedList = classes.map(c => (c.id === editingClass.id ? updatedClass : c));
-    } else {
-      updatedList = [...classes, updatedClass];
-    }
-
-    storageService.setClasses(updatedList);
-    try {
-      await firestoreService.saveClass(updatedClass);
-    } catch (err) {
-      console.warn('Erro ao salvar turma no Firestore:', err);
-    }
-
-    setIsNewClassModalOpen(false);
-    showToast(editingClass ? '✅ Turma atualizada com sucesso!' : '✅ Nova turma cadastrada com sucesso!');
-    onRefresh();
-  };
-
-  const handleConfirmDeleteClass = async () => {
-    if (!classToDelete) return;
-    setIsDeletingClass(true);
-    try {
-      const updatedList = classes.filter(c => c.id !== classToDelete.id);
-      storageService.setClasses(updatedList);
-      await firestoreService.deleteClass(classToDelete.id);
-      showToast(`Turma ${classToDelete.name} excluída com sucesso!`);
-      setClassToDelete(null);
-      onRefresh();
-    } catch (err: any) {
-      showToast('Erro ao excluir turma: ' + err.message, 'erro');
-    } finally {
-      setIsDeletingClass(false);
-    }
-  };
-
-  const estudantesFiltrados = useMemo(() => {
-    return students.filter(st => {
-      const matchTexto =
-        !buscaEstudanteTexto.trim() ||
-        st.name.toLowerCase().includes(buscaEstudanteTexto.toLowerCase()) ||
-        st.ra.toLowerCase().includes(buscaEstudanteTexto.toLowerCase()) ||
-        (st.tutor && st.tutor.toLowerCase().includes(buscaEstudanteTexto.toLowerCase()));
-      const matchTurma = filtroTurmaEstudante === 'todas' || st.classId === filtroTurmaEstudante;
-      return matchTexto && matchTurma;
-    });
-  }, [students, buscaEstudanteTexto, filtroTurmaEstudante]);
-
-  const handleSaveStudentEdit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingStudent) return;
-    try {
-      storageService.updateStudent(editingStudent.id, editingStudent);
-      await firestoreService.saveStudent(editingStudent);
-      showToast('✅ Dados do estudante salvos com sucesso!');
-      setEditingStudent(null);
-      onRefresh();
-    } catch (err: any) {
-      showToast('Erro ao salvar estudante: ' + err.message, 'erro');
-    }
-  };
-
-  const handleConfirmDeleteStudent = async () => {
-    if (!studentToDelete) return;
-    setIsDeletingStudent(true);
-    try {
-      storageService.deleteStudent(studentToDelete.id);
-      await firestoreService.deleteStudent(studentToDelete.id);
-      showToast(`Estudante ${studentToDelete.name} excluído com sucesso!`);
-      setStudentToDelete(null);
-      onRefresh();
-    } catch (err: any) {
-      showToast('Erro ao excluir estudante: ' + err.message, 'erro');
-    } finally {
-      setIsDeletingStudent(false);
-    }
-  };
 
   // ==========================================
   // HANDLERS: OCORRÊNCIAS (MOTIVOS, MEDIDAS, GRADE)
@@ -636,7 +754,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       };
 
       setOcorrenciasDb(novoDb);
-      localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
+      salvarCacheOcorrencias(novoDb);
 
       await salvarConfigOcorrenciasSeguro({
         ocorrencias: novasOcorrencias,
@@ -674,7 +792,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       };
 
       setOcorrenciasDb(novoDb);
-      localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
+      salvarCacheOcorrencias(novoDb);
 
       await salvarConfigOcorrenciasSeguro({
         ocorrencias: novasOcorrencias,
@@ -710,7 +828,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       };
 
       setOcorrenciasDb(novoDb);
-      localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
+      salvarCacheOcorrencias(novoDb);
 
       await salvarConfigOcorrenciasSeguro({
         ocorrencias: novasOcorrencias,
@@ -723,77 +841,6 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       showToast('Erro ao excluir: ' + err.message, 'erro');
     } finally {
       setSalvandoConfigOcorrencias(false);
-    }
-  };
-
-  // Grade de Horários
-  const handleSalvarGradeHorarios = async (novaGrade: HorarioAula[]) => {
-    setSalvandoHorarios(true);
-    try {
-      const aulasNomes = Array.from(
-        new Set([...novaGrade.map(g => g.nome), 'TUTORIA'])
-      ).filter(Boolean);
-      const novoDb: OcorrenciasDatabase = {
-        ...ocorrenciasDb,
-        gradeHorarios: novaGrade,
-        aulas: aulasNomes.length > 0 ? aulasNomes : ocorrenciasDb.aulas,
-      };
-
-      setOcorrenciasDb(novoDb);
-      setGradeHorarios(novaGrade);
-      localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
-
-      await salvarConfigOcorrenciasSeguro({
-        gradeHorarios: novaGrade,
-        aulas: aulasNomes.length > 0 ? aulasNomes : ocorrenciasDb.aulas,
-        ocorrencias: ocorrenciasDb.ocorrencias,
-        medidas: ocorrenciasDb.medidas,
-      }, novoDb);
-
-      showToast('⏰ Grade de horários salva com sucesso! A auditoria de pontualidade foi sincronizada na nuvem.');
-    } catch (err: any) {
-      showToast('Erro ao salvar grade de horários: ' + err.message, 'erro');
-    } finally {
-      setSalvandoHorarios(false);
-    }
-  };
-
-  const handleAdicionarHorario = () => {
-    const nome = novoHorarioNome.trim();
-    if (!nome) {
-      showToast('⚠️ Digite o nome da aula ou intervalo para cadastrar.', 'erro');
-      return;
-    }
-    const novoItem: HorarioAula = {
-      id: `H-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      nome,
-      inicio: novoHorarioInicio,
-      fim: novoHorarioFim,
-      tipo: novoHorarioTipo,
-    };
-    const novaGrade = [...gradeHorarios, novoItem];
-    setNovoHorarioNome('');
-    handleSalvarGradeHorarios(novaGrade);
-  };
-
-  const handleRemoverHorario = (id: string) => {
-    const novaGrade = gradeHorarios.filter(h => h.id !== id);
-    handleSalvarGradeHorarios(novaGrade);
-  };
-
-  const handleAtualizarHorarioItem = (id: string, campo: 'nome' | 'inicio' | 'fim' | 'tipo', valor: string) => {
-    const novaGrade = gradeHorarios.map(h => {
-      if (h.id === id) {
-        return { ...h, [campo]: valor };
-      }
-      return h;
-    });
-    setGradeHorarios(novaGrade);
-  };
-
-  const handleRestaurarGradePadrao = () => {
-    if (window.confirm('Deseja restaurar a grade de horários para a tabela oficial padrão da SEDUC / PEI?')) {
-      handleSalvarGradeHorarios(GRADE_HORARIOS_PADRAO);
     }
   };
 
@@ -813,339 +860,317 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     }
   };
 
-  // ==========================================
-  // HANDLERS: TABLETS & TURMAS
-  // ==========================================
-  const turmasTabletsFiltradas = useMemo(() => {
-    const list = tabletsDb.turmas || [];
-    if (!buscaTurmaTablet.trim()) return list;
-    return list.filter(t => t.toLowerCase().includes(buscaTurmaTablet.toLowerCase().trim()));
-  }, [tabletsDb.turmas, buscaTurmaTablet]);
 
-  const handleAdicionarTurmaTablet = async () => {
-    const nomeLimpo = novaTurmaTablet.trim();
-    if (!nomeLimpo) {
-      showToast('⚠️ Digite o nome da turma para agendamento de tablets.', 'erro');
-      return;
-    }
-    const turmasAtuais = tabletsDb.turmas || [];
-    if (turmasAtuais.some(t => t.toLowerCase() === nomeLimpo.toLowerCase())) {
-      showToast('⚠️ Esta turma já está cadastrada na lista de tablets.', 'erro');
-      return;
-    }
-    setSalvandoTablets(true);
-    try {
-      const novasTurmas = [...turmasAtuais, nomeLimpo];
-      const novoDb = { ...tabletsDb, turmas: novasTurmas };
-      setTabletsDb(novoDb);
-      localStorage.setItem('CACHE_TABLET_APP', JSON.stringify(novoDb));
-      await salvarReservaTabletsSeguro({ action: 'salvar_config_tablets', turmas: novasTurmas }, novoDb);
-      setNovaTurmaTablet('');
-      showToast(`✅ Turma "${nomeLimpo}" cadastrada para agendamento de tablets!`);
-    } catch (err: any) {
-      showToast('Erro ao cadastrar turma de tablets: ' + err.message, 'erro');
-    } finally {
-      setSalvandoTablets(false);
-    }
+
+  // ==========================================
+  // HANDLERS: USUÁRIOS & PERFIS (ACESSO GOOGLE)
+  // ==========================================
+  const normalizeEmailInput = (raw: string) => raw.trim().toLowerCase().replace(/\s+/g, '');
+  const isValidGoogleEmail = (email: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+
+  const activeSchoolObj = useMemo<SchoolType>(() => {
+    return (
+      allSchools.find(s => s.id === activeSchoolId) ||
+      currentSchool ||
+      storageService.getActiveSchool()
+    );
+  }, [allSchools, activeSchoolId, currentSchool]);
+
+  const isArchivedActiveYear = useMemo(
+    () => isAcademicYearArchived(activeSchoolObj, activeAcademicYear),
+    [activeSchoolObj, activeAcademicYear]
+  );
+
+  const handleSchoolStatusChanged = (updatedSchool: SchoolType) => {
+    setAllSchools(prev => prev.map(s => (s.id === updatedSchool.id ? updatedSchool : s)));
+    if (onSchoolUpdated) onSchoolUpdated(updatedSchool);
+    onRefresh();
   };
 
-  const handleSalvarEdicaoTurmaTablet = async (index: number) => {
-    const nomeLimpo = turmaEditandoNome.trim();
-    if (!nomeLimpo) {
-      showToast('⚠️ O nome da turma não pode ficar em branco.', 'erro');
-      return;
-    }
-    setSalvandoTablets(true);
+  const handleQuickRelease2027ForSchool = async (sch: SchoolType) => {
     try {
-      const novasTurmas = [...(tabletsDb.turmas || [])];
-      const nomeAntigo = novasTurmas[index];
-      novasTurmas[index] = nomeLimpo;
-
-      // Opcionalmente atualiza agendamentos existentes com o nome antigo para o novo
-      const novosAgendamentos = (tabletsDb.agendamentos || []).map(ag => {
-        if (ag.turma === nomeAntigo) {
-          return { ...ag, turma: nomeLimpo };
-        }
-        return ag;
+      const updated = await releaseAcademicYear2027({
+        school: sch,
+        operatorName: currentUser.name,
+        perfilAcesso2027: sch.perfilAcesso2027 || 'apenas_gestao_master',
       });
-
-      const novoDb = { ...tabletsDb, turmas: novasTurmas, agendamentos: novosAgendamentos };
-      setTabletsDb(novoDb);
-      localStorage.setItem('CACHE_TABLET_APP', JSON.stringify(novoDb));
-      await salvarReservaTabletsSeguro({ action: 'salvar_config_tablets', turmas: novasTurmas }, novoDb);
-      setTurmaEditandoIndex(null);
-      setTurmaEditandoNome('');
-      showToast(`✅ Turma atualizada para "${nomeLimpo}" com sucesso!`);
+      handleSchoolStatusChanged(updated);
+      showToast(`Ano letivo 2027 liberado para ${sch.name}!`);
     } catch (err: any) {
-      showToast('Erro ao editar turma de tablets: ' + err.message, 'erro');
-    } finally {
-      setSalvandoTablets(false);
+      showToast(err?.message || 'Não foi possível liberar o ano letivo 2027.', 'erro');
     }
   };
 
-  const handleRemoverTurmaTablet = async (turmaNome: string) => {
-    setSalvandoTablets(true);
-    try {
-      const novasTurmas = (tabletsDb.turmas || []).filter(t => t !== turmaNome);
-      const novoDb = { ...tabletsDb, turmas: novasTurmas };
-      setTabletsDb(novoDb);
-      localStorage.setItem('CACHE_TABLET_APP', JSON.stringify(novoDb));
-      await salvarReservaTabletsSeguro({ action: 'salvar_config_tablets', turmas: novasTurmas }, novoDb);
-      setTurmaParaExcluir(null);
-      showToast(`Turma "${turmaNome}" removida dos tablets.`);
-    } catch (err: any) {
-      showToast('Erro ao remover turma: ' + err.message, 'erro');
-    } finally {
-      setSalvandoTablets(false);
-    }
-  };
-
-  const handleImportarTurmasDoSistema = async () => {
-    const turmasEscola = classes.map(c => c.name.trim()).filter(Boolean);
-    if (turmasEscola.length === 0) {
-      showToast('⚠️ Nenhuma turma cadastrada no sistema escolar.', 'erro');
-      return;
-    }
-    setSalvandoTablets(true);
-    try {
-      const turmasAtuais = tabletsDb.turmas || [];
-      const setUnico = new Set([...turmasAtuais, ...turmasEscola]);
-      const novasTurmas = Array.from(setUnico);
-      const novoDb = { ...tabletsDb, turmas: novasTurmas };
-      setTabletsDb(novoDb);
-      localStorage.setItem('CACHE_TABLET_APP', JSON.stringify(novoDb));
-      await salvarReservaTabletsSeguro({ action: 'salvar_config_tablets', turmas: novasTurmas }, novoDb);
-      showToast(`✅ ${novasTurmas.length} turmas sincronizadas com o agendamento de tablets!`);
-    } catch (err: any) {
-      showToast('Erro ao sincronizar turmas: ' + err.message, 'erro');
-    } finally {
-      setSalvandoTablets(false);
-    }
-  };
-
-  const handleSalvarCapacidadeTablets = async (novaCap: number) => {
-    if (novaCap < 1 || novaCap > 100) {
-      showToast('⚠️ Capacidade deve ser entre 1 e 100 tablets.', 'erro');
-      return;
-    }
-    setSalvandoTablets(true);
-    try {
-      const novoDb = { ...tabletsDb, maxTablets: novaCap };
-      setTabletsDb(novoDb);
-      setCapacidadeTabletsInput(novaCap);
-      localStorage.setItem('CACHE_TABLET_APP', JSON.stringify(novoDb));
-      await salvarReservaTabletsSeguro({ action: 'salvar_config_tablets', maxTablets: novaCap }, novoDb);
-      showToast(`✅ Capacidade de tablets atualizada para ${novaCap} unidades!`);
-    } catch (err: any) {
-      showToast('Erro ao salvar capacidade: ' + err.message, 'erro');
-    } finally {
-      setSalvandoTablets(false);
-    }
-  };
-  const handleAdicionarHorarioTablet = async () => {
-    if (!novoHorarioTablet.trim()) return;
-    setSalvandoTablets(true);
-    try {
-      const novosHorarios = [...(tabletsDb.horarios || []), novoHorarioTablet.trim()];
-      const novoDb = { ...tabletsDb, horarios: novosHorarios };
-      setTabletsDb(novoDb);
-      localStorage.setItem('CACHE_TABLET_APP', JSON.stringify(novoDb));
-      await salvarReservaTabletsSeguro({ action: 'salvar_config_tablets', horarios: novosHorarios }, novoDb);
-      setNovoHorarioTablet('');
-      showToast('✅ Horário de tablet adicionado com sucesso!');
-    } catch (err: any) {
-      showToast('Erro ao adicionar horário: ' + err.message, 'erro');
-    } finally {
-      setSalvandoTablets(false);
-    }
-  };
-
-  const handleRemoverHorarioTablet = async (horario: string) => {
-    setSalvandoTablets(true);
-    try {
-      const novosHorarios = (tabletsDb.horarios || []).filter(h => h !== horario);
-      const novoDb = { ...tabletsDb, horarios: novosHorarios };
-      setTabletsDb(novoDb);
-      localStorage.setItem('CACHE_TABLET_APP', JSON.stringify(novoDb));
-      await salvarReservaTabletsSeguro({ action: 'salvar_config_tablets', horarios: novosHorarios }, novoDb);
-      showToast('✅ Horário de tablet removido com sucesso!');
-    } catch (err: any) {
-      showToast('Erro ao remover horário: ' + err.message, 'erro');
-    } finally {
-      setSalvandoTablets(false);
-    }
-  };
-
-  const handleAdicionarFeriadoTablet = async () => {
-    if (!novoFeriadoData || !novoFeriadoMotivo.trim()) {
-      showToast('⚠️ Preencha a data e o motivo do feriado/bloqueio.', 'erro');
-      return;
-    }
-    setSalvandoTablets(true);
-    try {
-      const novosFeriados = [...(tabletsDb.feriados || []), { data: novoFeriadoData, motivo: novoFeriadoMotivo.trim() }];
-      const novoDb = { ...tabletsDb, feriados: novosFeriados };
-      setTabletsDb(novoDb);
-      localStorage.setItem('CACHE_TABLET_APP', JSON.stringify(novoDb));
-      await salvarReservaTabletsSeguro({ action: 'salvar_config_tablets', feriados: novosFeriados }, novoDb);
-      setNovoFeriadoData('');
-      setNovoFeriadoMotivo('');
-      showToast('✅ Feriado/Bloqueio adicionado com sucesso!');
-    } catch (err: any) {
-      showToast('Erro ao adicionar bloqueio: ' + err.message, 'erro');
-    } finally {
-      setSalvandoTablets(false);
-    }
-  };
-
-  const handleRemoverFeriadoTablet = async (dataStr: string) => {
-    setSalvandoTablets(true);
-    try {
-      const novosFeriados = (tabletsDb.feriados || []).filter(f => f.data !== dataStr);
-      const novoDb = { ...tabletsDb, feriados: novosFeriados };
-      setTabletsDb(novoDb);
-      localStorage.setItem('CACHE_TABLET_APP', JSON.stringify(novoDb));
-      await salvarReservaTabletsSeguro({ action: 'salvar_config_tablets', feriados: novosFeriados }, novoDb);
-      showToast('✅ Bloqueio de data removido com sucesso!');
-    } catch (err: any) {
-      showToast('Erro ao remover bloqueio: ' + err.message, 'erro');
-    } finally {
-      setSalvandoTablets(false);
-    }
-  };
-
-  // ==========================================
-  // HANDLERS: USUÁRIOS & PERFIS
-  // ==========================================
   const usuariosFiltrados = useMemo(() => {
-    const targetSchool = activeSchoolId || currentUser.schoolId || 'ee-arlindo-silvestre';
+    const targetSchool = activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID;
     return usuarios.filter(u => {
-      // O perfil Master Global não é um operador vinculado a escola
-      if (u.isUniversal || u.role === 'super_admin' || u.id === 'usr-master') {
+      const isSuper = u.isUniversal || u.role === 'super_admin' || u.id === 'usr-master';
+      if (isSuper && !isUniversalMaster) {
         return false;
       }
-      const userSchool = u.schoolId || 'ee-arlindo-silvestre';
-      const matchSchool = userSchool === targetSchool;
+      const userSchool = u.schoolId || DEFAULT_SCHOOL_ID;
+      const matchSchool = isSuper ? true : userSchool === targetSchool;
+      const matchYear = isSuper ? true : matchesAcademicYear(u.anoLetivo, activeAcademicYear);
+      const query = buscaUsuarios.trim().toLowerCase();
       const matchQuery =
-        !buscaUsuarios.trim() ||
-        u.name.toLowerCase().includes(buscaUsuarios.toLowerCase()) ||
-        (u.username && u.username.toLowerCase().includes(buscaUsuarios.toLowerCase())) ||
-        (u.roleLabel && u.roleLabel.toLowerCase().includes(buscaUsuarios.toLowerCase()));
-      const matchRole = filtroRoleUsuario === 'todos' || u.role === filtroRoleUsuario;
-      return matchSchool && matchQuery && matchRole;
+        !query ||
+        u.name.toLowerCase().includes(query) ||
+        (u.email && u.email.toLowerCase().includes(query)) ||
+        (u.username && u.username.toLowerCase().includes(query)) ||
+        (u.roleLabel && u.roleLabel.toLowerCase().includes(query));
+      const matchRole =
+        filtroRoleUsuario === 'todos' ||
+        u.role === filtroRoleUsuario ||
+        (filtroRoleUsuario === 'admin_escola' && u.role === 'admin');
+      return matchSchool && matchYear && matchQuery && matchRole;
     });
-  }, [usuarios, buscaUsuarios, filtroRoleUsuario, activeSchoolId, currentUser.schoolId]);
+  }, [usuarios, buscaUsuarios, filtroRoleUsuario, activeSchoolId, currentUser.schoolId, isUniversalMaster, activeAcademicYear]);
 
-  const handleCriarNovoUsuario = async (e: React.FormEvent) => {
+  const openCreateUserModal = () => {
+    setEditingUserAccount(null);
+    setFormUserName('');
+    setFormUserEmail('');
+    setFormUserRole('professor');
+    setFormUserSchoolId(activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID);
+    setFormUserActive(true);
+    setFormUserIsAeeSpecialist(false);
+    setFormUserArea('LGG');
+    setFormUserDisciplines([]);
+    setFormUserCustomDiscipline('');
+    setFormUserWeeklyLimit(32);
+    setFormUserNotes('');
+    setIsUserFormModalOpen(true);
+  };
+
+  const openEditUserModal = (userAcc: UserAccount) => {
+    setEditingUserAccount(userAcc);
+    setFormUserName(userAcc.name || '');
+    setFormUserEmail(userAcc.email || '');
+    setFormUserRole(userAcc.role === 'admin' ? 'admin_escola' : userAcc.role);
+    const resolvedSchoolId =
+      userAcc.role === 'super_admin'
+        ? (userAcc.defaultSchoolId || '')
+        : (userAcc.schoolId || activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID);
+    setFormUserSchoolId(resolvedSchoolId);
+    setFormUserActive(userAcc.active !== false);
+    setFormUserIsAeeSpecialist(userAcc.isAeeSpecialist === true);
+
+    // Sincroniza área/disciplinas também do perfil salvo no workspace da grade
+    const wsForSchool = resolvedSchoolId
+      ? storageService.getTimetableWorkspace(resolvedSchoolId, activeAcademicYear)
+      : null;
+    const teacherProfile = wsForSchool?.teachers?.find(
+      t => t.userId === userAcc.id || t.id === userAcc.id
+    );
+    const mergedDiscs = Array.from(
+      new Set([
+        ...(Array.isArray(userAcc.disciplines) ? userAcc.disciplines : []),
+        ...(Array.isArray(teacherProfile?.disciplines) ? teacherProfile!.disciplines : []),
+      ])
+    );
+    setFormUserArea(userAcc.area || teacherProfile?.area || 'LGG');
+    setFormUserDisciplines(mergedDiscs);
+    setFormUserCustomDiscipline('');
+    setFormUserWeeklyLimit(userAcc.weeklyLimit || teacherProfile?.weeklyLimit || 32);
+    setFormUserNotes(userAcc.notes || '');
+    setIsUserFormModalOpen(true);
+  };
+
+  const userModalCatalogDisciplines = useMemo(() => {
+    const sId = formUserSchoolId || activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID;
+    const ws = storageService.getTimetableWorkspace(sId, activeAcademicYear);
+    return getAllCatalogDisciplines(ws);
+  }, [formUserSchoolId, activeSchoolId, currentUser.schoolId, activeAcademicYear, isUserFormModalOpen]);
+
+  const handleSaveUserAccount = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!novoNomeUsuario.trim()) {
-      showToast('⚠️ Digite o nome do usuário.', 'erro');
+    const cleanName = formUserName.trim();
+    const cleanEmail = normalizeEmailInput(formUserEmail);
+
+    if (!cleanName) {
+      showToast('Digite o nome completo do servidor.', 'erro');
       return;
     }
-    if (!novoPinUsuario || novoPinUsuario.length !== 4 || !/^\d{4}$/.test(novoPinUsuario)) {
-      showToast('⚠️ A senha PIN deve ter exatamente 4 dígitos numéricos.', 'erro');
+    if (!cleanEmail || !isValidGoogleEmail(cleanEmail)) {
+      showToast('Informe um E-mail Google válido (ex: servidor@gmail.com).', 'erro');
+      return;
+    }
+    if (formUserRole === 'super_admin' && !isUniversalMaster) {
+      showToast('Apenas o Painel Master pode atribuir o perfil Super Admin.', 'erro');
       return;
     }
 
+    const targetSchoolId =
+      formUserRole === 'super_admin'
+        ? undefined
+        : isUniversalMaster
+        ? formUserSchoolId || activeSchoolId || DEFAULT_SCHOOL_ID
+        : currentUser.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID;
+
+    if (formUserRole !== 'super_admin' && !targetSchoolId) {
+      showToast('Selecione a unidade escolar vinculada ao servidor.', 'erro');
+      return;
+    }
+
+    const targetAccountYear =
+      formUserRole === 'super_admin'
+        ? undefined
+        : editingUserAccount?.anoLetivo ?? activeAcademicYear;
+
+    const duplicate = usuarios.find(u => {
+      if (u.id === editingUserAccount?.id) return false;
+      if (!u.email || normalizeEmailInput(u.email) !== cleanEmail) return false;
+      if (formUserRole === 'super_admin' || u.role === 'super_admin' || u.isUniversal) {
+        return true;
+      }
+      const sameSchool = (u.schoolId || DEFAULT_SCHOOL_ID) === targetSchoolId;
+      const sameYear = matchesAcademicYear(u.anoLetivo, targetAccountYear ?? activeAcademicYear);
+      return sameSchool && sameYear;
+    });
+    if (duplicate) {
+      showToast(
+        `Já existe um cadastro em ${targetAccountYear ?? activeAcademicYear} com o e-mail ${cleanEmail} (${duplicate.name}).`,
+        'erro'
+      );
+      return;
+    }
+
+    setIsSavingUser(true);
     try {
-      const username = novoNomeUsuario
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z0-9]/g, '.')
-        .replace(/\.+/g, '.')
-        .replace(/^\.|\.$/g, '');
+      const username = cleanEmail.split('@')[0] || `user.${Date.now()}`;
+      const isTeachingRole = formUserRole === 'professor' || formUserRole === 'gestao_paac';
+      const cleanedDisciplines = isTeachingRole
+        ? Array.from(new Set(formUserDisciplines.map(d => d.trim()).filter(Boolean)))
+        : undefined;
 
-      const targetSchoolId = activeSchoolId || currentUser.schoolId || storageService.getActiveSchoolId();
-
-      const novoUsuario: UserAccount = {
-        id: `usr-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-        name: novoNomeUsuario.trim(),
-        username: username || `user.${Date.now()}`,
-        role: novoCargoUsuario,
-        roleLabel: getRoleLabel(novoCargoUsuario),
-        pin: novoPinUsuario,
-        active: true,
-        createdAt: new Date().toISOString(),
-        notes: novoNotasUsuario.trim(),
+      const accountPayload: UserAccount = {
+        ...(editingUserAccount || {}),
+        id: editingUserAccount?.id || `usr-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        name: cleanName,
+        email: cleanEmail,
+        username: editingUserAccount?.username || username,
+        role: formUserRole,
+        roleLabel: getRoleLabel(formUserRole),
+        active: formUserActive,
+        isUniversal: formUserRole === 'super_admin',
+        isAeeSpecialist: formUserIsAeeSpecialist === true ? true : undefined,
+        area: isTeachingRole ? formUserArea || 'LGG' : undefined,
+        disciplines: cleanedDisciplines,
+        weeklyLimit: isTeachingRole ? Math.max(1, Number(formUserWeeklyLimit) || 32) : undefined,
+        createdAt: editingUserAccount?.createdAt || new Date().toISOString(),
+        notes: formUserNotes.trim(),
         schoolId: targetSchoolId,
+        anoLetivo: targetAccountYear,
+        defaultSchoolId: formUserRole === 'super_admin' ? (formUserSchoolId || undefined) : undefined,
       };
+      delete (accountPayload as any).pin;
 
-      const updated = [...usuarios, novoUsuario];
+      const updated = editingUserAccount
+        ? usuarios.map(u => (u.id === editingUserAccount.id ? accountPayload : u))
+        : [...usuarios, accountPayload];
+
       setUsuarios(updated);
       storageService.setUsers(updated);
-      await firestoreService.saveUser(novoUsuario, targetSchoolId);
+      await firestoreService.saveUser(accountPayload, targetSchoolId);
 
-      setIsNovoUsuarioModalOpen(false);
-      setNovoNomeUsuario('');
-      setNovoPinUsuario('1234');
-      setNovoNotasUsuario('');
-      showToast(`✅ Usuário ${novoUsuario.name} cadastrado com sucesso!`);
+      // Vínculo automático às vagas "Sem Professor (Aguardando Docente)" e horários já gerados
+      let autoLinkSummary = '';
+      if (isTeachingRole && formUserActive && targetSchoolId) {
+        const targetWs = storageService.getTimetableWorkspace(targetSchoolId, activeAcademicYear);
+        const targetClasses =
+          targetSchoolId === (currentSchool?.id || activeSchoolId)
+            ? classes
+            : storageService.getClasses(targetSchoolId);
+        const linkResult = autoLinkTeacherToPendingDemands(
+          targetWs,
+          targetClasses,
+          accountPayload
+        );
+
+        if (linkResult.changed) {
+          storageService.saveTimetableWorkspace(
+            linkResult.workspace,
+            true,
+            targetSchoolId,
+            activeAcademicYear
+          );
+          if (!isDemoModeActive()) {
+            await firestoreService
+              .saveTimetableWorkspace(linkResult.workspace, targetSchoolId, activeAcademicYear)
+              .catch(() => {});
+          }
+        }
+
+        if (linkResult.linkedDemandsCount > 0 || linkResult.filledSlotsCount > 0) {
+          autoLinkSummary = ` Vínculo automático: ${linkResult.linkedDemandsCount} demanda(s) (${linkResult.linkedLessonsCount} aulas em ${linkResult.linkedClasses.join(', ') || 'turmas pendentes'})${
+            linkResult.filledSlotsCount > 0
+              ? ` e ${linkResult.filledSlotsCount} horário(s) preenchidos na grade.`
+              : '.'
+          }`;
+
+          registrarAuditoria(
+            'AUTO_VINCULO_DOCENTE_ATRIBUICAO',
+            'grade_calendario',
+            accountPayload.id,
+            `Vínculo automático de ${accountPayload.name} (${accountPayload.roleLabel}) no ano ${activeAcademicYear}: ${linkResult.linkedDemandsCount} demanda(s) / ${linkResult.linkedLessonsCount} aula(s) atribuída(s) e ${linkResult.filledSlotsCount} slot(s) preenchidos na grade.`,
+            { schoolId: targetSchoolId }
+          );
+        }
+      }
+
+      onRefresh();
+      setIsUserFormModalOpen(false);
+      setEditingUserAccount(null);
+      showToast(
+        (editingUserAccount
+          ? `Cadastro de ${accountPayload.name} atualizado com sucesso!`
+          : `Usuário ${accountPayload.name} (${cleanEmail}) cadastrado com acesso Google!`) +
+          autoLinkSummary,
+        'sucesso',
+        autoLinkSummary ? 7000 : 4000
+      );
     } catch (err: any) {
-      showToast('Erro ao criar usuário: ' + err.message, 'erro');
+      showToast('Erro ao salvar usuário: ' + (err?.message || 'tente novamente.'), 'erro');
+    } finally {
+      setIsSavingUser(false);
     }
   };
 
-  const handleSalvarPinUsuario = async () => {
-    if (!selectedUserForPin) return;
-
-    const isMasterTarget =
-      selectedUserForPin.id === 'usr-master' ||
-      selectedUserForPin.role === 'super_admin' ||
-      selectedUserForPin.isUniversal === true;
-
-    if (isMasterTarget) {
-      const validation = validateMasterPassword(novoPinEdit);
-      if (!validation.isValid) {
-        showToast(
-          '⚠️ A Senha Master deve ter de 8 a 16 caracteres, incluindo pelo menos 1 Maiúscula, 1 Minúscula, 1 Número e 1 Caractere Especial.',
-          'erro'
-        );
-        return;
-      }
-
-      try {
-        const cleanPwd = novoPinEdit.trim();
-        const updatedUser = { ...selectedUserForPin, pin: cleanPwd };
-        storageService.updateUserPin('usr-master', cleanPwd);
-        const updatedList = usuarios.map(u => (u.id === selectedUserForPin.id ? updatedUser : u));
-        setUsuarios(updatedList);
-        await firestoreService.saveUser(updatedUser);
-
-        setSelectedUserForPin(null);
-        setNovoPinEdit('');
-        setShowMasterPinModal(false);
-        showToast('✅ Senha Forte do Painel Master Global atualizada com sucesso!');
-      } catch (err: any) {
-        showToast('Erro ao atualizar Senha Master: ' + err.message, 'erro');
-      }
+  const handleToggleUserActive = async (target: UserAccount) => {
+    if (
+      target.email?.toLowerCase() === MASTER_ADMIN_EMAIL.toLowerCase() ||
+      target.id === currentUser.id
+    ) {
+      showToast('Não é permitido desativar a própria conta autenticada.', 'erro');
       return;
     }
-
-    if (!novoPinEdit || !/^\d{4}$/.test(novoPinEdit)) {
-      showToast('⚠️ O PIN do operador escolar deve conter exatamente 4 dígitos numéricos.', 'erro');
-      return;
-    }
-
+    const updatedUser: UserAccount = {
+      ...target,
+      active: target.active === false ? true : false,
+    };
+    const updatedList = usuarios.map(u => (u.id === target.id ? updatedUser : u));
+    setUsuarios(updatedList);
+    storageService.setUsers(updatedList);
     try {
-      const updatedUser = { ...selectedUserForPin, pin: novoPinEdit };
-      const updatedList = usuarios.map(u => (u.id === selectedUserForPin.id ? updatedUser : u));
-      setUsuarios(updatedList);
-      storageService.setUsers(updatedList);
-      await firestoreService.saveUser(updatedUser);
-
-      setSelectedUserForPin(null);
-      setNovoPinEdit('');
-      showToast(`✅ Senha PIN de ${updatedUser.name} alterada para ${novoPinEdit}!`);
+      await firestoreService.saveUser(updatedUser, updatedUser.schoolId);
+      showToast(
+        updatedUser.active
+          ? `Acesso reativado para ${updatedUser.name}.`
+          : `Acesso bloqueado (inativo) para ${updatedUser.name}.`
+      );
     } catch (err: any) {
-      showToast('Erro ao atualizar PIN: ' + err.message, 'erro');
+      showToast('Erro ao atualizar status do usuário: ' + (err?.message || ''), 'erro');
     }
   };
 
   const handleConfirmDeleteUser = async () => {
     if (!userToDelete) return;
-    if (userToDelete.isUniversal || userToDelete.role === 'super_admin') {
-      showToast('⚠️ O perfil do Proprietário Universal não pode ser excluído.', 'erro');
+    if (
+      userToDelete.isUniversal ||
+      userToDelete.role === 'super_admin' ||
+      userToDelete.email?.toLowerCase() === MASTER_ADMIN_EMAIL.toLowerCase()
+    ) {
+      showToast('O perfil do Proprietário Universal não pode ser excluído.', 'erro');
       setUserToDelete(null);
       return;
     }
@@ -1165,82 +1190,240 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     }
   };
 
-  const toggleRevealPin = (userId: string) => {
-    setRevealedPins(prev => ({ ...prev, [userId]: !prev[userId] }));
-  };
-
   return (
     <div className="space-y-6">
-      {/* Top Banner do Gerenciador */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-3.5">
-          <div className={`w-12 h-12 rounded-2xl text-white flex items-center justify-center shadow-md shrink-0 ${isUniversalMaster ? 'bg-indigo-700' : 'bg-purple-700'}`}>
-            {isUniversalMaster ? <Shield className="w-6 h-6" /> : <Settings className="w-6 h-6" />}
-          </div>
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-xl font-black text-slate-900 tracking-tight">
-                {isUniversalMaster
-                  ? 'Painel Master Global • Gestão de Escolas & Configurações'
-                  : 'Gerenciador Central & Cadastros do Sistema'}
-              </h1>
-              <span className={`text-[11px] font-extrabold px-2.5 py-0.5 rounded-full border ${
-                isUniversalMaster
-                  ? 'bg-amber-100 text-amber-900 border-amber-300'
-                  : 'bg-purple-100 text-purple-900 border-purple-200'
-              }`}>
-                {isUniversalMaster ? '🛡️ Painel Master Global (SaaS)' : `🏫 ${currentSchool?.name || 'Unidade Escolar'}`}
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 font-medium mt-0.5">
-              {isUniversalMaster
-                ? 'Gerencie todas as Unidades Escolares, libere módulos contratados e auxilie na configuração individual de cada escola.'
-                : 'Configure turmas, estudantes, motivos de ocorrência, grade de horários, tablets, usuários e integrações em nuvem.'}
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap">
-          {isUniversalMaster && (
+      {/* Cabeçalho e Submenus Padronizados do Módulo */}
+      <ModuleHeaderShell
+        icon={isUniversalMaster ? <Shield className="w-5 h-5" /> : <Settings className="w-5 h-5" />}
+        title={isUniversalMaster ? 'Painel Master' : 'Gerenciador'}
+        helpTitle={isUniversalMaster ? 'Painel Master Global' : 'Gerenciador Central'}
+        helpContent={
+          isUniversalMaster
+            ? 'Gerencie unidades escolares, libere módulos, controle a transição de ciclo letivo (2026/2027) e cadastre servidores por e-mail Google com isolamento total de dados.'
+            : 'Configure turmas, estudantes, motivos e medidas de ocorrência, horários de aula, parâmetros de equipamentos, contas Google autorizadas e integrações em nuvem.'
+        }
+        hideArchivedBanner={activeSubTab === 'virada_2027' || activeSubTab === 'escolas'}
+        actions={
+          <>
+            {onOpenNotifications && (
+              <button
+                type="button"
+                onClick={onOpenNotifications}
+                className={`px-3 py-1.5 rounded-lg font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap border ${
+                  urgentNotificationCount > 0
+                    ? 'bg-rose-50 hover:bg-rose-100 text-rose-800 border-rose-200'
+                    : notificationCount > 0
+                    ? 'bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border-indigo-200'
+                    : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
+                }`}
+                title="Abrir Central de Alertas e Lembretes"
+              >
+                <Bell className="w-3.5 h-3.5" />
+                <span>Alertas</span>
+                {notificationCount > 0 && (
+                  <span
+                    className={`min-w-[18px] h-[18px] px-1 rounded-full text-white text-[10px] font-black flex items-center justify-center tabular-nums ${
+                      urgentNotificationCount > 0 ? 'bg-rose-600' : 'bg-indigo-600'
+                    }`}
+                  >
+                    {notificationCount > 99 ? '99+' : notificationCount}
+                  </span>
+                )}
+              </button>
+            )}
+            {onExportOfflineBackup && (
+              <button
+                type="button"
+                onClick={onExportOfflineBackup}
+                className="px-3 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                title="Baixar arquivo JSON com backup completo dos dados"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Backup</span>
+              </button>
+            )}
+            {onOpenRestoreBackup && !isDemoMode && (
+              <button
+                type="button"
+                onClick={onOpenRestoreBackup}
+                className="px-3 py-1.5 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                title="Restaurar arquivo JSON de backup diretamente para o Firebase Cloud"
+              >
+                <Upload className="w-3.5 h-3.5 text-amber-600" />
+                <span>Restaurar</span>
+              </button>
+            )}
+            {isUniversalMaster && !isDemoMode && onStartDemoSimulation && (
+              <button
+                type="button"
+                onClick={onStartDemoSimulation}
+                className="px-3.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold rounded-lg text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shadow-xs border border-amber-600/50"
+                title="Abrir ambiente local isolado com dados fictícios 2027 sem gravar nada no Firebase"
+              >
+                <FlaskConical className="w-3.5 h-3.5" />
+                <span>Modo Simulação</span>
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => {
-                const masterAcc = storageService.getMasterUser();
-                setSelectedUserForPin(masterAcc);
-                setNovoPinEdit(masterAcc.pin || 'Master@2026');
-                setShowMasterPinModal(false);
-              }}
-              className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold rounded-xl text-xs flex items-center gap-1.5 transition-all cursor-pointer"
-              title="Cadastrar ou alterar Senha Forte do Painel Master Global (8 a 16 caracteres)"
+              onClick={onRefresh}
+              className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold rounded-lg text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              title="Recarregar todos os cadastros"
             >
-              <KeyRound className="w-3.5 h-3.5 text-amber-700" />
-              <span>Cadastrar Senha Forte Master</span>
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Atualizar</span>
             </button>
-          )}
-          <button
-            type="button"
-            onClick={onRefresh}
-            className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs flex items-center gap-1.5 transition-all cursor-pointer"
-            title="Recarregar todos os cadastros"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-            <span>Atualizar</span>
-          </button>
-        </div>
-      </div>
+          </>
+        }
+        tabs={[
+          ...(isUniversalMaster
+            ? ([
+                {
+                  id: 'escolas',
+                  label: 'Unidades',
+                  description:
+                    'Cadastre escolas, controle módulos liberados e gerencie a transição de ano letivo (2026 / 2027).',
+                  tone: 'indigo',
+                  icon: <Building2 className="w-5 h-5" />,
+                  badge: `${allSchools.length} escolas`,
+                },
+              ] as ModuleTabItem[])
+            : []),
+          ...(canManageYearTurnaround
+            ? ([
+                {
+                  id: 'virada_2027',
+                  label: 'Virada 2027',
+                  description:
+                    'Arquive 2026 com backup automático, libere 2027, renove a equipe e cadastre novos servidores.',
+                  tone: 'amber',
+                  icon: <Calendar className="w-5 h-5" />,
+                  badge: '2026 → 2027',
+                },
+              ] as ModuleTabItem[])
+            : []),
+          {
+            id: 'horarios_escola',
+            label: 'Horários & PEI',
+            description:
+              'Configure horários das aulas, intervalos, almoço e horários fixos PEI (Tutoria, Clube Juvenil e ATPCG concomitante).',
+            tone: 'indigo',
+            icon: <Clock className="w-5 h-5" />,
+          },
+          {
+            id: 'calendario_letivo',
+            label: 'Calendário Letivo',
+            description:
+              'Defina bimestres, feriados, conselhos de classe, reuniões pedagógicas e Sábados Letivos do ano escolar.',
+            tone: 'teal',
+            icon: <Calendar className="w-5 h-5" />,
+            badge: String(activeAcademicYear),
+          },
+          {
+            id: 'curriculo_priorizado',
+            label: 'Currículo',
+            description:
+              'Upload do Guia do Currículo Priorizado (PDF ou Excel) para pré-preencher os planos docentes.',
+            tone: 'teal',
+            icon: <BookOpen className="w-5 h-5" />,
+          },
+          {
+            id: 'busca_ativa',
+            label: 'Turmas & Alunos',
+            description:
+              'Cadastre turmas, importe listas de alunos em lote e atualize matrículas e telefones.',
+            tone: 'blue',
+            icon: <School className="w-5 h-5" />,
+            badge: `${classes.length}T · ${students.length}A`,
+          },
+          {
+            id: 'ocorrencias',
+            label: 'Ocorrências',
+            description:
+              'Personalize motivos de ocorrência, medidas educativas e assistente IA.',
+            tone: 'amber',
+            icon: <AlertTriangle className="w-5 h-5" />,
+            badge: ocorrenciasDb.ocorrencias.length,
+          },
+          {
+            id: 'tablets',
+            label: 'Equipamentos',
+            description:
+              'Inventário patrimonial central: cadastre tipos e unidades com status Em uso, Em reparo e Quebrado/Avariado.',
+            tone: 'sky',
+            icon: <Tablet className="w-5 h-5" />,
+            badge: equipmentInventoryCount > 0 ? `${equipmentInventoryCount} un.` : undefined,
+          },
+          {
+            id: 'usuarios',
+            label: 'Usuários',
+            description:
+              'Cadastre servidores pelo E-mail Google, defina perfis de acesso e controle contas ativas.',
+            tone: 'purple',
+            icon: <Users className="w-5 h-5" />,
+            badge: usuariosFiltrados.length,
+          },
+          {
+            id: 'integracoes',
+            label: 'Backup',
+            description:
+              'Status do banco em nuvem Firebase, WhatsApp institucional, backups e restauração.',
+            tone: 'emerald',
+            icon: <Database className="w-5 h-5" />,
+          },
+          {
+            id: 'auditoria_lgpd',
+            label: 'Auditoria LGPD',
+            description:
+              'Trilha imutável de auditoria (audit_logs) com filtros e emissão do Relatório de Transparência LGPD por Estudante.',
+            tone: 'rose',
+            icon: <ShieldCheck className="w-5 h-5" />,
+            badge: 'LGPD',
+          },
+        ]}
+        activeTabId={activeSubTab}
+        onSelectTab={id => setActiveSubTab(id as SystemConfigSubTab)}
+      />
+
+      {/* TORRE DE CONTROLE MULTI-ESCOLAS (Exibida no topo do Painel Master Global) */}
+      {isUniversalMaster && (activeSubTab === 'hub' || activeSubTab === 'escolas') && (
+        <Suspense
+          fallback={
+            <div className="p-6 bg-white rounded-2xl border border-slate-200 text-center text-xs text-slate-500">
+              Carregando Torre de Controle Multi-Escolas...
+            </div>
+          }
+        >
+          <MasterControlTower
+            schools={allSchools}
+            activeSchoolId={activeSchoolId}
+            onSelectSchool={schoolId => {
+              setActiveSchoolId(schoolId);
+              if (onSelectSchool) onSelectSchool(schoolId);
+            }}
+            onOpenArchiveForSchool={schoolId => {
+              setArchiveModalSchoolId(schoolId);
+              setIsArchiveModalOpen(true);
+            }}
+            onOpenSchoolList={
+              activeSubTab === 'hub' ? () => setActiveSubTab('escolas') : undefined
+            }
+          />
+        </Suspense>
+      )}
 
       {/* Barra de Unidade em Auxílio (Exibida ao Master quando está auxiliando abas internas de uma escola) */}
-      {isUniversalMaster && activeSubTab !== 'escolas' && (
-        <div className="bg-indigo-950 text-white rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm border border-indigo-800">
+      {isUniversalMaster && activeSubTab !== 'escolas' && activeSubTab !== 'hub' && (
+        <div className="bg-indigo-950 text-white rounded-xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs border border-indigo-800">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center shrink-0">
-              <Building2 className="w-5 h-5 text-white" />
+            <div className="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center shrink-0">
+              <Building2 className="w-4 h-4 text-white" />
             </div>
             <div>
-              <div className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-300">
-                Modo de Auxílio Técnico Master • Configurando Unidade Escolar:
+              <div className="text-[10px] font-bold uppercase tracking-wider text-indigo-300">
+                Configurando Unidade Escolar
               </div>
-              <div className="text-sm font-black text-white">
+              <div className="text-sm font-bold text-white">
                 {allSchools.find(s => s.id === activeSchoolId)?.name || currentSchool?.name || 'Unidade Escolar'}
               </div>
             </div>
@@ -1254,7 +1437,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                 setActiveSchoolId(newId);
                 if (onSelectSchool) onSelectSchool(newId);
               }}
-              className="px-3 py-1.5 rounded-xl bg-slate-900 border border-indigo-500/40 text-white text-xs font-bold cursor-pointer"
+              className="px-3 py-1.5 rounded-lg bg-slate-900 border border-indigo-500/40 text-white text-xs font-semibold cursor-pointer"
             >
               {allSchools.map(s => (
                 <option key={s.id} value={s.id}>
@@ -1266,9 +1449,9 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
             <button
               type="button"
               onClick={() => setActiveSubTab('escolas')}
-              className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold cursor-pointer transition-colors"
+              className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold cursor-pointer transition-colors"
             >
-              Voltar para Lista de Escolas
+              Lista de Escolas
             </button>
           </div>
         </div>
@@ -1301,154 +1484,280 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         </div>
       )}
 
-      {/* Menu Superior de Sub-Abas do Gerenciador */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-1.5 shadow-2xs flex overflow-x-auto no-scrollbar gap-1">
-        {isUniversalMaster && (
-          <button
-            type="button"
-            onClick={() => setActiveSubTab('escolas')}
-            className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2 ${
-              activeSubTab === 'escolas'
-                ? 'bg-indigo-700 text-white shadow-xs'
-                : 'text-slate-700 hover:bg-slate-100'
-            }`}
-          >
-            <Building2 className="w-4 h-4" />
-            <span>🏢 Unidades Escolares (Master)</span>
-            <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono font-bold ${
-              activeSubTab === 'escolas' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'
-            }`}>
-              {allSchools.length} {allSchools.length === 1 ? 'Escola' : 'Escolas'}
-            </span>
-          </button>
+      {/* Aviso discreto quando o ano letivo selecionado está arquivado (somente consulta) */}
+      {isArchivedActiveYear &&
+        activeSubTab !== 'virada_2027' &&
+        activeSubTab !== 'escolas' &&
+        activeSubTab !== 'auditoria_lgpd' && (
+          <div className="p-3.5 rounded-xl border border-amber-300 bg-amber-50 text-amber-950 text-xs flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 text-amber-700 shrink-0" />
+              <span>
+                <strong>Ano {activeAcademicYear} Arquivado • Somente Consulta:</strong> consultas e exportações permanecem liberadas, mas alterações operacionais ficam bloqueadas.
+              </span>
+            </div>
+            {canManageYearTurnaround && (
+              <button
+                type="button"
+                onClick={() => setActiveSubTab('virada_2027')}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] cursor-pointer transition-colors"
+              >
+                Abrir Virada 2027
+              </button>
+            )}
+          </div>
         )}
 
-        <button
-          type="button"
-          onClick={() => setActiveSubTab('busca_ativa')}
-          className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2 ${
-            activeSubTab === 'busca_ativa'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'text-slate-700 hover:bg-slate-100'
-          }`}
+      {/* ========================================================================= */}
+      {/* CONTEÚDO DA SUB-ABA: VIRADA DE ANO & EQUIPE 2027 (Admin / Master)         */}
+      {/* ========================================================================= */}
+      {activeSubTab === 'virada_2027' && canManageYearTurnaround && (
+        <Suspense
+          fallback={
+            <div className="p-8 text-center text-xs text-slate-500">
+              Carregando painel de Virada de Ano &amp; Equipe 2027...
+            </div>
+          }
         >
-          <School className="w-4 h-4" />
-          <span>📋 Busca Ativa & Alunos</span>
-          <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono font-bold ${
-            activeSubTab === 'busca_ativa' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'
-          }`}>
-            {classes.length}T / {students.length}A
-          </span>
-        </button>
+          <YearTransitionTab
+            school={activeSchoolObj}
+            currentUser={currentUser}
+            allUsers={usuarios}
+            classes={classes}
+            activeAcademicYear={activeAcademicYear}
+            onUsersUpdated={nextUsers => {
+              setUsuarios(nextUsers);
+              storageService.setUsers(nextUsers);
+            }}
+            onSchoolUpdated={handleSchoolStatusChanged}
+            onChangeAcademicYear={onChangeAcademicYear}
+            onNavigateToModule={onNavigateToModule}
+            onRefresh={onRefresh}
+            showToast={showToast}
+          />
+        </Suspense>
+      )}
 
-        <button
-          type="button"
-          onClick={() => setActiveSubTab('ocorrencias')}
-          className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2 ${
-            activeSubTab === 'ocorrencias'
-              ? 'bg-amber-600 text-white shadow-xs'
-              : 'text-slate-700 hover:bg-slate-100'
-          }`}
+      {/* ========================================================================= */}
+      {/* CONTEÚDO DA SUB-ABA: HORÁRIOS DE AULAS, INTERVALOS & FIXOS PEI            */}
+      {/* ========================================================================= */}
+      {activeSubTab === 'horarios_escola' && (
+        <Suspense
+          fallback={
+            <div className="p-8 text-center text-xs text-slate-500">
+              Carregando estrutura de Horários &amp; PEI...
+            </div>
+          }
         >
-          <AlertTriangle className="w-4 h-4" />
-          <span>🚨 Ocorrências & Grade</span>
-          <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono font-bold ${
-            activeSubTab === 'ocorrencias' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'
-          }`}>
-            {ocorrenciasDb.ocorrencias.length} Motivos
-          </span>
-        </button>
+          <SchoolScheduleConfigTab
+            schoolId={activeSchoolId}
+            school={activeSchoolObj}
+            currentUser={currentUser}
+            classes={classes}
+            activeAcademicYear={activeAcademicYear}
+            onChangeAcademicYear={onChangeAcademicYear}
+            isArchivedYear={isArchivedActiveYear}
+            onSaved={onRefresh}
+            showToast={showToast}
+          />
+        </Suspense>
+      )}
 
-        <button
-          type="button"
-          onClick={() => setActiveSubTab('tablets')}
-          className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2 ${
-            activeSubTab === 'tablets'
-              ? 'bg-sky-600 text-white shadow-xs'
-              : 'text-slate-700 hover:bg-slate-100'
-          }`}
+      {/* ========================================================================= */}
+      {/* CONTEÚDO DA SUB-ABA: CALENDÁRIO LETIVO (CENTRALIZADO)                     */}
+      {/* ========================================================================= */}
+      {activeSubTab === 'calendario_letivo' && (
+        <Suspense
+          fallback={
+            <div className="p-8 text-center text-xs text-slate-500">
+              Carregando Calendário Letivo...
+            </div>
+          }
         >
-          <Tablet className="w-4 h-4" />
-          <span>📱 Agendamento de Equipamentos</span>
-          <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold font-mono ${
-            activeSubTab === 'tablets' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'
-          }`}>
-            {tabletsDb.horarios.length} Aulas
-          </span>
-        </button>
+          <SchoolCalendarPanel
+            currentUser={currentUser}
+            canEdit={!isArchivedActiveYear}
+            activeAcademicYear={activeAcademicYear}
+            school={activeSchoolObj}
+            onChangeAcademicYear={onChangeAcademicYear}
+            onSaved={onRefresh}
+          />
+        </Suspense>
+      )}
 
-        <button
-          type="button"
-          onClick={() => setActiveSubTab('usuarios')}
-          className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2 ${
-            activeSubTab === 'usuarios'
-              ? 'bg-purple-600 text-white shadow-xs'
-              : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <KeyRound className="w-4 h-4" />
-          <span>👥 Usuários & Senhas PIN</span>
-          <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono font-bold ${
-            activeSubTab === 'usuarios' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'
-          }`}>
-            {usuariosFiltrados.length} Contas
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveSubTab('integracoes')}
-          className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2 ${
-            activeSubTab === 'integracoes'
-              ? 'bg-emerald-600 text-white shadow-xs'
-              : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <Database className="w-4 h-4" />
-          <span>☁️ Nuvem & Integrações</span>
-        </button>
-      </div>
+      {/* ========================================================================= */}
+      {/* CONTEÚDO DA SUB-ABA: BASE DO GUIA DO CURRÍCULO PRIORIZADO (MASTER)        */}
+      {/* ========================================================================= */}
+      {activeSubTab === 'curriculo_priorizado' && (
+        <Suspense fallback={<div className="p-8 text-center text-xs text-slate-500">Carregando Base Curricular...</div>}>
+          <PrioritizedCurriculumManager
+            schoolId={activeSchoolId}
+            currentUser={currentUser}
+            curricula={masterCurricula}
+            activeYear={activeAcademicYear || DEFAULT_ACADEMIC_YEAR}
+          />
+        </Suspense>
+      )}
 
       {/* ========================================================================= */}
       {/* CONTEÚDO DA SUB-ABA 0: UNIDADES ESCOLARES (Exclusivo Painel Master)       */}
       {/* ========================================================================= */}
       {activeSubTab === 'escolas' && isUniversalMaster && (
         <div className="space-y-6">
-          {/* Top Banner de Gestão Multi-Escolas */}
-          <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 rounded-3xl p-6 sm:p-8 text-white shadow-md border border-slate-800">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-              <div className="space-y-2">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/30 text-indigo-300 text-xs font-extrabold uppercase tracking-wider border border-indigo-400/40">
-                    EduScope 360 SaaS • Painel Master Global
-                  </span>
-                  <span className="text-slate-400 text-xs">• Isolamento Total por Unidade Escolar</span>
+          {/* Card Destaque: Modo Simulação (Demonstração 2027) — Exclusivo Master Global */}
+          {!isDemoMode && onStartDemoSimulation && (
+            <div className="rounded-2xl border-2 border-amber-300 bg-gradient-to-r from-amber-50 via-white to-indigo-50/70 p-5 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+              <div className="flex items-start gap-3.5">
+                <div className="w-11 h-11 rounded-xl bg-amber-500 text-slate-950 flex items-center justify-center shrink-0 shadow-xs">
+                  <FlaskConical className="w-5 h-5" />
                 </div>
-                <h3 className="text-xl sm:text-2xl font-black text-white">
-                  Central Global de Unidades Escolares
-                </h3>
-                <p className="text-xs sm:text-sm text-slate-300 max-w-2xl leading-relaxed">
-                  Perfil exclusivo para liberar ou bloquear módulos de acordo com o plano de cada instituição e prestar auxílio técnico nos cadastros (turmas, estudantes, grade, motivos, tablets e operadores) sem interferir na operação diária da escola.
-                </p>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-sm font-black text-slate-900">
+                      Modo Simulação — Demonstração 2027 (Sandbox 100% Local)
+                    </h3>
+                    <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-200 text-amber-950 border border-amber-300">
+                      Zero gravação no Firebase
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 mt-1 leading-relaxed max-w-3xl">
+                    Carregue instantaneamente a unidade fictícia <strong>EE Prof. Antônio Carlos — PEI (Demonstração 2027)</strong> com <strong>6 turmas</strong> (6º A, 7º B, 8º A, 9º A, 1ª Série A e 2ª Série B), <strong>120 estudantes</strong> (com perfis Inclusão/DUA e 6 casos em busca ativa), frequência diária, entradas e saídas, ocorrências, tablets e calendário 2027. Ideal para apresentações e testes de perfil sem tocar no banco real.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onStartDemoSimulation}
+                className="px-4 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-colors whitespace-nowrap shrink-0 border border-amber-600/40"
+              >
+                <FlaskConical className="w-4 h-4" />
+                <span>Iniciar Modo Simulação (Demo 2027)</span>
+              </button>
+            </div>
+          )}
+
+          {/* Seção Global: Ciclo Letivo e Transição (2026 Vigente + Liberação de 2027) */}
+          <div className="bg-white rounded-2xl border border-indigo-200 p-5 shadow-2xs space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-700 flex items-center justify-center shrink-0">
+                  <Calendar className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-slate-900 flex items-center gap-2 flex-wrap">
+                    <span>Ciclo Letivo e Transição (Configuração Global)</span>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                      {allSchools.filter(s => getSchoolAcademicCycle(s).anoVigente === 2026).length} escola(s) em 2026
+                    </span>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 border border-blue-200">
+                      {allSchools.filter(s => getSchoolAcademicCycle(s).ano2027Liberado).length} com 2027 liberado
+                    </span>
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Mantenha 2026 como ano vigente para a operação diária e libere o ambiente isolado de planejamento de 2027 quando desejar.
+                  </p>
+                </div>
               </div>
 
-              <div className="flex items-center gap-3 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 self-start md:self-auto">
                 <button
                   type="button"
-                  onClick={openNewSchoolModal}
-                  className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs flex items-center gap-2 cursor-pointer shadow-md transition-colors"
+                  onClick={() => {
+                    setArchiveModalSchoolId(activeSchoolId || allSchools[0]?.id || '');
+                    setIsArchiveModalOpen(true);
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-900 border border-indigo-200 font-bold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
                 >
-                  <Plus className="w-4 h-4" />
-                  <span>Cadastrar Nova Escola</span>
+                  <Archive className="w-4 h-4 text-indigo-700 shrink-0" />
+                  <span>Exportar Arquivo Histórico do Ano (.json)</span>
                 </button>
+
+                {allSchools.some(s => getSchoolAcademicCycle(s).anoVigente < 2027) && (
+                  <button
+                    type="button"
+                    onClick={() => openTransition2027Modal({ scope: 'global' })}
+                    className="px-3.5 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-950 border border-amber-300 font-bold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+                    <span>Definir 2027 como Ano Vigente (Encerrar ciclo 2026)</span>
+                  </button>
+                )}
               </div>
             </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-3 border-t border-slate-100 items-end">
+              <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={globalAno2027Liberado}
+                  onChange={e => setGlobalAno2027Liberado(e.target.checked)}
+                  className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500"
+                />
+                <div className="text-xs">
+                  <strong className="block text-slate-900">Liberar ambiente de planejamento 2027</strong>
+                  <span className="text-[11px] text-slate-500">
+                    Exibe o seletor [2026 • Ano Vigente] / [2027 • Planejamento] no cabeçalho.
+                  </span>
+                </div>
+              </label>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase tracking-wider mb-1">
+                  Perfil com Acesso a 2027
+                </label>
+                <select
+                  value={globalPerfilAcesso2027}
+                  onChange={e => setGlobalPerfilAcesso2027(e.target.value as SchoolYearAccessProfile)}
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-800"
+                >
+                  <option value="apenas_gestao_master">Apenas Gestão Escolar e Master</option>
+                  <option value="toda_escola">Toda a Escola (Gestão, Professores e AOE)</option>
+                </select>
+              </div>
+
+              <button
+                type="button"
+                disabled={isApplyingGlobalCycle}
+                onClick={handleApplyGlobalCycleConfig}
+                className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer transition-colors disabled:opacity-50"
+              >
+                {isApplyingGlobalCycle ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Save className="w-4 h-4" />
+                )}
+                <span>Aplicar a Todas as Escolas</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Barra de Ação Multi-Escolas */}
+          <div className="bg-white rounded-xl border border-slate-200 px-4 py-3.5 shadow-2xs flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <h3 className="text-base font-bold text-slate-900">
+                Unidades Escolares Cadastradas ({allSchools.length})
+              </h3>
+              <InfoTooltip
+                title="Gestão Multi-Escolas"
+                content="Libere ou bloqueie módulos de acordo com o plano de cada instituição, controle o ciclo letivo (2026/2027) e preste auxílio técnico nos cadastros."
+              />
+            </div>
+
+            <button
+              type="button"
+              onClick={openNewSchoolModal}
+              className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Cadastrar Nova Escola</span>
+            </button>
           </div>
 
           {/* Lista de Escolas Cadastradas */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {allSchools.map(sch => {
               const isCurrent = sch.id === activeSchoolId;
+              const schCycle = getSchoolAcademicCycle(sch);
               const schoolOperatorsCount = usuarios.filter(
                 u => !u.isUniversal && u.role !== 'super_admin' && u.id !== 'usr-master' && (u.schoolId || 'ee-arlindo-silvestre') === sch.id
               ).length;
@@ -1517,6 +1826,36 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                           <span className="font-semibold text-slate-800">{sch.phone}</span>
                         </div>
                       )}
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-400">Status dos Anos:</span>
+                        <span className="font-bold text-slate-800 flex items-center gap-1.5 flex-wrap justify-end">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] ${
+                              schCycle.status2026 === 'arquivado'
+                                ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            }`}
+                          >
+                            2026 • {schCycle.status2026 === 'arquivado' ? 'Arquivado' : 'Vigente'}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] ${
+                              schCycle.status2027 === 'vigente'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : schCycle.status2027 === 'liberado'
+                                ? 'bg-sky-50 text-sky-800 border-sky-200'
+                                : 'bg-slate-100 text-slate-600 border-slate-200'
+                            }`}
+                          >
+                            2027 •{' '}
+                            {schCycle.status2027 === 'vigente'
+                              ? 'Vigente'
+                              : schCycle.status2027 === 'liberado'
+                              ? `Liberado (${schCycle.perfilAcesso2027 === 'toda_escola' ? 'Toda Escola' : 'Gestão'})`
+                              : 'Bloqueado'}
+                          </span>
+                        </span>
+                      </div>
                     </div>
 
                     {/* Módulos & Sistemas Habilitados no Painel desta Escola */}
@@ -1526,10 +1865,10 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                       </p>
                       <div className="flex flex-wrap gap-1">
                         <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${isModuleEnabled(sch, 'diario') ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' : 'bg-slate-100 text-slate-400 line-through'}`}>
-                          Diário
+                          Frequência Diária
                         </span>
                         <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${isModuleEnabled(sch, 'portaria') ? 'bg-indigo-100 text-indigo-800 border border-indigo-200' : 'bg-slate-100 text-slate-400 line-through'}`}>
-                          Portaria
+                          Entradas &amp; Saídas
                         </span>
                         <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${isModuleEnabled(sch, 'busca_ativa') ? 'bg-blue-100 text-blue-800 border border-blue-200' : 'bg-slate-100 text-slate-400 line-through'}`}>
                           Busca Ativa
@@ -1542,6 +1881,9 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                         </span>
                         <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${isModuleEnabled(sch, 'relatorios') ? 'bg-teal-100 text-teal-800 border border-teal-200' : 'bg-slate-100 text-slate-400 line-through'}`}>
                           Relatórios
+                        </span>
+                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${isModuleEnabled(sch, 'recursos_ia') ? 'bg-violet-100 text-violet-900 border border-violet-300' : 'bg-slate-100 text-slate-600 border border-slate-200'}`}>
+                          {isModuleEnabled(sch, 'recursos_ia') ? 'IA Premium Ativa' : 'Modo 100% Local'}
                         </span>
                       </div>
                     </div>
@@ -1574,6 +1916,64 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                         <span>Auxiliar Cadastros</span>
                       </button>
                     </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveSchoolId(sch.id);
+                          if (onSelectSchool) onSelectSchool(sch.id);
+                          setActiveSubTab('virada_2027');
+                        }}
+                        className="px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-950 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                        title="Gerenciar arquivamento de 2026, liberação de 2027 e renovação/cadastro da equipe 2027"
+                      >
+                        {schCycle.status2026 === 'arquivado' ? (
+                          <RotateCcw className="w-3.5 h-3.5 text-amber-700" />
+                        ) : (
+                          <Archive className="w-3.5 h-3.5 text-amber-700" />
+                        )}
+                        <span>
+                          {schCycle.status2026 === 'arquivado'
+                            ? 'Virada 2027 / Reabrir 2026'
+                            : 'Virada 2027 & Arquivar 2026'}
+                        </span>
+                      </button>
+
+                      {schCycle.status2027 === 'bloqueado' ? (
+                        <button
+                          type="button"
+                          onClick={() => handleQuickRelease2027ForSchool(sch)}
+                          className="px-3 py-2 rounded-xl border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                          title="Liberar imediatamente o ambiente de planejamento 2027 para esta unidade"
+                        >
+                          <Unlock className="w-3.5 h-3.5 text-sky-700" />
+                          <span>Liberar Ano 2027</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setCriteriaModalSchool(sch)}
+                          className="px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                          title="Configurar critérios padrão e personalizados da grade para esta unidade escolar"
+                        >
+                          <Sliders className="w-3.5 h-3.5 text-indigo-600" />
+                          <span>Critérios da Grade</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {schCycle.status2027 === 'bloqueado' && (
+                      <button
+                        type="button"
+                        onClick={() => setCriteriaModalSchool(sch)}
+                        className="w-full px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                        title="Configurar critérios padrão e personalizados da grade para esta unidade escolar"
+                      >
+                        <Sliders className="w-3.5 h-3.5 text-indigo-600" />
+                        <span>Critérios da Grade (Master)</span>
+                      </button>
+                    )}
 
                     {allSchools.length > 1 && sch.id !== 'ee-arlindo-silvestre' && (
                       <div className="flex items-center justify-end pt-1">
@@ -1623,12 +2023,12 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                 <form onSubmit={handleSaveSchool} className="p-5 space-y-4 overflow-y-auto">
                   <div>
                     <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                      Nome da Escola / Unidade *
+                      Nome da escola *
                     </label>
                     <input
                       type="text"
                       required
-                      placeholder="Ex: EMEB Monteiro Lobato ou EE Maria José"
+                      placeholder="Ex: EE Maria José"
                       value={schoolFormName}
                       onChange={e => setSchoolFormName(e.target.value)}
                       className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm font-semibold text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500"
@@ -1638,7 +2038,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                        Código CIE / INEP
+                        CIE / INEP
                       </label>
                       <input
                         type="text"
@@ -1650,11 +2050,11 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                     </div>
                     <div>
                       <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                        Rede de Ensino
+                        Rede
                       </label>
                       <input
                         type="text"
-                        placeholder="Ex: Rede Estadual, Municipal ou Particular"
+                        placeholder="Ex: Estadual ou Municipal"
                         value={schoolFormNetwork}
                         onChange={e => setSchoolFormNetwork(e.target.value)}
                         className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
@@ -1677,7 +2077,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                     </div>
                     <div>
                       <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                        Telefone Institucional
+                        Telefone
                       </label>
                       <input
                         type="text"
@@ -1691,11 +2091,11 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
 
                   <div>
                     <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                      Endereço da Unidade
+                      Endereço
                     </label>
                     <input
                       type="text"
-                      placeholder="Ex: Rua das Flores, 100 - Bairro Centro"
+                      placeholder="Ex: Rua das Flores, 100"
                       value={schoolFormAddress}
                       onChange={e => setSchoolFormAddress(e.target.value)}
                       className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
@@ -1704,11 +2104,11 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
 
                   <div>
                     <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-                      Direção Escolar Responsável
+                      Direção responsável
                     </label>
                     <input
                       type="text"
-                      placeholder="Ex: Profª. Maria Aparecida Silva"
+                      placeholder="Ex: Maria Aparecida Silva"
                       value={schoolFormDirector}
                       onChange={e => setSchoolFormDirector(e.target.value)}
                       className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs sm:text-sm text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
@@ -1716,18 +2116,92 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                   </div>
 
                   {!editingSchool && (
-                    <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-3 flex items-start gap-2.5">
-                      <input
-                        type="checkbox"
-                        id="seed-checkbox"
-                        checked={schoolFormSeedDefaults}
-                        onChange={e => setSchoolFormSeedDefaults(e.target.checked)}
-                        className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500"
-                      />
-                      <label htmlFor="seed-checkbox" className="text-xs text-indigo-900 cursor-pointer">
-                        <strong className="block font-bold">Criar turmas padrão iniciais para esta escola</strong>
-                        Cria automaticamente turmas de Ensino Fundamental (6º ao 9º Ano) e Ensino Médio prontas para uso.
-                      </label>
+                    <div className="space-y-3">
+                      {/* Assistente de Implantação Rápida (Clonar Escola Modelo) */}
+                      <div className="bg-emerald-50/70 border border-emerald-200 rounded-xl p-3.5 space-y-2.5">
+                        <div className="flex items-start gap-2.5">
+                          <input
+                            type="checkbox"
+                            id="clone-template-checkbox"
+                            checked={schoolFormCloneTemplate}
+                            onChange={e => setSchoolFormCloneTemplate(e.target.checked)}
+                            className="mt-0.5 rounded text-emerald-600 focus:ring-emerald-500"
+                          />
+                          <label htmlFor="clone-template-checkbox" className="text-xs text-emerald-950 cursor-pointer">
+                            <strong className="font-extrabold flex items-center gap-1.5">
+                              <Copy className="w-3.5 h-3.5 text-emerald-700" />
+                              <span>Copiar configurações padrão de uma escola modelo (Onboarding 1 min)</span>
+                            </strong>
+                            <span className="block text-[11px] text-emerald-900/80 mt-0.5">
+                              Importa automaticamente horários de sinal PEI, tipos de ocorrência e medidas, modelos de mensagens de Busca Ativa, calendário base e critérios de ATPC/ATPCA (sem copiar dados de alunos).
+                            </span>
+                          </label>
+                        </div>
+
+                        {schoolFormCloneTemplate && (
+                          <div className="pl-6">
+                            <label className="block text-[10px] font-bold uppercase text-emerald-900 mb-1">
+                              Escola Modelo de Origem
+                            </label>
+                            <select
+                              value={schoolFormTemplateId}
+                              onChange={e => setSchoolFormTemplateId(e.target.value)}
+                              className="w-full px-3 py-1.5 rounded-lg border border-emerald-300 bg-white text-xs font-semibold text-slate-800"
+                            >
+                              {allSchools.map(sch => (
+                                <option key={sch.id} value={sch.id}>
+                                  Modelo: {sch.name} {sch.codeCie ? `(CIE ${sch.codeCie})` : ''}
+                                </option>
+                              ))}
+                              <option value="__PEI_DEFAULT__">
+                                Padrão Oficial PEI — Rede Estadual SP (Horários, Ocorrências, Busca Ativa e ATPC)
+                              </option>
+                            </select>
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Primeiro Administrador Escolar (admin_escola) */}
+                      <div className="bg-violet-50/70 border border-violet-200 rounded-xl p-3.5 space-y-2.5">
+                        <div className="text-xs font-extrabold text-violet-950 flex items-center gap-1.5">
+                          <UserPlus className="w-3.5 h-3.5 text-violet-700" />
+                          <span>1º Administrador Escolar (admin_escola) — Acesso Google Imediato</span>
+                        </div>
+                        <p className="text-[11px] text-violet-900/80">
+                          Opcionalmente, informe o e-mail Google do diretor/administrador para liberar o login da nova escola no mesmo instante.
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <input
+                            type="text"
+                            placeholder="Nome do Administrador Escolar"
+                            value={schoolFormFirstAdminName}
+                            onChange={e => setSchoolFormFirstAdminName(e.target.value)}
+                            className="w-full px-3 py-1.5 rounded-lg border border-violet-300 bg-white text-xs text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-violet-500"
+                          />
+                          <input
+                            type="email"
+                            placeholder="direcao@prof.educacao.sp.gov.br"
+                            value={schoolFormFirstAdminEmail}
+                            onChange={e => setSchoolFormFirstAdminEmail(e.target.value)}
+                            className="w-full px-3 py-1.5 rounded-lg border border-violet-300 bg-white text-xs text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-violet-500"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Turmas Padrão */}
+                      <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-3 flex items-start gap-2.5">
+                        <input
+                          type="checkbox"
+                          id="seed-checkbox"
+                          checked={schoolFormSeedDefaults}
+                          onChange={e => setSchoolFormSeedDefaults(e.target.checked)}
+                          className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <label htmlFor="seed-checkbox" className="text-xs text-indigo-900 cursor-pointer">
+                          <strong className="block font-bold">Criar turmas padrão iniciais para esta escola</strong>
+                          Cria automaticamente turmas de Ensino Fundamental (6º ao 9º Ano) e Ensino Médio prontas para uso.
+                        </label>
+                      </div>
                     </div>
                   )}
 
@@ -1750,18 +2224,23 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                           <button
                             type="button"
                             onClick={() =>
-                              setSchoolFormModules({
+                              setSchoolFormModules(prev => ({
+                                ...prev,
                                 diario: true,
                                 portaria: true,
                                 busca_ativa: true,
                                 ocorrencias: true,
                                 tablets: true,
+                                grade_calendario: true,
+                                planejamento: true,
+                                agenda_docente: true,
+                                sintese_bimestral: true,
                                 relatorios: true,
-                              })
+                              }))
                             }
                             className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-[10px] border border-indigo-200 cursor-pointer"
                           >
-                            Liberar Tudo
+                            Liberar Padrão
                           </button>
                           <button
                             type="button"
@@ -1772,7 +2251,12 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                                 busca_ativa: true,
                                 ocorrencias: true,
                                 tablets: false,
+                                grade_calendario: false,
+                                planejamento: false,
+                                agenda_docente: false,
+                                sintese_bimestral: false,
                                 relatorios: true,
+                                recursos_ia: false,
                               })
                             }
                             className="px-2.5 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-[10px] border border-amber-200 cursor-pointer"
@@ -1800,12 +2284,12 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                           className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500"
                         />
                         <div>
-                          <strong className="block text-slate-800">Diário de Classe & Chamada</strong>
+                          <strong className="block text-slate-800">Frequência Diária &amp; Chamada</strong>
                           <span className="text-[10px] text-slate-500">Lançamento de frequências e ausências</span>
                         </div>
                       </label>
 
-                      {/* Controle de Portaria */}
+                      {/* Entradas & Saídas */}
                       <label className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-xs transition-colors ${
                         isUniversalMaster ? 'cursor-pointer' : 'cursor-default'
                       } ${
@@ -1821,7 +2305,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                           className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500"
                         />
                         <div>
-                          <strong className="block text-slate-800">Controle de Portaria</strong>
+                          <strong className="block text-slate-800">Entradas &amp; Saídas</strong>
                           <span className="text-[10px] text-slate-500">Entradas tardias e saídas autorizadas</span>
                         </div>
                       </label>
@@ -1930,7 +2414,229 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                           <span className="text-[10px] text-slate-500">Gerador de horários, critérios anuais e calendário</span>
                         </div>
                       </label>
+
+                      {/* Planejamento Pedagógico */}
+                      <label className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-xs transition-colors ${
+                        isUniversalMaster ? 'cursor-pointer' : 'cursor-default'
+                      } ${
+                        schoolFormModules.planejamento !== false
+                          ? 'border-indigo-300 bg-indigo-50/60 text-indigo-950 font-semibold'
+                          : 'border-slate-200 bg-white text-slate-400 opacity-60'
+                      }`}>
+                        <input
+                          type="checkbox"
+                          disabled={!isUniversalMaster}
+                          checked={schoolFormModules.planejamento !== false}
+                          onChange={e => setSchoolFormModules(prev => ({ ...prev, planejamento: e.target.checked }))}
+                          className="mt-0.5 rounded text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <div>
+                          <strong className="block text-slate-800">Planejamento Pedagógico</strong>
+                          <span className="text-[10px] text-slate-500">Plano de Ensino, Guia, Quinzenais e alertas</span>
+                        </div>
+                      </label>
+
+                      {/* Agenda Docente */}
+                      <label className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-xs transition-colors ${
+                        isUniversalMaster ? 'cursor-pointer' : 'cursor-default'
+                      } ${
+                        schoolFormModules.agenda_docente !== false
+                          ? 'border-emerald-300 bg-emerald-50/60 text-emerald-950 font-semibold'
+                          : 'border-slate-200 bg-white text-slate-400 opacity-60'
+                      }`}>
+                        <input
+                          type="checkbox"
+                          disabled={!isUniversalMaster}
+                          checked={schoolFormModules.agenda_docente !== false}
+                          onChange={e => setSchoolFormModules(prev => ({ ...prev, agenda_docente: e.target.checked }))}
+                          className="mt-0.5 rounded text-emerald-600 focus:ring-emerald-500"
+                        />
+                        <div>
+                          <strong className="block text-slate-800">Agenda Docente Livre</strong>
+                          <span className="text-[10px] text-slate-500">Registro livre de funções diárias e visão semanal</span>
+                        </div>
+                      </label>
+
+                      {/* Síntese Bimestral */}
+                      <label className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-xs transition-colors ${
+                        isUniversalMaster ? 'cursor-pointer' : 'cursor-default'
+                      } ${
+                        schoolFormModules.sintese_bimestral !== false
+                          ? 'border-blue-300 bg-blue-50/60 text-blue-950 font-semibold'
+                          : 'border-slate-200 bg-white text-slate-400 opacity-60'
+                      }`}>
+                        <input
+                          type="checkbox"
+                          disabled={!isUniversalMaster}
+                          checked={schoolFormModules.sintese_bimestral !== false}
+                          onChange={e => setSchoolFormModules(prev => ({ ...prev, sintese_bimestral: e.target.checked }))}
+                          className="mt-0.5 rounded text-blue-600 focus:ring-blue-500"
+                        />
+                        <div>
+                          <strong className="block text-slate-800">Síntese Bimestral</strong>
+                          <span className="text-[10px] text-slate-500">Planilha colaborativa de médias, Sala do Futuro e Conselho</span>
+                        </div>
+                      </label>
+
+                      {/* Tutoria PEI */}
+                      <label className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-xs transition-colors ${
+                        isUniversalMaster ? 'cursor-pointer' : 'cursor-default'
+                      } ${
+                        schoolFormModules.tutoria !== false
+                          ? 'border-purple-300 bg-purple-50/60 text-purple-950 font-semibold'
+                          : 'border-slate-200 bg-white text-slate-400 opacity-60'
+                      }`}>
+                        <input
+                          type="checkbox"
+                          disabled={!isUniversalMaster}
+                          checked={schoolFormModules.tutoria !== false}
+                          onChange={e => setSchoolFormModules(prev => ({ ...prev, tutoria: e.target.checked }))}
+                          className="mt-0.5 rounded text-purple-600 focus:ring-purple-500"
+                        />
+                        <div>
+                          <strong className="block text-slate-800">Tutoria PEI</strong>
+                          <span className="text-[10px] text-slate-500">Meus tutorados, Projeto de Vida, atendimentos e ficha oficial</span>
+                        </div>
+                      </label>
+
+                      {/* Educação Especial (AEE / PAEE / DUA) */}
+                      <label className={`flex items-start gap-2.5 p-2.5 rounded-xl border text-xs transition-colors ${
+                        isUniversalMaster ? 'cursor-pointer' : 'cursor-default'
+                      } ${
+                        schoolFormModules.educacao_especial !== false
+                          ? 'border-violet-300 bg-violet-50/60 text-violet-950 font-semibold'
+                          : 'border-slate-200 bg-white text-slate-400 opacity-60'
+                      }`}>
+                        <input
+                          type="checkbox"
+                          disabled={!isUniversalMaster}
+                          checked={schoolFormModules.educacao_especial !== false}
+                          onChange={e => setSchoolFormModules(prev => ({ ...prev, educacao_especial: e.target.checked }))}
+                          className="mt-0.5 rounded text-violet-600 focus:ring-violet-500"
+                        />
+                        <div>
+                          <strong className="block text-slate-800">Educação Especial</strong>
+                          <span className="text-[10px] text-slate-500">Planos PAEE, diário AEE, devolutivas e Guia DUA</span>
+                        </div>
+                      </label>
                     </div>
+
+                    {/* Adicional Opcional: Plano com Inteligência Artificial (Desativado por padrão = 100% local e sem custos) */}
+                    <div className="pt-2.5 mt-2 border-t border-slate-200">
+                      <label className={`flex items-start gap-2.5 p-3 rounded-xl border text-xs transition-colors ${
+                        isUniversalMaster ? 'cursor-pointer' : 'cursor-default'
+                      } ${
+                        schoolFormModules.recursos_ia === true
+                          ? 'border-violet-400 bg-violet-50/80 text-violet-950 font-semibold'
+                          : 'border-slate-200 bg-white text-slate-600'
+                      }`}>
+                        <input
+                          type="checkbox"
+                          disabled={!isUniversalMaster}
+                          checked={schoolFormModules.recursos_ia === true}
+                          onChange={e => setSchoolFormModules(prev => ({ ...prev, recursos_ia: e.target.checked }))}
+                          className="mt-0.5 rounded text-violet-600 focus:ring-violet-500"
+                        />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <strong className="text-slate-900">Recursos de IA (Plano Premium / Opcional)</strong>
+                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wide ${
+                              schoolFormModules.recursos_ia === true
+                                ? 'bg-violet-600 text-white'
+                                : 'bg-slate-200 text-slate-700'
+                            }`}>
+                              {schoolFormModules.recursos_ia === true ? 'IA Liberada' : '100% Local · Custo Zero'}
+                            </span>
+                          </div>
+                          <span className="block text-[10px] text-slate-500 mt-0.5 leading-snug">
+                            Desativado por padrão. Quando desmarcado, Rascunho Assistido e demais recursos rodam 100% localmente sem consumo de créditos de IA. Ative apenas para escolas que contratarem o plano com IA.
+                          </span>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Seção por Escola: Ciclo Letivo e Transição */}
+                  <div className="bg-blue-50/50 border border-blue-200 rounded-2xl p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div>
+                        <label className="block text-xs font-bold text-blue-950 uppercase tracking-wider flex items-center gap-1.5">
+                          <Calendar className="w-3.5 h-3.5 text-blue-600" />
+                          <span>Ciclo Letivo e Transição</span>
+                        </label>
+                        <p className="text-[11px] text-blue-800/80">
+                          Controle o ano letivo vigente e a liberação do ambiente isolado de planejamento de 2027.
+                        </p>
+                      </div>
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white text-blue-900 border border-blue-200">
+                        Vigente: {schoolFormAnoVigente}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                          Ano Vigente (anoVigente)
+                        </label>
+                        <select
+                          value={schoolFormAnoVigente}
+                          disabled={!isUniversalMaster}
+                          onChange={e => {
+                            const nextYear = Number(e.target.value);
+                            setSchoolFormAnoVigente(nextYear);
+                            if (nextYear === 2027) setSchoolFormAno2027Liberado(true);
+                          }}
+                          className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-800"
+                        >
+                          <option value={2026}>2026 (Operação Diária Vigente)</option>
+                          <option value={2027}>2027 (Ciclo 2026 Encerrado)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                          Perfil de Acesso 2027
+                        </label>
+                        <select
+                          value={schoolFormPerfilAcesso2027}
+                          disabled={!isUniversalMaster}
+                          onChange={e => setSchoolFormPerfilAcesso2027(e.target.value as SchoolYearAccessProfile)}
+                          className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-800"
+                        >
+                          <option value="apenas_gestao_master">Apenas Gestão e Master</option>
+                          <option value="toda_escola">Toda a Escola</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-xl border border-blue-200 bg-white text-xs cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={!isUniversalMaster || schoolFormAnoVigente === 2027}
+                        checked={schoolFormAnoVigente === 2027 ? true : schoolFormAno2027Liberado}
+                        onChange={e => setSchoolFormAno2027Liberado(e.target.checked)}
+                        className="mt-0.5 rounded text-blue-600 focus:ring-blue-500"
+                      />
+                      <div>
+                        <strong className="block text-slate-900">Liberar ambiente de planejamento de 2027 (ano2027Liberado)</strong>
+                        <span className="text-[10px] text-slate-500">
+                          Habilita o seletor [2026 • Ano Vigente] / [2027 • Planejamento] sem misturar dados de 2026.
+                        </span>
+                      </div>
+                    </label>
+
+                    {editingSchool && schoolFormAnoVigente === 2026 && isUniversalMaster && (
+                      <div className="pt-2 border-t border-blue-200/70">
+                        <button
+                          type="button"
+                          onClick={() => openTransition2027Modal({ scope: 'single', school: editingSchool })}
+                          className="w-full px-3 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-950 border border-amber-300 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-700" />
+                          <span>Definir 2027 como Ano Vigente (Encerrar ciclo 2026)</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
 
                   <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2">
@@ -1960,6 +2666,94 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                     </button>
                   </div>
                 </form>
+              </div>
+            </div>
+          )}
+
+          {/* Modal de Confirmação Dupla: Definir 2027 como Ano Vigente (Encerrar ciclo 2026) */}
+          {transitionModalTarget && (
+            <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-900/75 backdrop-blur-xs animate-in fade-in duration-150">
+              <div className="bg-white rounded-2xl shadow-2xl border border-amber-300 max-w-md w-full overflow-hidden">
+                <div className="bg-amber-600 text-white px-5 py-4 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="w-5 h-5" />
+                    <h3 className="text-sm font-black">Encerrar Ciclo 2026 e Ativar 2027</h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setTransitionModalTarget(null)}
+                    className="text-amber-100 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
+
+                <div className="p-5 space-y-4 text-xs">
+                  <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-amber-950 leading-relaxed">
+                    <p className="font-bold mb-1">
+                      {transitionModalTarget.scope === 'global'
+                        ? `Esta ação definirá 2027 como Ano Vigente em TODAS as ${allSchools.length} escolas cadastradas.`
+                        : `Esta ação definirá 2027 como Ano Vigente na unidade "${transitionModalTarget.school.name}".`}
+                    </p>
+                    <p>
+                      Os dados de 2026 permanecerão preservados no histórico e não serão apagados, mas o login padrão passará a abrir diretamente no ano letivo de <strong>2027</strong>. Use apenas após o último dia letivo de 2026.
+                    </p>
+                  </div>
+
+                  {/* Confirmação 1 */}
+                  <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={transitionStep1Checked}
+                      onChange={e => setTransitionStep1Checked(e.target.checked)}
+                      className="mt-0.5 rounded text-amber-600 focus:ring-amber-500"
+                    />
+                    <span className="text-slate-700 font-semibold leading-snug">
+                      1ª Confirmação: Confirmo que o ano letivo de 2026 e o fechamento do 4º bimestre foram concluídos.
+                    </span>
+                  </label>
+
+                  {/* Confirmação 2 */}
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1">
+                      2ª Confirmação: Digite <span className="font-mono text-rose-700">ENCERRAR 2026</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={transitionConfirmText}
+                      onChange={e => setTransitionConfirmText(e.target.value)}
+                      placeholder="ENCERRAR 2026"
+                      className="w-full px-3 py-2.5 rounded-xl border border-slate-300 font-mono font-bold text-slate-900 uppercase focus:ring-2 focus:ring-amber-500 focus:outline-hidden"
+                    />
+                  </div>
+
+                  <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+                    <button
+                      type="button"
+                      onClick={() => setTransitionModalTarget(null)}
+                      className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="button"
+                      disabled={
+                        isExecutingTransition ||
+                        !transitionStep1Checked ||
+                        transitionConfirmText.trim().toUpperCase() !== 'ENCERRAR 2026'
+                      }
+                      onClick={handleExecuteTransitionTo2027}
+                      className="flex-1 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl shadow-xs cursor-pointer disabled:opacity-40 flex items-center justify-center gap-1.5"
+                    >
+                      {isExecutingTransition ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4" />
+                      )}
+                      <span>Confirmar Virada 2027</span>
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -2002,303 +2796,71 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       )}
 
       {/* ========================================================================= */}
-      {/* CONTEÚDO DA SUB-ABA 1: BUSCA ATIVA & TURMAS/ESTUDANTES                   */}
+      {/* CONTEÚDO DA SUB-ABA 1: TURMAS & ALUNOS (BASE CENTRAL ÚNICA)              */}
       {/* ========================================================================= */}
       {activeSubTab === 'busca_ativa' && (
-        <div className="space-y-6">
-          {/* Sub-navegação interna */}
-          <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-4 rounded-2xl border border-slate-200">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setAbaBuscaAtivaSub('turmas')}
-                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                  abaBuscaAtivaSub === 'turmas'
-                    ? 'bg-indigo-600 text-white shadow-xs'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                🏫 Cadastro de Turmas ({classes.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setAbaBuscaAtivaSub('estudantes')}
-                className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                  abaBuscaAtivaSub === 'estudantes'
-                    ? 'bg-indigo-600 text-white shadow-xs'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
-              >
-                👨‍🎓 Cadastro de Estudantes ({students.length})
-              </button>
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center py-12 gap-2.5 text-slate-500">
+              <Loader2 className="w-5 h-5 animate-spin text-indigo-600" />
+              <span className="text-xs font-semibold">Carregando gestão de Turmas &amp; Alunos...</span>
             </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onOpenStudentRegistration}
-                className="px-3.5 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold rounded-xl text-xs flex items-center gap-1.5 transition-all cursor-pointer"
-                title="Abrir importador inteligente de planilhas SEDUC / CSV"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5 text-indigo-600" />
-                <span>Importar Planilha SEDUC / CSV</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Sub-aba 1.1: TURMAS */}
-          {abaBuscaAtivaSub === 'turmas' && (
-            <div className="space-y-4">
-              <div className="flex justify-between items-center">
-                <div>
-                  <h3 className="text-sm font-bold text-slate-800 uppercase tracking-wider">
-                    Turmas Ativas no Sistema ({classes.length})
-                  </h3>
-                  <p className="text-xs text-slate-500">
-                    Turmas sincronizadas universalmente com Busca Ativa, Ocorrências e Tablets.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleOpenNewClassModal}
-                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl text-xs flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Nova Turma</span>
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-                {classes.map(c => {
-                  const qtdAlunos = students.filter(s => s.classId === c.id).length;
-                  return (
-                    <div
-                      key={c.id}
-                      className="bg-white p-5 rounded-2xl border border-slate-200 shadow-2xs hover:shadow-xs transition-all flex flex-col justify-between space-y-3"
-                    >
-                      <div className="flex justify-between items-start">
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="w-3 h-3 rounded-full bg-indigo-500" />
-                            <h4 className="text-base font-black text-slate-900">{c.name}</h4>
-                          </div>
-                          <span className="text-[11px] font-bold text-slate-500 bg-slate-100 px-2 py-0.5 rounded-md mt-1 inline-block">
-                            {c.grade || 'Ensino Regular'} • {c.shift === 'integral' ? 'PEI Integral' : c.shift === 'manha' ? 'Manhã' : 'Tarde'}
-                          </span>
-                        </div>
-                        <span className="bg-indigo-50 text-indigo-800 text-xs font-bold px-2.5 py-1 rounded-lg border border-indigo-100">
-                          {c.room || 'Sala'}
-                        </span>
-                      </div>
-
-                      <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs text-slate-600">
-                        <span>👥 <strong>{qtdAlunos}</strong> estudantes vinculados</span>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => handleEditClass(c)}
-                            className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg cursor-pointer"
-                            title="Editar Turma"
-                          >
-                            <Edit2 className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setClassToDelete(c)}
-                            className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                            title="Excluir Turma"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {/* Sub-aba 1.2: ESTUDANTES */}
-          {abaBuscaAtivaSub === 'estudantes' && (
-            <div className="space-y-4">
-              <div className="bg-white p-4 rounded-2xl border border-slate-200 flex flex-col sm:flex-row gap-3 items-center justify-between">
-                <div className="flex-1 w-full relative">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={buscaEstudanteTexto}
-                    onChange={e => setBuscaEstudanteTexto(e.target.value)}
-                    placeholder="Buscar estudante por nome, RA ou tutor..."
-                    className="w-full pl-9 pr-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-hidden bg-slate-50"
-                  />
-                </div>
-
-                <div className="w-full sm:w-64">
-                  <select
-                    value={filtroTurmaEstudante}
-                    onChange={e => setFiltroTurmaEstudante(e.target.value)}
-                    className="w-full p-2 text-xs border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
-                  >
-                    <option value="todas">Todas as Turmas ({students.length})</option>
-                    {classes.map(c => (
-                      <option key={c.id} value={c.id}>
-                        Turma {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-2xs">
-                <table className="w-full text-xs text-left">
-                  <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200 uppercase text-[11px]">
-                    <tr>
-                      <th className="p-3">Estudante / Nome Completo</th>
-                      <th className="p-3">RA</th>
-                      <th className="p-3">Turma</th>
-                      <th className="p-3">Tutor(a)</th>
-                      <th className="p-3">Responsável & Telefones</th>
-                      <th className="p-3 text-center w-24">Ações</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {estudantesFiltrados.slice(0, 50).map(st => (
-                      <tr key={st.id} className="hover:bg-slate-50/70 transition-colors">
-                        <td className="p-3 font-bold text-slate-900">
-                          {st.name}
-                        </td>
-                        <td className="p-3 font-mono text-slate-600">
-                          {st.ra || '—'}
-                        </td>
-                        <td className="p-3">
-                          <span className="bg-indigo-50 text-indigo-800 text-[10px] font-bold px-2 py-0.5 rounded-md border border-indigo-100">
-                            {st.className}
-                          </span>
-                        </td>
-                        <td className="p-3 text-slate-700">
-                          {st.tutor || 'Não atribuído'}
-                        </td>
-                        <td className="p-3 text-slate-600 text-[11px]">
-                          <div><strong>{st.guardianName || 'Responsável'}</strong> ({st.guardianRelationship || 'Família'})</div>
-                          <div className="text-slate-500 font-mono text-[10px]">{st.guardianPhone || 'Sem telefone'}</div>
-                        </td>
-                        <td className="p-3 text-center">
-                          <div className="flex items-center justify-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => setEditingStudent(st)}
-                              className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg cursor-pointer"
-                              title="Editar Estudante"
-                            >
-                              <Edit2 className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setStudentToDelete(st)}
-                              className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                              title="Excluir Estudante"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              {estudantesFiltrados.length > 50 && (
-                <p className="text-xs text-slate-500 text-center italic">
-                  Exibindo os primeiros 50 estudantes de {estudantesFiltrados.length}. Use o campo de busca acima para localizar rapidamente.
-                </p>
-              )}
-            </div>
-          )}
-        </div>
+          }
+        >
+          <ClassesManager
+            classes={classes}
+            students={students}
+            currentUser={currentUser}
+            onRefresh={onRefresh}
+            onOpenStudentDetail={id => onOpenStudentDetail?.(id)}
+            onOpenStudentRegistration={onOpenStudentRegistration}
+            onOpenResetAllModal={() => onOpenResetAllModal?.()}
+            onOpenCalendarModule={() => setActiveSubTab('calendario_letivo')}
+          />
+        </Suspense>
       )}
 
       {/* ========================================================================= */}
-      {/* CONTEÚDO DA SUB-ABA 2: OCORRÊNCIAS, MEDIDAS & GRADE DE HORÁRIOS           */}
+      {/* CONTEÚDO DA SUB-ABA 2: OCORRÊNCIAS, MEDIDAS & ASSISTENTE IA               */}
       {/* ========================================================================= */}
       {activeSubTab === 'ocorrencias' && (
         <div className="space-y-6">
-          {/* Sub-navegação interna */}
-          <div className="flex flex-wrap gap-2 bg-white p-3.5 rounded-2xl border border-slate-200">
-            <button
-              type="button"
-              onClick={() => setAbaOcorrenciasSub('motivos')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 ${
-                abaOcorrenciasSub === 'motivos'
-                  ? 'bg-amber-600 text-white shadow-xs'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              <span>⚠️ Motivos de Ocorrência ({ocorrenciasDb.ocorrencias.length})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAbaOcorrenciasSub('medidas')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 ${
-                abaOcorrenciasSub === 'medidas'
-                  ? 'bg-amber-600 text-white shadow-xs'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              <span>⚖️ Medidas Pedagógicas ({ocorrenciasDb.medidas.length})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAbaOcorrenciasSub('horarios')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 ${
-                abaOcorrenciasSub === 'horarios'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              <Clock className="w-3.5 h-3.5" />
-              <span>⏰ Grade de Horários (Aulas & Intervalos) ({gradeHorarios.length})</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAbaOcorrenciasSub('grade_docente')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 ${
-                abaOcorrenciasSub === 'grade_docente'
-                  ? 'bg-purple-600 text-white shadow-xs'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              <BookOpen className="w-3.5 h-3.5" />
-              <span>📚 Grade Horária das Aulas & Plataformas</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAbaOcorrenciasSub('ia_gemini')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-2 ${
-                abaOcorrenciasSub === 'ia_gemini'
-                  ? 'bg-purple-600 text-white shadow-xs'
-                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>🤖 Inteligência Artificial (Google Gemini)</span>
-            </button>
-          </div>
+          {/* Sub-navegação interna (Nível 2 padronizado) */}
+          <ModuleSubTabs
+            tabs={[
+              {
+                id: 'motivos',
+                label: 'Motivos de Ocorrência',
+                icon: <AlertTriangle className="w-3.5 h-3.5" />,
+                badge: ocorrenciasDb.ocorrencias.length,
+              },
+              {
+                id: 'medidas',
+                label: 'Medidas Pedagógicas',
+                icon: <ShieldCheck className="w-3.5 h-3.5" />,
+                badge: ocorrenciasDb.medidas.length,
+              },
+              {
+                id: 'ia_gemini',
+                label: 'Assistente IA',
+                icon: <Sparkles className="w-3.5 h-3.5" />,
+              },
+            ]}
+            activeTabId={abaOcorrenciasSub}
+            onSelectTab={id => setAbaOcorrenciasSub(id as typeof abaOcorrenciasSub)}
+          />
 
           {/* MOTIVOS DE OCORRÊNCIA */}
           {abaOcorrenciasSub === 'motivos' && (
             <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-xs space-y-5">
-              <div>
+              <div className="flex items-center gap-2">
                 <h3 className="text-sm font-bold text-slate-900 uppercase">
-                  Motivos de Ocorrência Principal Cadastrados
+                  Motivos de Ocorrência Cadastrados
                 </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Itens disponíveis no formulário de registro de ocorrência para seleção dos professores.
-                </p>
+                <InfoTooltip
+                  title="Motivos de Ocorrência"
+                  content="Itens disponíveis no formulário de registro de ocorrência para seleção dos professores."
+                />
               </div>
 
               {/* Form de Cadastro */}
@@ -2409,216 +2971,6 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
             </div>
           )}
 
-          {/* GRADE DE HORÁRIOS (AULAS & INTERVALOS) */}
-          {abaOcorrenciasSub === 'horarios' && (
-            <div className="space-y-6">
-              <div className="bg-indigo-50/70 border border-indigo-200 rounded-2xl p-5 flex items-start gap-3">
-                <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-xs">
-                  <Clock className="w-5 h-5 text-indigo-100" />
-                </div>
-                <div className="space-y-1">
-                  <h3 className="text-sm font-bold text-indigo-950 flex items-center gap-2">
-                    <span>Grade de Horários das Aulas & Intervalos Escolares</span>
-                    <span className="bg-indigo-100 text-indigo-800 text-[10px] font-extrabold px-2 py-0.5 rounded-full">
-                      Auditoria de Pontualidade Ativa
-                    </span>
-                  </h3>
-                  <p className="text-xs text-indigo-900/80 leading-relaxed">
-                    Cadastre o horário exato de início e término de cada aula ou intervalo. O sistema cruza esses horários com o timestamp de envio do professor para indicar à gestão se o registro foi feito <strong>no ato da aula</strong>, <strong>minutos/horas após no mesmo dia</strong> ou <strong>dias depois</strong>.
-                  </p>
-                </div>
-              </div>
-
-              {/* Form para Adicionar Horário */}
-              <div className="bg-slate-50 p-4 rounded-xl border border-slate-200">
-                <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider mb-3 flex items-center gap-1.5">
-                  <Plus className="w-3.5 h-3.5 text-indigo-600" />
-                  <span>Cadastrar Novo Período / Aula / Intervalo</span>
-                </h3>
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                  <div className="sm:col-span-2">
-                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
-                      Identificação / Nome
-                    </label>
-                    <input
-                      type="text"
-                      value={novoHorarioNome}
-                      onChange={e => setNovoHorarioNome(e.target.value)}
-                      placeholder="Ex: 10ª Aula, Intervalo da Tarde..."
-                      className="w-full p-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-hidden font-medium bg-white text-slate-800"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
-                      Horário Início
-                    </label>
-                    <input
-                      type="time"
-                      value={novoHorarioInicio}
-                      onChange={e => setNovoHorarioInicio(e.target.value)}
-                      className="w-full p-2 text-xs border border-slate-300 rounded-xl font-mono font-bold bg-white text-slate-800"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
-                      Horário Término
-                    </label>
-                    <input
-                      type="time"
-                      value={novoHorarioFim}
-                      onChange={e => setNovoHorarioFim(e.target.value)}
-                      className="w-full p-2 text-xs border border-slate-300 rounded-xl font-mono font-bold bg-white text-slate-800"
-                    />
-                  </div>
-                </div>
-
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
-                  <div className="flex items-center gap-4">
-                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 font-semibold cursor-pointer">
-                      <input
-                        type="radio"
-                        name="novoHorarioTipoMaster"
-                        checked={novoHorarioTipo === 'aula'}
-                        onChange={() => setNovoHorarioTipo('aula')}
-                        className="text-indigo-600 focus:ring-indigo-500"
-                      />
-                      <span>Aula Regular</span>
-                    </label>
-                    <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 font-semibold cursor-pointer">
-                      <input
-                        type="radio"
-                        name="novoHorarioTipoMaster"
-                        checked={novoHorarioTipo === 'intervalo'}
-                        onChange={() => setNovoHorarioTipo('intervalo')}
-                        className="text-indigo-600 focus:ring-indigo-500"
-                      />
-                      <span>Intervalo / Recreio / Almoço</span>
-                    </label>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={salvandoHorarios || !novoHorarioNome.trim()}
-                    onClick={handleAdicionarHorario}
-                    className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2 px-4 rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Adicionar à Grade</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Tabela de Horários */}
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-                    Grade Atual ({gradeHorarios.length} períodos)
-                  </h3>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={salvandoHorarios}
-                      onClick={handleRestaurarGradePadrao}
-                      className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-all cursor-pointer"
-                      title="Restaura os horários oficiais para a grade padrão SEDUC/PEI"
-                    >
-                      🔄 Restaurar Padrão SEDUC
-                    </button>
-                    <button
-                      type="button"
-                      disabled={salvandoHorarios}
-                      onClick={() => handleSalvarGradeHorarios(gradeHorarios)}
-                      className="px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                      <span>{salvandoHorarios ? 'Salvando...' : 'Salvar Grade'}</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-2xs">
-                  <table className="w-full text-xs text-left">
-                    <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200 uppercase text-[11px]">
-                      <tr>
-                        <th className="p-3 w-12 text-center">#</th>
-                        <th className="p-3">Nome / Período</th>
-                        <th className="p-3 w-32">Tipo</th>
-                        <th className="p-3 w-32 text-center">Início</th>
-                        <th className="p-3 w-32 text-center">Término</th>
-                        <th className="p-3 w-20 text-center">Ações</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {gradeHorarios.map((item, idx) => (
-                        <tr key={item.id || idx} className="hover:bg-slate-50/70 transition-colors">
-                          <td className="p-3 text-center font-mono font-bold text-slate-400">
-                            {idx + 1}
-                          </td>
-                          <td className="p-3">
-                            <input
-                              type="text"
-                              value={item.nome}
-                              onChange={e => handleAtualizarHorarioItem(item.id, 'nome', e.target.value)}
-                              className="w-full p-1.5 text-xs border border-slate-200 rounded-lg font-bold text-slate-800 bg-white"
-                            />
-                          </td>
-                          <td className="p-3">
-                            <span
-                              className={`px-2 py-0.5 rounded-md font-bold text-[10px] uppercase ${
-                                item.tipo === 'aula'
-                                  ? 'bg-indigo-100 text-indigo-800 border border-indigo-200'
-                                  : 'bg-amber-100 text-amber-800 border border-amber-200'
-                              }`}
-                            >
-                              {item.tipo === 'aula' ? 'Aula Regular' : 'Intervalo'}
-                            </span>
-                          </td>
-                          <td className="p-3 text-center">
-                            <input
-                              type="time"
-                              value={item.inicio}
-                              onChange={e => handleAtualizarHorarioItem(item.id, 'inicio', e.target.value)}
-                              className="p-1.5 text-xs border border-slate-200 rounded-lg font-mono font-bold text-slate-800 bg-white text-center w-24"
-                            />
-                          </td>
-                          <td className="p-3 text-center">
-                            <input
-                              type="time"
-                              value={item.fim}
-                              onChange={e => handleAtualizarHorarioItem(item.id, 'fim', e.target.value)}
-                              className="p-1.5 text-xs border border-slate-200 rounded-lg font-mono font-bold text-slate-800 bg-white text-center w-24"
-                            />
-                          </td>
-                          <td className="p-3 text-center">
-                            <button
-                              type="button"
-                              onClick={() => handleRemoverHorario(item.id)}
-                              className="p-1.5 text-rose-600 hover:text-rose-800 hover:bg-rose-50 rounded-lg cursor-pointer transition-colors"
-                              title="Excluir período da grade"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            </div>
-          )}
-
-          {/* GRADE HORÁRIA DAS AULAS, CRITÉRIOS ANUAIS & CALENDÁRIO */}
-          {abaOcorrenciasSub === 'grade_docente' && (
-            <CurriculumCalendarModule
-              classes={classes}
-              currentUser={currentUser}
-              onRefresh={() => onRefresh()}
-            />
-          )}
-
           {/* IA GOOGLE GEMINI (GERENCIADA PELO SERVIDOR) */}
           {abaOcorrenciasSub === 'ia_gemini' && (
             <div className="bg-purple-50/70 border border-purple-200 rounded-2xl p-6 space-y-4">
@@ -2684,489 +3036,71 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       )}
 
       {/* ========================================================================= */}
-      {/* CONTEÚDO DA SUB-ABA 3: AGENDAMENTO DE TABLETS                             */}
+      {/* CONTEÚDO DA SUB-ABA 3: INVENTÁRIO CENTRAL DE EQUIPAMENTOS                 */}
       {/* ========================================================================= */}
       {activeSubTab === 'tablets' && (
-        <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-xs space-y-6">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 pb-4">
-            <div>
-              <div className="flex items-center gap-2">
-                <Tablet className="w-5 h-5 text-sky-600" />
-                <h2 className="text-base font-black text-slate-900">
-                  Gerenciador de Equipamentos, Turmas & Grade Semanal
-                </h2>
-              </div>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Cadastre e edite turmas autorizadas, configure horários de aula, capacidade e bloqueios de feriados.
-              </p>
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center py-12 gap-2.5 text-slate-500">
+              <Loader2 className="w-5 h-5 animate-spin text-sky-600" />
+              <span className="text-xs font-semibold">Carregando Inventário Central de Equipamentos...</span>
             </div>
-            <div className="flex items-center gap-2">
-              <span className="bg-sky-50 text-sky-800 text-xs font-bold px-3 py-1 rounded-xl border border-sky-200">
-                Capacidade padrão: {tabletsDb.maxTablets || 23} unid. / Aula
-              </span>
-            </div>
-          </div>
-
-          {/* Sub-Navegação Interna de Tablets */}
-          <div className="bg-slate-100/80 p-1 rounded-xl flex flex-wrap gap-1">
-            <button
-              type="button"
-              onClick={() => setAbaTabletsSub('turmas')}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
-                abaTabletsSub === 'turmas'
-                  ? 'bg-white text-sky-700 shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
-              }`}
-            >
-              <Users className="w-3.5 h-3.5 text-sky-600" />
-              <span>🏫 Turmas Habilitadas</span>
-              <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                abaTabletsSub === 'turmas' ? 'bg-sky-100 text-sky-800' : 'bg-slate-200 text-slate-700'
-              }`}>
-                {(tabletsDb.turmas || []).length}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAbaTabletsSub('horarios')}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
-                abaTabletsSub === 'horarios'
-                  ? 'bg-white text-sky-700 shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
-              }`}
-            >
-              <Clock className="w-3.5 h-3.5 text-sky-600" />
-              <span>⏰ Horários & Aulas</span>
-              <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                abaTabletsSub === 'horarios' ? 'bg-sky-100 text-sky-800' : 'bg-slate-200 text-slate-700'
-              }`}>
-                {tabletsDb.horarios.length}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAbaTabletsSub('feriados')}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
-                abaTabletsSub === 'feriados'
-                  ? 'bg-white text-sky-700 shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
-              }`}
-            >
-              <Calendar className="w-3.5 h-3.5 text-sky-600" />
-              <span>📅 Feriados & Bloqueios</span>
-              <span className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                abaTabletsSub === 'feriados' ? 'bg-sky-100 text-sky-800' : 'bg-slate-200 text-slate-700'
-              }`}>
-                {(tabletsDb.feriados || []).length}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAbaTabletsSub('capacidade')}
-              className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
-                abaTabletsSub === 'capacidade'
-                  ? 'bg-white text-sky-700 shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900 hover:bg-slate-200/60'
-              }`}
-            >
-              <Tablet className="w-3.5 h-3.5 text-sky-600" />
-              <span>⚙️ Estoque & Capacidade</span>
-            </button>
-          </div>
-
-          {/* SUB-ABA 1: TURMAS HABILITADAS PARA AGENDAMENTO DE TABLETS */}
-          {abaTabletsSub === 'turmas' && (
-            <div className="space-y-4">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-sky-50/50 border border-sky-100 p-4 rounded-xl">
-                <div>
-                  <h3 className="text-xs font-bold text-sky-950 uppercase tracking-wider flex items-center gap-1.5">
-                    <Users className="w-4 h-4 text-sky-700" />
-                    <span>Cadastrar e Gerenciar Turmas para Tablets</span>
-                  </h3>
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    Estas são as turmas que aparecem disponíveis para os professores selecionarem ao reservar os tablets.
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={salvandoTablets}
-                  onClick={handleImportarTurmasDoSistema}
-                  className="px-3.5 py-2 bg-white hover:bg-sky-50 text-sky-800 border border-sky-200 font-bold text-xs rounded-xl flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer disabled:opacity-50 self-start sm:self-auto"
-                  title="Importa e sincroniza automaticamente todas as turmas cadastradas na escola"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 text-sky-600 ${salvandoTablets ? 'animate-spin' : ''}`} />
-                  <span>Sincronizar com Turmas da Escola</span>
-                </button>
-              </div>
-
-              {/* Form Cadastrar Nova Turma */}
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  type="text"
-                  value={novaTurmaTablet}
-                  onChange={e => setNovaTurmaTablet(e.target.value)}
-                  onKeyDown={e => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      handleAdicionarTurmaTablet();
-                    }
-                  }}
-                  placeholder="Nome da nova turma (ex: 6º Ano A, 1º EM B, Sala Maker)..."
-                  className="flex-1 p-2.5 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-sky-500 focus:outline-hidden font-medium bg-white text-slate-900"
-                />
-                <button
-                  type="button"
-                  disabled={salvandoTablets || !novaTurmaTablet.trim()}
-                  onClick={handleAdicionarTurmaTablet}
-                  className="px-4 py-2.5 bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>Cadastrar Turma</span>
-                </button>
-              </div>
-
-              {/* Busca e Filtro de Turmas */}
-              <div className="flex items-center justify-between gap-3 pt-2">
-                <div className="relative flex-1 max-w-sm">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={buscaTurmaTablet}
-                    onChange={e => setBuscaTurmaTablet(e.target.value)}
-                    placeholder="Filtrar turmas cadastradas..."
-                    className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:ring-2 focus:ring-sky-500 focus:outline-hidden bg-slate-50 text-slate-800"
-                  />
-                  {buscaTurmaTablet && (
-                    <button
-                      type="button"
-                      onClick={() => setBuscaTurmaTablet('')}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 text-xs"
-                    >
-                      ✕
-                    </button>
-                  )}
-                </div>
-                <span className="text-[11px] text-slate-500 font-medium">
-                  {turmasTabletsFiltradas.length} de {(tabletsDb.turmas || []).length} turmas
-                </span>
-              </div>
-
-              {/* Grid de Turmas com Edição e Exclusão */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {turmasTabletsFiltradas.length === 0 ? (
-                  <div className="col-span-full py-8 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200">
-                    <Users className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-                    <p className="text-xs text-slate-500 font-medium">
-                      {buscaTurmaTablet ? 'Nenhuma turma encontrada para a busca.' : 'Nenhuma turma cadastrada para tablets ainda.'}
-                    </p>
-                    {!buscaTurmaTablet && (
-                      <button
-                        type="button"
-                        onClick={handleImportarTurmasDoSistema}
-                        className="mt-2 text-xs text-sky-700 hover:text-sky-900 font-bold underline cursor-pointer"
-                      >
-                        Clique aqui para importar as turmas da escola
-                      </button>
-                    )}
-                  </div>
-                ) : (
-                  turmasTabletsFiltradas.map((t, idx) => {
-                    const originalIndex = (tabletsDb.turmas || []).indexOf(t);
-                    const isEditing = turmaEditandoIndex === originalIndex;
-
-                    return (
-                      <div
-                        key={idx}
-                        className={`p-3 rounded-xl border transition-all flex items-center justify-between gap-2 ${
-                          isEditing
-                            ? 'bg-sky-50 border-sky-400 shadow-2xs ring-2 ring-sky-200'
-                            : 'bg-slate-50 border-slate-200 hover:border-slate-300'
-                        }`}
-                      >
-                        {isEditing ? (
-                          <div className="flex items-center gap-1.5 flex-1">
-                            <input
-                              type="text"
-                              value={turmaEditandoNome}
-                              onChange={e => setTurmaEditandoNome(e.target.value)}
-                              onKeyDown={e => {
-                                if (e.key === 'Enter') handleSalvarEdicaoTurmaTablet(originalIndex);
-                                if (e.key === 'Escape') setTurmaEditandoIndex(null);
-                              }}
-                              autoFocus
-                              className="flex-1 p-1.5 text-xs font-bold border border-sky-300 rounded-lg bg-white text-slate-900 focus:outline-hidden"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => handleSalvarEdicaoTurmaTablet(originalIndex)}
-                              className="p-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg shadow-2xs cursor-pointer transition-colors"
-                              title="Salvar alteração do nome da turma"
-                            >
-                              <Check className="w-3.5 h-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setTurmaEditandoIndex(null)}
-                              className="p-1.5 bg-slate-200 hover:bg-slate-300 text-slate-700 rounded-lg cursor-pointer transition-colors"
-                              title="Cancelar edição"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
-                        ) : (
-                          <>
-                            <div className="flex items-center gap-2 min-w-0">
-                              <span className="w-2 h-2 rounded-full bg-sky-500 shrink-0" />
-                              <span className="text-xs font-bold text-slate-800 truncate" title={t}>
-                                {t}
-                              </span>
-                            </div>
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setTurmaEditandoIndex(originalIndex);
-                                  setTurmaEditandoNome(t);
-                                }}
-                                className="p-1.5 text-slate-500 hover:text-sky-700 hover:bg-sky-100 rounded-lg cursor-pointer transition-colors"
-                                title="Editar nome da turma"
-                              >
-                                <Edit2 className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setTurmaParaExcluir(t)}
-                                className="p-1.5 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg cursor-pointer transition-colors"
-                                title="Remover turma dos tablets"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-
-              {/* Modal de Confirmação para Excluir Turma de Tablet */}
-              {turmaParaExcluir && (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-2xs animate-in fade-in">
-                  <div className="bg-white rounded-2xl max-w-sm w-full p-5 shadow-2xl border border-rose-200 space-y-4">
-                    <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
-                      <Trash2 className="w-5 h-5" />
-                    </div>
-                    <div className="text-center">
-                      <h3 className="text-sm font-bold text-slate-900">Remover Turma dos Tablets?</h3>
-                      <p className="text-xs text-slate-600 mt-1">
-                        Deseja remover a turma <strong className="text-slate-900">"{turmaParaExcluir}"</strong> das opções de agendamento de tablets?
-                      </p>
-                    </div>
-                    <div className="flex items-center justify-center gap-2 pt-2">
-                      <button
-                        type="button"
-                        onClick={() => setTurmaParaExcluir(null)}
-                        className="px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100 rounded-xl cursor-pointer"
-                      >
-                        Cancelar
-                      </button>
-                      <button
-                        type="button"
-                        disabled={salvandoTablets}
-                        onClick={() => handleRemoverTurmaTablet(turmaParaExcluir)}
-                        className="px-4 py-2 text-xs font-bold bg-rose-600 hover:bg-rose-700 text-white rounded-xl shadow-xs cursor-pointer"
-                      >
-                        Confirmar Remoção
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* SUB-ABA 2: HORÁRIOS & AULAS */}
-          {abaTabletsSub === 'horarios' && (
-            <div className="space-y-4">
-              <div>
-                <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                  Horários / Aulas Disponíveis na Grade Semanal ({tabletsDb.horarios.length})
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Adicione períodos de aula ou intervalos para compor a tabela semanal de reservas.
-                </p>
-              </div>
-
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={novoHorarioTablet}
-                  onChange={e => setNovoHorarioTablet(e.target.value)}
-                  placeholder="Ex: 10ª Aula - (16h às 16h50)..."
-                  className="flex-1 p-2.5 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-sky-500 focus:outline-hidden font-medium bg-white text-slate-900"
-                />
-                <button
-                  type="button"
-                  disabled={salvandoTablets || !novoHorarioTablet.trim()}
-                  onClick={handleAdicionarHorarioTablet}
-                  className="px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Adicionar Horário</span>
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                {tabletsDb.horarios.map((h, idx) => (
-                  <div key={idx} className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold flex items-center justify-between">
-                    <span>{h}</span>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoverHorarioTablet(h)}
-                      className="p-1 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                      title="Remover horário"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* SUB-ABA 3: FERIADOS & BLOQUEIOS */}
-          {abaTabletsSub === 'feriados' && (
-            <div className="space-y-4">
-              <div>
-                <h3 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
-                  Feriados, Recessos & Bloqueios de Calendário ({(tabletsDb.feriados || []).length})
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Datas bloqueadas não permitirão agendamentos de tablets por parte dos professores.
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                <div>
-                  <input
-                    type="date"
-                    value={novoFeriadoData}
-                    onChange={e => setNovoFeriadoData(e.target.value)}
-                    className="w-full p-2.5 text-xs border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
-                  />
-                </div>
-                <div className="sm:col-span-2 flex gap-2">
-                  <input
-                    type="text"
-                    value={novoFeriadoMotivo}
-                    onChange={e => setNovoFeriadoMotivo(e.target.value)}
-                    placeholder="Motivo (ex: Recesso Escolar / Conselho de Classe)..."
-                    className="flex-1 p-2.5 text-xs border border-slate-300 rounded-xl font-medium bg-white text-slate-800"
-                  />
-                  <button
-                    type="button"
-                    disabled={salvandoTablets || !novoFeriadoData || !novoFeriadoMotivo.trim()}
-                    onClick={handleAdicionarFeriadoTablet}
-                    className="px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Bloquear Data</span>
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                {(tabletsDb.feriados || []).length === 0 ? (
-                  <p className="text-xs text-slate-400 italic">Nenhum feriado ou recesso bloqueado no momento.</p>
-                ) : (
-                  (tabletsDb.feriados || []).map((f, idx) => (
-                    <div key={idx} className="p-3 bg-rose-50/70 border border-rose-200 rounded-xl text-xs flex items-center justify-between">
-                      <div>
-                        <strong className="text-rose-950">{f.data}</strong> — <span className="text-rose-900">{f.motivo}</span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoverFeriadoTablet(f.data)}
-                        className="p-1 text-rose-700 hover:bg-rose-100 rounded-lg cursor-pointer"
-                        title="Desbloquear data"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          )}
-
-          {/* SUB-ABA 4: CAPACIDADE & ESTOQUE */}
-          {abaTabletsSub === 'capacidade' && (
-            <div className="bg-slate-50 border border-slate-200 rounded-2xl p-5 space-y-4 max-w-lg">
-              <div>
-                <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center gap-1.5">
-                  <Tablet className="w-4 h-4 text-sky-600" />
-                  <span>Capacidade Máxima por Horário</span>
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Define o número total de tablets disponíveis para reserva simultânea em cada aula.
-                </p>
-              </div>
-
-              <div className="flex items-center gap-3">
-                <input
-                  type="number"
-                  min={1}
-                  max={100}
-                  value={capacidadeTabletsInput}
-                  onChange={e => setCapacidadeTabletsInput(Number(e.target.value) || 23)}
-                  className="w-28 p-2.5 text-sm font-bold border border-slate-300 rounded-xl bg-white text-slate-900 text-center"
-                />
-                <button
-                  type="button"
-                  disabled={salvandoTablets}
-                  onClick={() => handleSalvarCapacidadeTablets(capacidadeTabletsInput)}
-                  className="px-4 py-2.5 bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  <span>Salvar Capacidade</span>
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
+          }
+        >
+          <EquipmentInventoryManager
+            schoolId={activeSchoolId}
+            classes={classes}
+            currentUser={currentUser}
+            activeAcademicYear={activeAcademicYear}
+            onInventoryUpdated={count => {
+              setEquipmentInventoryCount(count);
+              onRefresh();
+            }}
+          />
+        </Suspense>
       )}
 
       {/* ========================================================================= */}
-      {/* CONTEÚDO DA SUB-ABA 4: USUÁRIOS, PERFIS & SENHAS PIN                      */}
+      {/* CONTEÚDO DA SUB-ABA 4: USUÁRIOS & ACESSO POR E-MAIL GOOGLE                */}
       {/* ========================================================================= */}
       {activeSubTab === 'usuarios' && (
         <div className="space-y-5">
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-black text-slate-900 flex items-center gap-2">
-                <span>Gestão de Contas, Perfis & Senhas PIN</span>
+              <h2 className="text-base font-black text-slate-900 flex items-center gap-2 flex-wrap">
+                <span>Gestão de Contas & Acesso Google</span>
+                <span className="bg-slate-100 text-slate-800 text-xs px-2.5 py-0.5 rounded-full font-bold border border-slate-200">
+                  Ano {activeAcademicYear}
+                </span>
                 <span className="bg-purple-100 text-purple-900 text-xs px-2.5 py-0.5 rounded-full font-mono font-bold">
-                  {usuarios.length} cadastrados
+                  {usuariosFiltrados.length} cadastrado(s)
                 </span>
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Altere senhas PIN numéricas (4 dígitos), cadastre novos professores e controle os níveis de acesso ao sistema.
+                O login é realizado exclusivamente com conta Google autenticada. Cadastre o e-mail Google de cada servidor; no primeiro acesso, o UID é vinculado automaticamente.
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setIsNovoUsuarioModalOpen(true)}
-              className="px-4 py-2.5 bg-purple-700 hover:bg-purple-800 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer self-start sm:self-auto"
-            >
-              <UserPlus className="w-4 h-4" />
-              <span>Novo Usuário</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+              {canManageYearTurnaround && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSubTab('virada_2027')}
+                  className="px-3.5 py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-950 border border-amber-300 font-bold text-xs rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Calendar className="w-4 h-4 text-amber-700" />
+                  <span>Virada 2027 &amp; Equipe</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={openCreateUserModal}
+                className="px-4 py-2.5 bg-purple-700 hover:bg-purple-800 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+              >
+                <UserPlus className="w-4 h-4" />
+                <span>Novo Usuário</span>
+              </button>
+            </div>
           </div>
 
           {/* Filtros e Busca */}
@@ -3177,119 +3111,152 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                 type="text"
                 value={buscaUsuarios}
                 onChange={e => setBuscaUsuarios(e.target.value)}
-                placeholder="Buscar usuário por nome, login ou cargo..."
+                placeholder="Buscar nome, e-mail ou perfil..."
                 className="w-full pl-9 pr-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-purple-500 focus:outline-hidden bg-slate-50"
               />
             </div>
 
-            <div className="w-full sm:w-60">
+            <div className="w-full sm:w-64">
               <select
                 value={filtroRoleUsuario}
                 onChange={e => setFiltroRoleUsuario(e.target.value)}
                 className="w-full p-2 text-xs border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
               >
-                <option value="todos">Todos os Perfis ({usuarios.length})</option>
-                <option value="admin">Administrador (Master)</option>
+                <option value="todos">Todos os Perfis ({usuariosFiltrados.length})</option>
+                {isUniversalMaster && <option value="super_admin">Super Admin (Master)</option>}
+                <option value="admin_escola">Administrador da Escola</option>
                 <option value="gestao_paac">Gestão / PAAC</option>
-                <option value="aoe">AOE (Secretaria / Portaria)</option>
+                <option value="aoe">AOE (Secretaria / Entradas &amp; Saídas)</option>
                 <option value="professor">Professor(a)</option>
               </select>
             </div>
           </div>
 
           {/* Tabela de Usuários */}
-          <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-2xs">
+          <div className="bg-white border border-slate-200 rounded-2xl overflow-x-auto shadow-2xs">
             <table className="w-full text-xs text-left">
               <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200 uppercase text-[11px]">
                 <tr>
-                  <th className="p-3">Nome do Usuário</th>
-                  <th className="p-3">Perfil / Cargo</th>
-                  <th className="p-3 text-center">Senha PIN (4 dígitos)</th>
-                  <th className="p-3">Anotações / Cargo</th>
+                  <th className="p-3">Servidor & E-mail Google</th>
+                  <th className="p-3">Perfil</th>
+                  <th className="p-3">Escola</th>
+                  <th className="p-3 text-center">Vínculo / Status</th>
                   <th className="p-3 text-center w-28">Ações</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {usuariosFiltrados.map(u => {
-                  const isRevealed = !!revealedPins[u.id];
-                  return (
-                    <tr key={u.id} className="hover:bg-slate-50/70 transition-colors">
-                      <td className="p-3">
-                        <div className="font-bold text-slate-900">{u.name}</div>
-                        <div className="text-[10px] text-slate-400 font-mono">@{u.username}</div>
-                      </td>
-                      <td className="p-3">
-                        <span
-                          className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border ${
-                            u.role === 'admin'
-                              ? 'bg-purple-100 text-purple-900 border-purple-300'
-                              : u.role === 'gestao_paac'
-                              ? 'bg-indigo-100 text-indigo-900 border-indigo-300'
-                              : u.role === 'aoe'
-                              ? 'bg-blue-100 text-blue-900 border-blue-300'
-                              : 'bg-emerald-100 text-emerald-900 border-emerald-300'
-                          }`}
+                {usuariosFiltrados.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="p-8 text-center text-slate-400">
+                      <div className="flex flex-col items-center gap-2.5">
+                        <span>Nenhum usuário encontrado.</span>
+                        <button
+                          type="button"
+                          onClick={openCreateUserModal}
+                          className="px-3.5 py-1.5 bg-purple-700 hover:bg-purple-800 text-white font-bold text-xs rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
                         >
-                          {u.roleLabel}
-                        </span>
-                      </td>
-                      <td className="p-3 text-center">
-                        <div className="inline-flex items-center gap-1.5 bg-slate-100 px-2 py-1 rounded-lg border border-slate-200">
-                          <span className="font-mono font-bold text-slate-800 text-xs">
-                            {isRevealed ? u.pin : '••••'}
+                          <UserPlus className="w-3.5 h-3.5" />
+                          <span>Novo Usuário</span>
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ) : (
+                  usuariosFiltrados.map(u => {
+                    const isSuper = u.role === 'super_admin' || u.isUniversal;
+                    const schoolLabel = isSuper
+                      ? 'Acesso Global (Master)'
+                      : allSchools.find(s => s.id === (u.schoolId || DEFAULT_SCHOOL_ID))?.name || u.schoolId || DEFAULT_SCHOOL_ID;
+                    const isProtected =
+                      isSuper ||
+                      u.email?.toLowerCase() === MASTER_ADMIN_EMAIL.toLowerCase() ||
+                      u.id === currentUser.id;
+                    return (
+                      <tr key={u.id} className={`hover:bg-slate-50/70 transition-colors ${u.active === false ? 'opacity-60 bg-slate-50/40' : ''}`}>
+                        <td className="p-3">
+                          <div className="font-bold text-slate-900">{u.name}</div>
+                          <div className="text-[11px] font-mono text-indigo-700">
+                            {u.email ? u.email : <span className="text-rose-600 font-sans font-semibold">Sem e-mail Google cadastrado</span>}
+                          </div>
+                          {u.notes && (
+                            <div className="text-[10px] text-slate-500 mt-0.5">{u.notes}</div>
+                          )}
+                        </td>
+                        <td className="p-3">
+                          <span
+                            className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border ${
+                              isSuper
+                                ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                : u.role === 'admin' || u.role === 'admin_escola'
+                                ? 'bg-purple-100 text-purple-900 border-purple-300'
+                                : u.role === 'gestao_paac'
+                                ? 'bg-indigo-100 text-indigo-900 border-indigo-300'
+                                : u.role === 'aoe'
+                                ? 'bg-blue-100 text-blue-900 border-blue-300'
+                                : 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                            }`}
+                          >
+                            {u.roleLabel || getRoleLabel(u.role)}
                           </span>
-                          <button
-                            type="button"
-                            onClick={() => toggleRevealPin(u.id)}
-                            className="text-slate-400 hover:text-slate-600 cursor-pointer"
-                            title={isRevealed ? 'Ocultar PIN' : 'Mostrar PIN'}
-                          >
-                            {isRevealed ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedUserForPin(u);
-                              setNovoPinEdit(u.pin || '1234');
-                            }}
-                            className="ml-1 text-[10px] text-purple-700 font-bold hover:underline cursor-pointer"
-                            title="Alterar PIN"
-                          >
-                            Alterar
-                          </button>
-                        </div>
-                      </td>
-                      <td className="p-3 text-slate-600 text-[11px]">
-                        {u.notes || '—'}
-                      </td>
-                      <td className="p-3 text-center">
-                        <div className="flex items-center justify-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedUserForPin(u);
-                              setNovoPinEdit(u.pin || '1234');
-                            }}
-                            className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg cursor-pointer"
-                            title="Redefinir PIN"
-                          >
-                            <KeyRound className="w-3.5 h-3.5" />
-                          </button>
-                          {u.role !== 'admin' && (
+                          {u.isAeeSpecialist && (
+                            <span className="ml-1.5 inline-flex items-center px-2 py-0.5 rounded-full border border-violet-300 bg-violet-50 text-violet-800 text-[10px] font-bold">
+                              Especialista AEE
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-3 text-slate-700 text-[11px] font-medium">
+                          {schoolLabel}
+                        </td>
+                        <td className="p-3 text-center">
+                          <div className="flex flex-col items-center gap-1">
                             <button
                               type="button"
-                              onClick={() => setUserToDelete(u)}
-                              className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                              title="Excluir Usuário"
+                              disabled={isProtected}
+                              onClick={() => handleToggleUserActive(u)}
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full border transition-colors ${
+                                u.active !== false
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                                  : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                              } ${isProtected ? 'cursor-default' : 'cursor-pointer'}`}
+                              title={isProtected ? 'Conta protegida' : 'Clique para ativar/desativar o acesso'}
                             >
-                              <Trash2 className="w-3.5 h-3.5" />
+                              {u.active !== false ? 'Ativo' : 'Inativo'}
                             </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
+                            <span
+                              className={`text-[10px] font-semibold ${
+                                u.uid ? 'text-indigo-700' : 'text-slate-400'
+                              }`}
+                            >
+                              {u.uid ? 'Google vinculado' : 'Aguardando 1º acesso'}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="p-3 text-center">
+                          <div className="flex items-center justify-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openEditUserModal(u)}
+                              className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg cursor-pointer"
+                              title="Editar cadastro e e-mail Google"
+                            >
+                              <Edit2 className="w-3.5 h-3.5" />
+                            </button>
+                            {!isProtected && (
+                              <button
+                                type="button"
+                                onClick={() => setUserToDelete(u)}
+                                className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
+                                title="Excluir Usuário"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
               </tbody>
             </table>
           </div>
@@ -3297,342 +3264,179 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       )}
 
       {/* ========================================================================= */}
+      {/* CONTEÚDO DA SUB-ABA: AUDITORIA & CONFORMIDADE LGPD                        */}
+      {/* ========================================================================= */}
+      {activeSubTab === 'auditoria_lgpd' && (
+        <Suspense
+          fallback={
+            <div className="p-10 text-center text-xs text-slate-500">
+              Carregando painel de Auditoria & Conformidade LGPD...
+            </div>
+          }
+        >
+          <LgpdAuditTab
+            currentUser={currentUser}
+            currentSchool={currentSchool}
+            schools={allSchools}
+            activeAcademicYear={activeAcademicYear || DEFAULT_ACADEMIC_YEAR}
+            students={students}
+            attendanceRecords={lgpdAttendance}
+            gateRecords={lgpdGate}
+            ocorrencias={ocorrenciasDb.registros || []}
+            tratativasFamilia={ocorrenciasDb.tratativasFamilia || []}
+            alerts={lgpdAlerts}
+            interventions={lgpdInterventions}
+          />
+        </Suspense>
+      )}
+
+      {/* ========================================================================= */}
       {/* CONTEÚDO DA SUB-ABA 5: NUVEM, SINCRONIZAÇÃO & INTEGRAÇÕES                 */}
       {/* ========================================================================= */}
       {activeSubTab === 'integracoes' && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          {/* Card Firebase Firestore */}
-          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
-                <Database className="w-5 h-5" />
+        <div className="space-y-6">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+            {/* Card Firebase Firestore */}
+            <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
+                  <Database className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Banco de Dados Firebase Cloud</h3>
+                  <p className="text-xs text-slate-500">Acesso universal compartilhado em tempo real com alta disponibilidade.</p>
+                </div>
               </div>
-              <div>
-                <h3 className="text-sm font-bold text-slate-900">Banco de Dados Firebase Cloud</h3>
-                <p className="text-xs text-slate-500">Acesso universal compartilhado em tempo real com alta disponibilidade.</p>
-              </div>
+              <button
+                type="button"
+                onClick={onOpenFirebaseStatus}
+                className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Database className="w-4 h-4" />
+                <span>Ver Diagnóstico & Sincronização Firebase</span>
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={onOpenFirebaseStatus}
-              className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <Database className="w-4 h-4" />
-              <span>Ver Diagnóstico & Sincronização Firebase</span>
-            </button>
+
+            {/* Card WhatsApp */}
+            <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-500 text-white flex items-center justify-center shrink-0">
+                  <MessageCircle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">Modelos de Mensagens do WhatsApp</h3>
+                  <p className="text-xs text-slate-500">Configure avisos de faltas, convocações e alertas aos responsáveis.</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenWhatsAppIntegration}
+                className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <MessageCircle className="w-4 h-4" />
+                <span>Configurar Mensagens WhatsApp</span>
+              </button>
+            </div>
+
+            {/* Card Backup & Restauração JSON */}
+            {(onExportOfflineBackup || (onOpenRestoreBackup && !isDemoMode)) && (
+              <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                    <Download className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold text-slate-900">Backup &amp; Restauração (JSON)</h3>
+                    <p className="text-xs text-slate-500">Exporte uma cópia de segurança offline ou restaure um arquivo JSON para a nuvem.</p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {onExportOfflineBackup && (
+                    <button
+                      type="button"
+                      onClick={onExportOfflineBackup}
+                      className="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Download className="w-4 h-4" />
+                      <span>Fazer Backup</span>
+                    </button>
+                  )}
+                  {onOpenRestoreBackup && !isDemoMode && (
+                    <button
+                      type="button"
+                      onClick={onOpenRestoreBackup}
+                      className="py-2.5 px-3 bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold text-xs rounded-xl transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Upload className="w-4 h-4 text-amber-700" />
+                      <span>Restaurar</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Card Zona de Perigo / Reset */}
+            <div className="bg-rose-50/60 p-6 rounded-2xl border border-rose-200 shadow-xs space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-rose-950">Zona de Perigo & Reset Total</h3>
+                  <p className="text-xs text-rose-800/80">Limpeza completa para novos anos letivos ou dados de demonstração.</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onOpenResetAllModal}
+                className="w-full py-2.5 px-4 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <AlertTriangle className="w-4 h-4" />
+                <span>Reset Geral do Sistema</span>
+              </button>
+            </div>
           </div>
 
-          {/* Card WhatsApp */}
-          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-xs space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-emerald-500 text-white flex items-center justify-center shrink-0">
-                <MessageCircle className="w-5 h-5" />
+          {/* Arquivo Histórico Anual (.json) & Restauração Segura */}
+          <Suspense
+            fallback={
+              <div className="p-6 text-center text-xs text-slate-500">
+                Carregando módulo de Arquivo Histórico Anual...
               </div>
-              <div>
-                <h3 className="text-sm font-bold text-slate-900">Modelos de Mensagens do WhatsApp</h3>
-                <p className="text-xs text-slate-500">Configure avisos de faltas, convocações e alertas aos responsáveis.</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={onOpenWhatsAppIntegration}
-              className="w-full py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <MessageCircle className="w-4 h-4" />
-              <span>Configurar Mensagens WhatsApp</span>
-            </button>
-          </div>
-
-          {/* Card Zona de Perigo / Reset */}
-          <div className="bg-rose-50/60 p-6 rounded-2xl border border-rose-200 shadow-xs space-y-4">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0">
-                <Trash2 className="w-5 h-5" />
-              </div>
-              <div>
-                <h3 className="text-sm font-bold text-rose-950">Zona de Perigo & Reset Total</h3>
-                <p className="text-xs text-rose-800/80">Limpeza completa para novos anos letivos ou dados de demonstração.</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={onOpenResetAllModal}
-              className="w-full py-2.5 px-4 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <AlertTriangle className="w-4 h-4" />
-              <span>Reset Geral do Sistema</span>
-            </button>
-          </div>
+            }
+          >
+            <AnnualSnapshotPanel
+              embedded
+              schools={isUniversalMaster ? allSchools : currentSchool ? [currentSchool] : allSchools}
+              defaultSchoolId={activeSchoolId}
+              defaultAcademicYear={activeAcademicYear || DEFAULT_ACADEMIC_YEAR}
+              currentUser={currentUser}
+              onRestored={onRefresh}
+            />
+          </Suspense>
         </div>
+      )}
+
+      {/* Modal de Arquivo Histórico Anual (.json) acionado pela Torre de Controle / Ciclo Letivo */}
+      {isArchiveModalOpen && (
+        <Suspense fallback={null}>
+          <AnnualSnapshotPanel
+            isOpen={isArchiveModalOpen}
+            onClose={() => setIsArchiveModalOpen(false)}
+            schools={allSchools}
+            defaultSchoolId={archiveModalSchoolId || activeSchoolId}
+            defaultAcademicYear={activeAcademicYear || DEFAULT_ACADEMIC_YEAR}
+            currentUser={currentUser}
+            onRestored={() => {
+              onRefresh();
+            }}
+          />
+        </Suspense>
       )}
 
       {/* ========================================================================= */}
       {/* MODAIS DO GERENCIADOR MASTER                                             */}
       {/* ========================================================================= */}
-
-      {/* MODAL: CRIAR / EDITAR TURMA */}
-      {isNewClassModalOpen && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-200 animate-in zoom-in-95">
-            <div className="bg-slate-900 text-white px-5 py-4 flex justify-between items-center">
-              <h3 className="font-bold text-sm flex items-center gap-2">
-                <School className="w-4 h-4 text-indigo-400" />
-                <span>{editingClass ? 'Editar Turma' : 'Cadastrar Nova Turma'}</span>
-              </h3>
-              <button
-                type="button"
-                onClick={() => setIsNewClassModalOpen(false)}
-                className="text-slate-400 hover:text-white cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-            <form onSubmit={handleSaveClass} className="p-5 space-y-4 text-xs">
-              <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1">Nome da Turma</label>
-                <input
-                  type="text"
-                  value={classFormName}
-                  onChange={e => setClassFormName(e.target.value)}
-                  placeholder="Ex: 9º Ano A, 1ª Série B..."
-                  className="w-full p-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 font-bold text-slate-800"
-                  required
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-bold text-slate-700 uppercase mb-1">Ano / Série</label>
-                  <input
-                    type="text"
-                    value={classFormGrade}
-                    onChange={e => setClassFormGrade(e.target.value)}
-                    placeholder="Ex: 9º Ano"
-                    className="w-full p-2.5 border border-slate-300 rounded-xl font-medium text-slate-800"
-                  />
-                </div>
-                <div>
-                  <label className="block font-bold text-slate-700 uppercase mb-1">Turno</label>
-                  <select
-                    value={classFormShift}
-                    onChange={e => setClassFormShift(e.target.value as any)}
-                    className="w-full p-2.5 border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
-                  >
-                    <option value="integral">Integral (PEI)</option>
-                    <option value="manha">Manhã</option>
-                    <option value="tarde">Tarde</option>
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1">Sala de Aula</label>
-                <input
-                  type="text"
-                  value={classFormRoom}
-                  onChange={e => setClassFormRoom(e.target.value)}
-                  placeholder="Ex: Sala 01, Bloco A"
-                  className="w-full p-2.5 border border-slate-300 rounded-xl font-medium text-slate-800"
-                />
-              </div>
-
-              <div className="pt-3 border-t border-slate-100 flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsNewClassModalOpen(false)}
-                  className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-xs cursor-pointer"
-                >
-                  Salvar Turma
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL: EXCLUSÃO DE TURMA */}
-      {classToDelete && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 text-center space-y-4 border border-rose-200">
-            <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
-              <AlertTriangle className="w-6 h-6" />
-            </div>
-            <h3 className="text-base font-bold text-slate-900">Excluir Turma {classToDelete.name}?</h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Tem certeza que deseja excluir esta turma? Os estudantes vinculados a ela permanecerão cadastrados.
-            </p>
-            <div className="flex gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setClassToDelete(null)}
-                className="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                disabled={isDeletingClass}
-                onClick={handleConfirmDeleteClass}
-                className="flex-1 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
-              >
-                {isDeletingClass ? 'Excluindo...' : 'Sim, Excluir'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL: EDITAR ESTUDANTE */}
-      {editingStudent && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-lg w-full overflow-hidden border border-slate-200 animate-in zoom-in-95">
-            <div className="bg-slate-900 text-white px-5 py-4 flex justify-between items-center">
-              <h3 className="font-bold text-sm flex items-center gap-2">
-                <Edit2 className="w-4 h-4 text-indigo-400" />
-                <span>Editar Dados do Estudante</span>
-              </h3>
-              <button
-                type="button"
-                onClick={() => setEditingStudent(null)}
-                className="text-slate-400 hover:text-white cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-            <form onSubmit={handleSaveStudentEdit} className="p-5 space-y-3.5 text-xs max-h-[75vh] overflow-y-auto">
-              <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1">Nome Completo</label>
-                <input
-                  type="text"
-                  value={editingStudent.name}
-                  onChange={e => setEditingStudent({ ...editingStudent, name: e.target.value })}
-                  className="w-full p-2.5 border border-slate-300 rounded-xl font-bold text-slate-800"
-                  required
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-bold text-slate-700 uppercase mb-1">RA do Estudante</label>
-                  <input
-                    type="text"
-                    value={editingStudent.ra}
-                    onChange={e => setEditingStudent({ ...editingStudent, ra: e.target.value })}
-                    className="w-full p-2.5 border border-slate-300 rounded-xl font-mono text-slate-800"
-                  />
-                </div>
-                <div>
-                  <label className="block font-bold text-slate-700 uppercase mb-1">Turma</label>
-                  <select
-                    value={editingStudent.classId}
-                    onChange={e => {
-                      const sel = classes.find(c => c.id === e.target.value);
-                      setEditingStudent({
-                        ...editingStudent,
-                        classId: e.target.value,
-                        className: sel ? sel.name : editingStudent.className,
-                      });
-                    }}
-                    className="w-full p-2.5 border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
-                  >
-                    {classes.map(c => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1">Professor(a) Tutor(a)</label>
-                <input
-                  type="text"
-                  value={editingStudent.tutor || ''}
-                  onChange={e => setEditingStudent({ ...editingStudent, tutor: e.target.value })}
-                  placeholder="Nome do tutor..."
-                  className="w-full p-2.5 border border-slate-300 rounded-xl font-medium text-slate-800"
-                />
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-bold text-slate-700 uppercase mb-1">Nome do Responsável</label>
-                  <input
-                    type="text"
-                    value={editingStudent.guardianName}
-                    onChange={e => setEditingStudent({ ...editingStudent, guardianName: e.target.value })}
-                    className="w-full p-2.5 border border-slate-300 rounded-xl font-medium text-slate-800"
-                  />
-                </div>
-                <div>
-                  <label className="block font-bold text-slate-700 uppercase mb-1">Telefone Principal (WhatsApp)</label>
-                  <input
-                    type="text"
-                    value={editingStudent.guardianPhone}
-                    onChange={e => setEditingStudent({ ...editingStudent, guardianPhone: e.target.value })}
-                    className="w-full p-2.5 border border-slate-300 rounded-xl font-mono text-slate-800"
-                  />
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-slate-100 flex gap-2">
-                <button
-                  type="button"
-                  onClick={() => setEditingStudent(null)}
-                  className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-xs cursor-pointer"
-                >
-                  Salvar Alterações
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* MODAL: EXCLUSÃO DE ESTUDANTE */}
-      {studentToDelete && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 text-center space-y-4 border border-rose-200">
-            <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
-              <Trash2 className="w-6 h-6" />
-            </div>
-            <h3 className="text-base font-bold text-slate-900">Excluir {studentToDelete.name}?</h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Deseja remover este estudante do sistema? Esta ação apagará seus dados de chamada da base ativa.
-            </p>
-            <div className="flex gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setStudentToDelete(null)}
-                className="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                disabled={isDeletingStudent}
-                onClick={handleConfirmDeleteStudent}
-                className="flex-1 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
-              >
-                {isDeletingStudent ? 'Excluindo...' : 'Sim, Excluir'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* MODAL: EDITAR MOTIVO / MEDIDA DE OCORRÊNCIA */}
       {itemEditando && (
@@ -3700,70 +3504,270 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         </div>
       )}
 
-      {/* MODAL: NOVO USUÁRIO */}
-      {isNovoUsuarioModalOpen && (
+      {/* MODAL: CADASTRAR / EDITAR USUÁRIO (LOGIN EXCLUSIVO GOOGLE) */}
+      {isUserFormModalOpen && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
           <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-200 animate-in zoom-in-95">
             <div className="bg-purple-900 text-white px-5 py-4 flex justify-between items-center">
               <h3 className="font-bold text-sm flex items-center gap-2">
                 <UserPlus className="w-4 h-4 text-purple-300" />
-                <span>Cadastrar Novo Usuário</span>
+                <span>{editingUserAccount ? 'Editar Usuário Google' : 'Cadastrar Novo Usuário Google'}</span>
               </h3>
               <button
                 type="button"
-                onClick={() => setIsNovoUsuarioModalOpen(false)}
+                onClick={() => setIsUserFormModalOpen(false)}
                 className="text-purple-300 hover:text-white cursor-pointer"
               >
                 ✕
               </button>
             </div>
-            <form onSubmit={handleCriarNovoUsuario} className="p-5 space-y-4 text-xs">
+            <form onSubmit={handleSaveUserAccount} className="p-5 space-y-4 text-xs">
               <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1">Nome Completo</label>
+                <label className="block font-bold text-slate-700 uppercase mb-1">Nome Completo *</label>
                 <input
                   type="text"
-                  value={novoNomeUsuario}
-                  onChange={e => setNovoNomeUsuario(e.target.value)}
+                  value={formUserName}
+                  onChange={e => setFormUserName(e.target.value)}
                   placeholder="Ex: Carlos Eduardo de Oliveira"
-                  className="w-full p-2.5 border border-slate-300 rounded-xl font-bold text-slate-800"
+                  className="w-full p-2.5 border border-slate-300 rounded-xl font-bold text-slate-800 focus:ring-2 focus:ring-purple-500 focus:outline-hidden"
                   required
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block font-bold text-slate-700 uppercase mb-1">E-mail Google *</label>
+                <input
+                  type="email"
+                  value={formUserEmail}
+                  onChange={e => setFormUserEmail(e.target.value.toLowerCase().replace(/\s+/g, ''))}
+                  placeholder="servidor@prof.educacao.sp.gov.br ou @gmail.com"
+                  className="w-full p-2.5 border border-slate-300 rounded-xl font-mono font-semibold text-slate-900 focus:ring-2 focus:ring-purple-500 focus:outline-hidden"
+                  required
+                />
+                <p className="text-[10px] text-slate-500 mt-1">
+                  Salvo automaticamente em minúsculas e sem espaços. No primeiro acesso com Google, o UID é vinculado.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-bold text-slate-700 uppercase mb-1">Perfil / Cargo</label>
+                  <label className="block font-bold text-slate-700 uppercase mb-1">Perfil *</label>
                   <select
-                    value={novoCargoUsuario}
-                    onChange={e => setNovoCargoUsuario(e.target.value as any)}
+                    value={formUserRole}
+                    onChange={e => setFormUserRole(e.target.value as UserRole)}
                     className="w-full p-2.5 border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
                   >
-                    <option value="professor">Professor(a) / Docente</option>
-                    <option value="gestao_paac">Gestão / PAAC (Coordenação)</option>
-                    <option value="aoe">AOE (Secretaria / Portaria)</option>
-                    <option value="admin_escola">Administrador da Unidade Escolar</option>
+                    {isUniversalMaster && <option value="super_admin">Super Admin (Master)</option>}
+                    <option value="admin_escola">Administrador da Escola</option>
+                    <option value="gestao_paac">Gestão / PAAC</option>
+                    <option value="aoe">AOE (Secretaria / Entradas &amp; Saídas)</option>
+                    <option value="professor">Professor(a)</option>
                   </select>
                 </div>
+
                 <div>
-                  <label className="block font-bold text-slate-700 uppercase mb-1">PIN (4 dígitos)</label>
-                  <input
-                    type="password"
-                    maxLength={4}
-                    value={novoPinUsuario}
-                    onChange={e => setNovoPinUsuario(e.target.value.replace(/\D/g, ''))}
-                    placeholder="1234"
-                    className="w-full p-2.5 border border-slate-300 rounded-xl font-mono font-bold text-center text-slate-800 tracking-widest text-sm"
-                    required
-                  />
+                  <label className="block font-bold text-slate-700 uppercase mb-1">
+                    {formUserRole === 'super_admin' ? 'Escola Padrão ao Entrar (Opcional)' : 'Escola *'}
+                  </label>
+                  {formUserRole === 'super_admin' ? (
+                    <select
+                      value={formUserSchoolId}
+                      onChange={e => setFormUserSchoolId(e.target.value)}
+                      className="w-full p-2.5 border border-amber-300 bg-amber-50/70 rounded-xl font-bold text-amber-950"
+                    >
+                      <option value="">Global (última escola acessada)</option>
+                      {allSchools.map(s => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : isUniversalMaster ? (
+                    <select
+                      value={formUserSchoolId}
+                      onChange={e => setFormUserSchoolId(e.target.value)}
+                      className="w-full p-2.5 border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
+                    >
+                      {allSchools.map(s => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="w-full p-2.5 border border-slate-200 bg-slate-50 rounded-xl font-bold text-slate-700 truncate">
+                      {currentSchool?.name || formUserSchoolId}
+                    </div>
+                  )}
                 </div>
               </div>
+
+              <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={formUserActive}
+                  onChange={e => setFormUserActive(e.target.checked)}
+                  className="rounded text-purple-600 focus:ring-purple-500"
+                />
+                <span className="font-bold text-slate-800">
+                  Conta ativa (autorizada a entrar com Google)
+                </span>
+              </label>
+
+              {formUserRole === 'professor' && (
+                <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-violet-200 bg-violet-50/70 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={formUserIsAeeSpecialist}
+                    onChange={e => setFormUserIsAeeSpecialist(e.target.checked)}
+                    className="rounded text-violet-600 focus:ring-violet-500"
+                  />
+                  <span className="font-bold text-violet-950">
+                    Professor Especialista / AEE ou PAEE (acesso completo ao módulo Educação Especial)
+                  </span>
+                </label>
+              )}
+
+              {(formUserRole === 'professor' || formUserRole === 'gestao_paac') && (
+                <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-black text-indigo-950 uppercase text-[11px]">
+                      Habilitações para Atribuição Automática
+                    </span>
+                    <span className="text-[10px] font-semibold text-indigo-700">
+                      Vincula vagas &quot;Aguardando Docente&quot; automaticamente
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block font-bold text-slate-700 uppercase text-[10px] mb-1">
+                        Área de Conhecimento
+                      </label>
+                      <select
+                        value={formUserArea}
+                        onChange={e => setFormUserArea(e.target.value)}
+                        className="w-full p-2 border border-slate-300 rounded-lg bg-white font-bold text-slate-800"
+                      >
+                        {DEFAULT_AREA_OPTIONS.map(a => (
+                          <option key={a.code} value={a.code}>
+                            {a.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-bold text-slate-700 uppercase text-[10px] mb-1">
+                        Limite Semanal de Aulas
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={45}
+                        value={formUserWeeklyLimit}
+                        onChange={e =>
+                          setFormUserWeeklyLimit(Math.max(1, Number(e.target.value) || 32))
+                        }
+                        className="w-full p-2 border border-slate-300 rounded-lg bg-white font-bold text-slate-800 tabular-nums"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase text-[10px] mb-1">
+                      Disciplinas / Componentes Habilitados
+                    </label>
+                    {userModalCatalogDisciplines.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-2 rounded-lg bg-white border border-slate-200 mb-2">
+                        {userModalCatalogDisciplines.map(disc => {
+                          const selected = formUserDisciplines.some(
+                            d => d.trim().toLowerCase() === disc.trim().toLowerCase()
+                          );
+                          return (
+                            <button
+                              key={disc}
+                              type="button"
+                              onClick={() =>
+                                setFormUserDisciplines(prev =>
+                                  selected
+                                    ? prev.filter(
+                                        d => d.trim().toLowerCase() !== disc.trim().toLowerCase()
+                                      )
+                                    : [...prev, disc]
+                                )
+                              }
+                              className={`px-2 py-1 rounded-md text-[11px] font-bold border cursor-pointer transition-colors ${
+                                selected
+                                  ? 'bg-indigo-600 text-white border-indigo-700'
+                                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                              }`}
+                            >
+                              {disc}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <div className="flex gap-1.5">
+                      <input
+                        type="text"
+                        value={formUserCustomDiscipline}
+                        onChange={e => setFormUserCustomDiscipline(e.target.value)}
+                        placeholder="Adicionar disciplina (ex: Matemática)..."
+                        className="flex-1 px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const clean = formUserCustomDiscipline.trim();
+                          if (!clean) return;
+                          if (
+                            !formUserDisciplines.some(
+                              d => d.trim().toLowerCase() === clean.toLowerCase()
+                            )
+                          ) {
+                            setFormUserDisciplines(prev => [...prev, clean]);
+                          }
+                          setFormUserCustomDiscipline('');
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                      >
+                        Incluir
+                      </button>
+                    </div>
+
+                    {formUserDisciplines.length > 0 && (
+                      <div className="flex flex-wrap gap-1 mt-2">
+                        {formUserDisciplines.map(d => (
+                          <span
+                            key={d}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-900 text-[11px] font-bold"
+                          >
+                            <span>{d}</span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setFormUserDisciplines(prev => prev.filter(item => item !== d))
+                              }
+                              className="text-indigo-500 hover:text-rose-600 cursor-pointer"
+                            >
+                              ×
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
 
               <div>
                 <label className="block font-bold text-slate-700 uppercase mb-1">Anotações / Função</label>
                 <input
                   type="text"
-                  value={novoNotasUsuario}
-                  onChange={e => setNovoNotasUsuario(e.target.value)}
+                  value={formUserNotes}
+                  onChange={e => setFormUserNotes(e.target.value)}
                   placeholder="Ex: Professor de Matemática / Coordenador Pedagógico"
                   className="w-full p-2.5 border border-slate-300 rounded-xl font-medium text-slate-800"
                 />
@@ -3772,144 +3776,23 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
               <div className="pt-3 border-t border-slate-100 flex gap-2">
                 <button
                   type="button"
-                  onClick={() => setIsNovoUsuarioModalOpen(false)}
+                  onClick={() => setIsUserFormModalOpen(false)}
                   className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
-                  className="flex-1 py-2.5 bg-purple-700 hover:bg-purple-800 text-white font-bold rounded-xl shadow-xs cursor-pointer"
+                  disabled={isSavingUser}
+                  className="flex-1 py-2.5 bg-purple-700 hover:bg-purple-800 text-white font-bold rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
                 >
-                  Criar Conta
+                  {isSavingUser ? 'Salvando...' : editingUserAccount ? 'Salvar Alterações' : 'Cadastrar Usuário'}
                 </button>
               </div>
             </form>
           </div>
         </div>
       )}
-
-      {/* MODAL: ALTERAR PIN DO USUÁRIO OU SENHA FORTE DO MASTER */}
-      {selectedUserForPin && (() => {
-        const isMasterTarget =
-          selectedUserForPin.id === 'usr-master' ||
-          selectedUserForPin.role === 'super_admin' ||
-          selectedUserForPin.isUniversal === true;
-        const masterValidation = validateMasterPassword(novoPinEdit);
-
-        return (
-          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-            <div className={`bg-white rounded-2xl shadow-2xl w-full p-6 space-y-4 border ${
-              isMasterTarget ? 'max-w-md border-amber-300' : 'max-w-sm text-center border-purple-200'
-            }`}>
-              <div className={`w-12 h-12 rounded-2xl flex items-center justify-center mx-auto ${
-                isMasterTarget ? 'bg-amber-100 text-amber-800' : 'bg-purple-100 text-purple-700'
-              }`}>
-                <KeyRound className="w-6 h-6" />
-              </div>
-
-              <div className="text-center">
-                <h3 className="text-base font-bold text-slate-900">
-                  {isMasterTarget
-                    ? 'Cadastrar Senha Forte • Perfil Master'
-                    : `Alterar PIN de ${selectedUserForPin.name}`}
-                </h3>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  {isMasterTarget
-                    ? 'Defina uma senha forte (8 a 16 caracteres) com letras maiúsculas, minúsculas, números e símbolos especiais:'
-                    : 'Digite a nova senha de 4 dígitos numéricos do operador escolar:'}
-                </p>
-              </div>
-
-              {isMasterTarget ? (
-                <div className="space-y-3">
-                  <div className="relative">
-                    <input
-                      type={showMasterPinModal ? 'text' : 'password'}
-                      minLength={8}
-                      maxLength={16}
-                      value={novoPinEdit}
-                      onChange={e => setNovoPinEdit(e.target.value.slice(0, 16))}
-                      placeholder="Ex: Master@2026"
-                      className="w-full px-4 py-2.5 pr-10 border border-amber-300 rounded-xl font-mono font-bold text-slate-900 text-base bg-amber-50/40 focus:outline-none focus:ring-2 focus:ring-amber-500"
-                      autoFocus
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowMasterPinModal(prev => !prev)}
-                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 cursor-pointer"
-                    >
-                      {showMasterPinModal ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-
-                  {/* Checklist em tempo real dos requisitos da Senha Forte */}
-                  <div className="bg-slate-50 rounded-xl p-3 border border-slate-200 space-y-1.5 text-left">
-                    <div className="text-[10px] font-extrabold text-slate-500 uppercase tracking-wider mb-1">
-                      Requisitos Obrigatórios da Senha Master:
-                    </div>
-                    <div className={`flex items-center gap-1.5 text-xs font-semibold ${masterValidation.hasValidLength ? 'text-emerald-700' : 'text-slate-400'}`}>
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>Mínimo 8 e máximo 16 caracteres ({novoPinEdit.length}/16)</span>
-                    </div>
-                    <div className={`flex items-center gap-1.5 text-xs font-semibold ${masterValidation.hasUppercase ? 'text-emerald-700' : 'text-slate-400'}`}>
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>Pelo menos 1 letra Maiúscula (A-Z)</span>
-                    </div>
-                    <div className={`flex items-center gap-1.5 text-xs font-semibold ${masterValidation.hasLowercase ? 'text-emerald-700' : 'text-slate-400'}`}>
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>Pelo menos 1 letra Minúscula (a-z)</span>
-                    </div>
-                    <div className={`flex items-center gap-1.5 text-xs font-semibold ${masterValidation.hasNumber ? 'text-emerald-700' : 'text-slate-400'}`}>
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>Pelo menos 1 Número (0-9)</span>
-                    </div>
-                    <div className={`flex items-center gap-1.5 text-xs font-semibold ${masterValidation.hasSpecial ? 'text-emerald-700' : 'text-slate-400'}`}>
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>Pelo menos 1 Caractere Especial (@, #, $, %, !, &, *)</span>
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div>
-                  <input
-                    type="password"
-                    maxLength={4}
-                    value={novoPinEdit}
-                    onChange={e => setNovoPinEdit(e.target.value.replace(/\D/g, ''))}
-                    placeholder="1234"
-                    className="w-36 mx-auto p-2.5 border border-purple-300 rounded-xl font-mono font-bold text-center text-slate-900 tracking-widest text-lg bg-purple-50/50"
-                    autoFocus
-                  />
-                </div>
-              )}
-
-              <div className="flex gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedUserForPin(null);
-                    setShowMasterPinModal(false);
-                  }}
-                  className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="button"
-                  disabled={isMasterTarget ? !masterValidation.isValid : novoPinEdit.length !== 4}
-                  onClick={handleSalvarPinUsuario}
-                  className={`flex-1 py-2.5 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer disabled:opacity-50 ${
-                    isMasterTarget ? 'bg-amber-600 hover:bg-amber-700' : 'bg-purple-700 hover:bg-purple-800'
-                  }`}
-                >
-                  {isMasterTarget ? 'Salvar Senha Forte' : 'Salvar PIN'}
-                </button>
-              </div>
-            </div>
-          </div>
-        );
-      })()}
 
       {/* MODAL: EXCLUIR USUÁRIO */}
       {userToDelete && (
@@ -3941,6 +3824,18 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
             </div>
           </div>
         </div>
+      )}
+      {criteriaModalSchool && isUniversalMaster && (
+        <MasterSchoolCriteriaModal
+          school={criteriaModalSchool}
+          currentUser={currentUser}
+          activeAcademicYear={activeAcademicYear}
+          onClose={() => setCriteriaModalSchool(null)}
+          onSaved={summary => {
+            showToast(summary, 'sucesso', 5000);
+            onRefresh();
+          }}
+        />
       )}
     </div>
   );

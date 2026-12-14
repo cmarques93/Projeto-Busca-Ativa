@@ -38,8 +38,8 @@ export const DEFAULT_SCHOOLS: School[] = [
 export const SECOND_SCHOOL_CLASSES: SchoolClass[] = [];
 export const SECOND_SCHOOL_STUDENTS: Student[] = [];
 
-// Apenas conta estrutural de bootstrap do Painel Master Global.
-// Nenhum nome real de servidor, professor ou PIN é embutido no código público (LGPD).
+// Apenas conta estrutural de bootstrap do Painel Master Global (sem credenciais ou PINs).
+// Nenhum nome real de servidor, professor ou credencial é embutido no código público (LGPD).
 // Todos os operadores escolares são carregados exclusivamente do Firebase Firestore autenticado.
 export const DEFAULT_USERS: {
   id: string;
@@ -48,7 +48,6 @@ export const DEFAULT_USERS: {
   role: UserRole;
   roleLabel: string;
   active: boolean;
-  pin?: string;
   schoolId?: string;
   isUniversal?: boolean;
   notes?: string;
@@ -59,16 +58,10 @@ export const DEFAULT_USERS: {
     username: 'proprietario.master',
     role: 'super_admin',
     roleLabel: 'Proprietário / Admin Universal (SaaS)',
-    pin: 'Master@2026',
     active: true,
     isUniversal: true,
   },
 ];
-
-// Mapa vazio por padrão: PINs reais vivem exclusivamente no Firestore autenticado.
-export const DEFAULT_PINS: Record<string, { pin: string; role: UserRole; schoolId?: string }> = {
-  'usr-master': { pin: 'Master@2026', role: 'super_admin' },
-};
 
 // Sem dados pessoais fictícios ou reais de estudantes, responsáveis ou servidores no bundle cliente (LGPD).
 export const DEFAULT_CLASSES: SchoolClass[] = [];

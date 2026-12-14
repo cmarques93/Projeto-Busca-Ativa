@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   FileText,
   Printer,
@@ -24,7 +24,12 @@ import {
   MessageSquare,
   Archive,
   Lock,
-  Wrench
+  Wrench,
+  BarChart3,
+  FileSpreadsheet,
+  BookOpen,
+  GraduationCap,
+  FileDown
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -36,6 +41,8 @@ import {
   Cell,
   CartesianGrid
 } from 'recharts';
+import { InfoTooltip } from './InfoTooltip';
+import { registrarAuditoria } from '../lib/auditService';
 import {
   MonthlyPedagogicalReport,
   SchoolClass,
@@ -45,11 +52,19 @@ import {
   AttendanceRecord,
   GateRecord,
   EquipmentItem,
-  TeacherScheduleSlot
+  TeacherScheduleSlot,
+  PlanningDocument,
+  BimesterSynthesisSheet,
+  School,
+  UserSession,
+  DEFAULT_ACADEMIC_YEAR,
 } from '../types';
 import { storageService } from '../data/storageService';
 import { firestoreService, normalizeDateStr, deduplicateAttendanceRecords } from '../lib/firestoreService';
-import { carregarOcorrenciasSeguro, carregarTabletsSeguro } from '../lib/sheetsSyncService';
+import { planningFirestoreService } from '../lib/planningFirestoreService';
+import { sinteseFirestoreService } from '../lib/sinteseFirestoreService';
+import { carregarOcorrenciasSeguro, carregarTabletsSeguro, lerCacheOcorrencias, lerCacheTablets } from '../lib/sheetsSyncService';
+import { matchesAcademicYear } from '../lib/academicYearState';
 import { DateRangeCalendar } from './DateRangeCalendar';
 import {
   calculatePedagogicalReport,
@@ -57,6 +72,19 @@ import {
   getLocalTodayStr
 } from '../utils/reportCalculator';
 import { getCalendarMetricsSummary } from '../utils/calendarUtils';
+import { ModuleHeaderShell, ModuleTabItem } from './ModuleLayout';
+import {
+  ExecutivePeriodScope,
+  buildExecutiveSchoolReportData,
+  exportBuscaAtivaExternalData,
+  exportConvivaSPData,
+  exportExecutiveReportExcel,
+  exportExecutiveReportPDF,
+  formatIsoBr,
+  resolveExecutiveDateWindow,
+} from '../utils/executiveReportsExport';
+
+import { ReportsDossiesTab } from './ReportsDossiesTab';
 
 interface MonthlyReportProps {
   report?: MonthlyPedagogicalReport | null;
@@ -67,14 +95,24 @@ interface MonthlyReportProps {
   allStudents?: Student[];
   alerts?: ParentAlert[];
   interventions?: InterventionCase[];
+  currentUser?: UserSession | null;
+  currentSchool?: School | null;
+  schools?: School[];
+  activeAcademicYear?: number;
   onRefreshData?: () => void;
   onOpenStudentDetail?: (studentId: string) => void;
+  initialTab?: ReportTab;
+  resetToHubKey?: number;
 }
 
-type ReportTab =
+export type ReportTab =
+  | 'hub'
+  | 'executivo'
+  | 'exportacoes_externas'
   | 'frequencia'
   | 'busca_ativa'
   | 'ocorrencias'
+  | 'dossies'
   | 'equipamentos'
   | 'portaria'
   | 'transferidos';
@@ -108,59 +146,108 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
   allStudents: propAllStudents,
   alerts: propAlerts,
   interventions: propInterventions,
+  currentUser,
+  currentSchool,
+  schools = [],
+  activeAcademicYear = DEFAULT_ACADEMIC_YEAR,
   onRefreshData,
-  onOpenStudentDetail
+  onOpenStudentDetail,
+  initialTab,
+  resetToHubKey,
 }) => {
   const todayStr = getLocalTodayStr();
 
-  const [activeReportTab, setActiveReportTab] = useState<ReportTab>('frequencia');
+  const [activeReportTab, setActiveReportTab] = useState<ReportTab>(initialTab || 'hub');
+  useEffect(() => {
+    if (initialTab) {
+      setActiveReportTab(initialTab);
+    }
+  }, [initialTab]);
+  const prevResetKeyRef = useRef(resetToHubKey);
+  useEffect(() => {
+    if (resetToHubKey !== prevResetKeyRef.current) {
+      prevResetKeyRef.current = resetToHubKey;
+      setActiveReportTab('hub');
+    }
+  }, [resetToHubKey]);
   const [startDate, setStartDate] = useState<string>(todayStr);
   const [endDate, setEndDate] = useState<string>(todayStr);
   const [isSingleDayMode, setIsSingleDayMode] = useState<boolean>(true);
 
   const [reportClasses, setReportClasses] = useState<SchoolClass[]>(() => {
     if (propClasses && propClasses.length > 0) return propClasses;
-    const local = storageService.getClasses();
+    const local = storageService.getClasses(undefined, activeAcademicYear);
     return local && local.length > 0 ? local : (propClasses || []);
   });
 
   const [reportStudents, setReportStudents] = useState<Student[]>(() => {
     if (propAllStudents && propAllStudents.length > 0) return propAllStudents;
-    const local = storageService.getStudents();
+    const local = storageService.getStudents(undefined, undefined, activeAcademicYear);
     if (local && local.length > 0) return local;
     return propStudents || [];
   });
 
   const [reportAlerts, setReportAlerts] = useState<ParentAlert[]>(() => {
     if (propAlerts && propAlerts.length > 0) return propAlerts;
-    return storageService.getAlerts();
+    return storageService.getAlerts(undefined, activeAcademicYear);
   });
 
   const [reportInterventions, setReportInterventions] = useState<InterventionCase[]>(() => {
     if (propInterventions && propInterventions.length > 0) return propInterventions;
-    return storageService.getInterventions();
+    return storageService.getInterventions(undefined, activeAcademicYear);
   });
 
   const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>(() =>
-    storageService.getAttendanceRecords()
+    storageService.getAttendanceRecords(undefined, undefined, undefined, activeAcademicYear)
   );
   const [gateRecords, setGateRecords] = useState<GateRecord[]>(() =>
-    storageService.getGateRecords()
+    storageService.getGateRecords(undefined, undefined, undefined, activeAcademicYear)
   );
   const [ocorrenciasData, setOcorrenciasData] = useState<{
     registros: any[];
     tratativasFamilia: any[];
-  }>({ registros: [], tratativasFamilia: [] });
+  }>(() => {
+    const cached = lerCacheOcorrencias(undefined, activeAcademicYear);
+    return {
+      registros: Array.isArray(cached?.registros)
+        ? cached.registros.filter((r: any) => matchesAcademicYear(r?.anoLetivo, activeAcademicYear))
+        : [],
+      tratativasFamilia: Array.isArray(cached?.tratativasFamilia) ? cached.tratativasFamilia : [],
+    };
+  });
   const [equipamentosData, setEquipamentosData] = useState<{
     agendamentos: any[];
     equipamentos: EquipmentItem[];
     maxTablets?: number;
-  }>({ agendamentos: [], equipamentos: [], maxTablets: 23 });
+  }>(() => {
+    const cached = lerCacheTablets(undefined, activeAcademicYear);
+    return {
+      agendamentos: Array.isArray(cached?.agendamentos)
+        ? cached.agendamentos.filter((a: any) => matchesAcademicYear(a?.anoLetivo, activeAcademicYear))
+        : [],
+      equipamentos: Array.isArray(cached?.equipamentos) ? cached.equipamentos : [],
+      maxTablets: cached?.maxTablets ?? 23,
+    };
+  });
   const [teacherSchedules, setTeacherSchedules] = useState<TeacherScheduleSlot[]>(() =>
-    storageService.getTeacherSchedules()
+    storageService.getTeacherSchedules(undefined, activeAcademicYear)
   );
+  const [planningDocs, setPlanningDocs] = useState<PlanningDocument[]>(() =>
+    planningFirestoreService
+      .getCachedDocuments(currentSchool?.id || storageService.getActiveSchoolId())
+      .filter(d => matchesAcademicYear(d.anoLetivo, activeAcademicYear))
+  );
+  const [synthesisSheets, setSynthesisSheets] = useState<BimesterSynthesisSheet[]>(() =>
+    sinteseFirestoreService
+      .getCachedSheets(currentSchool?.id || storageService.getActiveSchoolId())
+      .filter(s => matchesAcademicYear(s.anoLetivo, activeAcademicYear))
+  );
+  const [executiveScope, setExecutiveScope] = useState<ExecutivePeriodScope>('anual');
+  const [externalExportScope, setExternalExportScope] = useState<'calendario' | ExecutivePeriodScope>('anual');
+  const [buscaAtivaOnlyRisk, setBuscaAtivaOnlyRisk] = useState<boolean>(false);
+  const [exportToast, setExportToast] = useState<string>('');
 
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isLoading, setIsLoading] = useState<boolean>(() => attendanceRecords.length === 0);
   const [classFilterSearch, setClassFilterSearch] = useState<string>('');
   const [moduleSearchQuery, setModuleSearchQuery] = useState<string>('');
 
@@ -188,8 +275,10 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
     }
   }, [propAllStudents, propStudents]);
 
-  const loadAllData = async () => {
-    setIsLoading(true);
+  const loadAllData = async (forceRefresh = false) => {
+    if (forceRefresh || attendanceRecords.length === 0) {
+      setIsLoading(true);
+    }
     const sId = storageService.getActiveSchoolId();
     try {
       const [
@@ -201,17 +290,21 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
         cloudGate,
         ocorrRes,
         tabletsRes,
-        cloudSchedules
+        cloudSchedules,
+        cloudPlanningDocs,
+        cloudSynthesisSheets
       ] = await Promise.all([
-        firestoreService.getAttendanceRecords(undefined, sId, true).catch(() => null),
-        firestoreService.getClasses(sId).catch(() => []),
-        firestoreService.getStudents(sId).catch(() => []),
-        firestoreService.getAlerts(sId).catch(() => []),
-        firestoreService.getInterventions(sId).catch(() => []),
-        firestoreService.getGateRecords(undefined, sId).catch(() => []),
-        carregarOcorrenciasSeguro().catch(() => ({ data: null })),
-        carregarTabletsSeguro(propClasses || []).catch(() => ({ data: null })),
-        firestoreService.getTeacherSchedules(sId).catch(() => []),
+        firestoreService.getAttendanceRecords(undefined, sId, forceRefresh, activeAcademicYear).catch(() => null),
+        firestoreService.getClasses(sId, activeAcademicYear).catch(() => []),
+        firestoreService.getStudents(sId, activeAcademicYear).catch(() => []),
+        firestoreService.getAlerts(sId, activeAcademicYear).catch(() => []),
+        firestoreService.getInterventions(sId, activeAcademicYear).catch(() => []),
+        firestoreService.getGateRecords(undefined, sId, activeAcademicYear).catch(() => []),
+        carregarOcorrenciasSeguro([], [], forceRefresh, activeAcademicYear).catch(() => ({ data: null })),
+        carregarTabletsSeguro(propClasses || [], forceRefresh, activeAcademicYear).catch(() => ({ data: null })),
+        firestoreService.getTeacherSchedules(sId, activeAcademicYear).catch(() => []),
+        planningFirestoreService.fetchDocuments(sId, forceRefresh).catch(() => []),
+        sinteseFirestoreService.fetchSheets(sId, forceRefresh).catch(() => []),
       ]);
 
       if (cloudClasses && cloudClasses.length > 0) {
@@ -236,22 +329,30 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
         setAttendanceRecords(deduped);
         storageService.setAttendanceRecords(deduped, sId);
       } else {
-        setAttendanceRecords(deduplicateAttendanceRecords(storageService.getAttendanceRecords(undefined, undefined, sId)));
+        setAttendanceRecords(
+          deduplicateAttendanceRecords(
+            storageService.getAttendanceRecords(undefined, undefined, sId, activeAcademicYear)
+          )
+        );
       }
 
       if (cloudGate && cloudGate.length > 0) {
-        const localGate = storageService.getGateRecords(undefined, undefined, sId);
+        const localGate = storageService.getGateRecords(undefined, undefined, sId, activeAcademicYear);
         const cloudIds = new Set(cloudGate.map(g => g.id));
         const mergedGate = [...cloudGate, ...localGate.filter(g => !cloudIds.has(g.id))];
         setGateRecords(mergedGate);
         storageService.setGateRecords(mergedGate, sId);
       } else {
-        setGateRecords(storageService.getGateRecords(undefined, undefined, sId));
+        setGateRecords(storageService.getGateRecords(undefined, undefined, sId, activeAcademicYear));
       }
 
       if (ocorrRes?.data) {
         setOcorrenciasData({
-          registros: Array.isArray(ocorrRes.data.registros) ? ocorrRes.data.registros : [],
+          registros: Array.isArray(ocorrRes.data.registros)
+            ? ocorrRes.data.registros.filter((r: any) =>
+                matchesAcademicYear(r?.anoLetivo, activeAcademicYear)
+              )
+            : [],
           tratativasFamilia: Array.isArray(ocorrRes.data.tratativasFamilia)
             ? ocorrRes.data.tratativasFamilia
             : [],
@@ -272,7 +373,9 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
               }));
         setEquipamentosData({
           agendamentos: Array.isArray(tabletsRes.data.agendamentos)
-            ? tabletsRes.data.agendamentos
+            ? tabletsRes.data.agendamentos.filter((a: any) =>
+                matchesAcademicYear(a?.anoLetivo, activeAcademicYear)
+              )
             : [],
           equipamentos: equips,
           maxTablets: tabletsRes.data.maxTablets,
@@ -281,47 +384,64 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
 
       if (cloudSchedules && cloudSchedules.length > 0) {
         setTeacherSchedules(cloudSchedules);
-        storageService.setTeacherSchedules(cloudSchedules, sId);
+        storageService.setTeacherSchedules(cloudSchedules, sId, activeAcademicYear);
       } else {
-        setTeacherSchedules(storageService.getTeacherSchedules(sId));
+        setTeacherSchedules(storageService.getTeacherSchedules(sId, activeAcademicYear));
+      }
+
+      if (Array.isArray(cloudPlanningDocs)) {
+        setPlanningDocs(
+          cloudPlanningDocs.filter(d => matchesAcademicYear(d.anoLetivo, activeAcademicYear))
+        );
+      }
+      if (Array.isArray(cloudSynthesisSheets)) {
+        setSynthesisSheets(
+          cloudSynthesisSheets.filter(s => matchesAcademicYear(s.anoLetivo, activeAcademicYear))
+        );
       }
     } catch (err) {
       console.warn('Erro ao carregar dados do relatório pedagógico:', err);
-      setAttendanceRecords(storageService.getAttendanceRecords());
-      setGateRecords(storageService.getGateRecords());
+      setAttendanceRecords(
+        storageService.getAttendanceRecords(undefined, undefined, undefined, activeAcademicYear)
+      );
+      setGateRecords(
+        storageService.getGateRecords(undefined, undefined, undefined, activeAcademicYear)
+      );
     } finally {
       setIsLoading(false);
     }
   };
 
   useEffect(() => {
-    loadAllData();
-  }, []);
+    loadAllData(false);
+  }, [activeAcademicYear]);
 
   useEffect(() => {
     const handleLiveSync = () => {
       const sId = storageService.getActiveSchoolId();
       setAttendanceRecords(
-        deduplicateAttendanceRecords(storageService.getAttendanceRecords(undefined, undefined, sId))
+        deduplicateAttendanceRecords(
+          storageService.getAttendanceRecords(undefined, undefined, sId, activeAcademicYear)
+        )
       );
     };
     window.addEventListener('sigaescola-data-synced', handleLiveSync);
     return () => window.removeEventListener('sigaescola-data-synced', handleLiveSync);
-  }, []);
+  }, [activeAcademicYear]);
 
   const effectiveClasses = useMemo(() => {
     if (reportClasses && reportClasses.length > 0) return reportClasses;
     if (propClasses && propClasses.length > 0) return propClasses;
-    return storageService.getClasses();
-  }, [reportClasses, propClasses]);
+    return storageService.getClasses(undefined, activeAcademicYear);
+  }, [reportClasses, propClasses, activeAcademicYear]);
 
   const effectiveAllStudents = useMemo(() => {
     if (reportStudents && reportStudents.length > 0) return reportStudents;
     if (propAllStudents && propAllStudents.length > 0) return propAllStudents;
-    const local = storageService.getStudents();
+    const local = storageService.getStudents(undefined, undefined, activeAcademicYear);
     if (local && local.length > 0) return local;
     return propStudents || [];
-  }, [reportStudents, propAllStudents, propStudents]);
+  }, [reportStudents, propAllStudents, propStudents, activeAcademicYear]);
 
   const effectiveActiveStudents = useMemo(
     () => effectiveAllStudents.filter(s => s.status !== 'transferido'),
@@ -336,16 +456,19 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
   const effectiveAlerts = useMemo(() => {
     if (reportAlerts && reportAlerts.length > 0) return reportAlerts;
     if (propAlerts && propAlerts.length > 0) return propAlerts;
-    return storageService.getAlerts();
-  }, [reportAlerts, propAlerts]);
+    return storageService.getAlerts(undefined, activeAcademicYear);
+  }, [reportAlerts, propAlerts, activeAcademicYear]);
 
   const effectiveInterventions = useMemo(() => {
     if (reportInterventions && reportInterventions.length > 0) return reportInterventions;
     if (propInterventions && propInterventions.length > 0) return propInterventions;
-    return storageService.getInterventions();
-  }, [reportInterventions, propInterventions]);
+    return storageService.getInterventions(undefined, activeAcademicYear);
+  }, [reportInterventions, propInterventions, activeAcademicYear]);
 
-  const calendarConfig = useMemo(() => storageService.getSchoolCalendar(), [isLoading]);
+  const calendarConfig = useMemo(
+    () => storageService.getSchoolCalendar(undefined, activeAcademicYear),
+    [isLoading, activeAcademicYear]
+  );
   const calendarSummary = useMemo(() => getCalendarMetricsSummary(calendarConfig), [calendarConfig]);
 
   const availableDatesWithAttendance = useMemo(() => {
@@ -584,17 +707,144 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
     };
   }, [gateRecords, startDate, endDate, moduleSearchQuery]);
 
+  // 6. Relatório Executivo Consolidado (Bimestral / Anual — 100% local e determinístico)
+  const executiveMetrics = useMemo(() => {
+    return buildExecutiveSchoolReportData({
+      school: currentSchool,
+      academicYear: activeAcademicYear,
+      periodScope: executiveScope,
+      calendar: calendarConfig,
+      classes: effectiveClasses,
+      students: effectiveAllStudents,
+      attendanceRecords,
+      alerts: effectiveAlerts,
+      interventions: effectiveInterventions,
+      ocorrencias: ocorrenciasData.registros || [],
+      tratativasFamilia: ocorrenciasData.tratativasFamilia || [],
+      planningDocs,
+      synthesisSheets,
+    });
+  }, [
+    currentSchool,
+    activeAcademicYear,
+    executiveScope,
+    calendarConfig,
+    effectiveClasses,
+    effectiveAllStudents,
+    attendanceRecords,
+    effectiveAlerts,
+    effectiveInterventions,
+    ocorrenciasData,
+    planningDocs,
+    synthesisSheets,
+  ]);
+
+  const externalExportWindow = useMemo(() => {
+    if (externalExportScope === 'calendario') {
+      return {
+        startDate,
+        endDate,
+        label: `Período do Calendário (${formatDateRangeLabel(startDate, endDate)})`,
+      };
+    }
+    return resolveExecutiveDateWindow(externalExportScope, activeAcademicYear, calendarConfig);
+  }, [externalExportScope, startDate, endDate, activeAcademicYear, calendarConfig]);
+
+  const showExportFeedback = (msg: string) => {
+    setExportToast(msg);
+    setTimeout(() => setExportToast(''), 5000);
+  };
+
+  const handleExportExecutivePdf = () => {
+    exportExecutiveReportPDF(executiveMetrics, currentUser?.name);
+    void registrarAuditoria(
+      'EXPORTOU_PDF',
+      'relatorio_executivo',
+      `exec_pdf_${activeAcademicYear}_${executiveScope}`,
+      `Exportação PDF do Relatório Executivo Consolidado (${executiveMetrics.periodLabel}).`,
+      { schoolId: currentSchool?.id }
+    );
+    showExportFeedback(`PDF do Relatório Executivo (${executiveMetrics.periodLabel}) gerado com sucesso.`);
+  };
+
+  const handleExportExecutiveExcel = () => {
+    exportExecutiveReportExcel(executiveMetrics);
+    void registrarAuditoria(
+      'EXPORTOU_EXCEL',
+      'relatorio_executivo',
+      `exec_xlsx_${activeAcademicYear}_${executiveScope}`,
+      `Exportação Excel (.xlsx) do Relatório Executivo Consolidado (${executiveMetrics.periodLabel}).`,
+      { schoolId: currentSchool?.id }
+    );
+    showExportFeedback(`Planilha Excel do Relatório Executivo (${executiveMetrics.periodLabel}) baixada.`);
+  };
+
+  const handleExportConviva = (format: 'xlsx' | 'csv') => {
+    const count = exportConvivaSPData({
+      format,
+      schoolName: currentSchool?.name || 'Unidade Escolar',
+      academicYear: activeAcademicYear,
+      startDate: externalExportWindow.startDate,
+      endDate: externalExportWindow.endDate,
+      students: effectiveAllStudents,
+      ocorrencias: ocorrenciasData.registros || [],
+      tratativasFamilia: ocorrenciasData.tratativasFamilia || [],
+    });
+    void registrarAuditoria(
+      'EXPORTOU_EXCEL',
+      'exportacao_conviva_sp',
+      `conviva_${format}_${externalExportWindow.startDate}_${externalExportWindow.endDate}`,
+      `Exportação padronizada Conviva SP (${format.toUpperCase()}) com ${count} ocorrência(s) — ${externalExportWindow.label}.`,
+      { schoolId: currentSchool?.id }
+    );
+    showExportFeedback(`Arquivo Conviva SP (${format.toUpperCase()}) gerado com ${count} registro(s).`);
+  };
+
+  const handleExportBuscaAtivaExternal = (format: 'xlsx' | 'csv') => {
+    const count = exportBuscaAtivaExternalData({
+      format,
+      schoolName: currentSchool?.name || 'Unidade Escolar',
+      academicYear: activeAcademicYear,
+      startDate: externalExportWindow.startDate,
+      endDate: externalExportWindow.endDate,
+      students: effectiveAllStudents,
+      alerts: effectiveAlerts,
+      interventions: effectiveInterventions,
+      onlyAtRiskOrActiveCases: buscaAtivaOnlyRisk,
+    });
+    void registrarAuditoria(
+      'EXPORTOU_EXCEL',
+      'exportacao_busca_ativa',
+      `busca_ativa_${format}_${externalExportWindow.startDate}_${externalExportWindow.endDate}`,
+      `Exportação padronizada Busca Ativa Escolar (${format.toUpperCase()}) com ${count} estudante(s) — ${externalExportWindow.label}.`,
+      { schoolId: currentSchool?.id }
+    );
+    showExportFeedback(`Arquivo Busca Ativa (${format.toUpperCase()}) gerado com ${count} estudante(s).`);
+  };
+
   const handlePrint = () => {
+    void registrarAuditoria(
+      'EXPORTOU_PDF',
+      'relatorios_mensais',
+      `relatorio_${startDate}_${endDate}`,
+      `Impressão/Exportação em PDF dos Relatórios Pedagógicos Unificados (${formatDateRangeLabel(startDate, endDate)}).`
+    );
     window.print();
   };
 
   const handleRefresh = async () => {
     if (onRefreshData) onRefreshData();
-    await loadAllData();
+    await loadAllData(true);
   };
 
   // Exportação Geral Unificada para CSV (Todos os módulos)
   const handleExportCSV = () => {
+    void registrarAuditoria(
+      'EXPORTOU_EXCEL',
+      'relatorios_mensais',
+      `csv_geral_${startDate}_${endDate}`,
+      `Exportação CSV/Excel dos Relatórios Pedagógicos Unificados (${formatDateRangeLabel(startDate, endDate)}).`
+    );
     const lines: string[] = [];
     const sep = ';';
 
@@ -634,9 +884,9 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
     lines.push('');
 
     lines.push(`--- 4. EQUIPAMENTOS: INVENTÁRIO POR CONDIÇÃO (${equipmentStats.totalEquipments}) ---`);
-    lines.push(`Tipo${sep}Total${sep}1. Em Uso${sep}2. Quebrado${sep}3. Em manutenção`);
+    lines.push(`Tipo${sep}Total${sep}Em uso${sep}Em reparo${sep}Quebrado/Avariado`);
     equipmentStats.byTypeInventory.forEach(([tipo, st]) => {
-      lines.push(`"${tipo}"${sep}${st.total}${sep}${st.em_uso}${sep}${st.quebrado}${sep}${st.em_manutencao}`);
+      lines.push(`"${tipo}"${sep}${st.total}${sep}${st.em_uso}${sep}${st.em_manutencao}${sep}${st.quebrado}`);
     });
     lines.push('');
 
@@ -649,7 +899,7 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
     });
     lines.push('');
 
-    lines.push(`--- 6. PORTARIA NO PERÍODO (${gateStats.total}) ---`);
+    lines.push(`--- 6. ENTRADAS & SAÍDAS NO PERÍODO (${gateStats.total}) ---`);
     lines.push(`Data${sep}Hora${sep}Tipo${sep}Estudante${sep}Turma${sep}Aula/Intervalo${sep}Motivo${sep}Responsável`);
     gateStats.filtered.forEach(g => {
       const periodLabel = g.classPeriodName || (g as any).periodName || '';
@@ -681,6 +931,12 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
   };
 
   const handleExportCriticalCSV = () => {
+    void registrarAuditoria(
+      'EXPORTOU_EXCEL',
+      'relatorios_mensais',
+      `csv_criticos_${startDate}_${endDate}`,
+      `Exportação CSV/Excel da Lista Nominal de Estudantes em Frequência Crítica (${(liveReport.criticalStudentsList || []).length} estudante(s), período ${formatDateRangeLabel(startDate, endDate)}).`
+    );
     const lines: string[] = [];
     const sep = ';';
     lines.push(`EduScope 360 - Lista Nominal de Estudantes em Frequência Crítica (< 75%)`);
@@ -743,165 +999,796 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Top Banner & Controles */}
-      <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-6 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2 text-xs font-semibold text-indigo-600 uppercase tracking-wider">
-            <span>Central Unificada de Relatórios Institucionais</span>
-            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+      {/* Cabeçalho e Submenus Padronizados do Módulo */}
+      <ModuleHeaderShell
+        icon={<FileText className="w-5 h-5" />}
+        title="Relatórios"
+        helpTitle="Central de Relatórios"
+        helpContent="Consolidado por período de frequências escolares, busca ativa e comunicados, ocorrências e mediações, dossiês escolares e disciplinares, equipamentos, entradas e saídas e transferidos."
+        actions={
+          <>
+            <DateRangeCalendar
+              startDate={startDate}
+              endDate={endDate}
+              onChange={(start, end, isSingle) => {
+                setStartDate(start);
+                setEndDate(end);
+                setIsSingleDayMode(isSingle);
+              }}
+              availableDatesWithAttendance={availableDatesWithAttendance}
+            />
+
+            <button
+              type="button"
+              onClick={handleExportCSV}
+              className="px-3 py-2 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              title="Exportar relatórios do período em planilha CSV"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-700" />
+              <span>CSV</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleRefresh}
+              disabled={isLoading}
+              className="px-3 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              title="Sincronizar módulos com a nuvem"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-slate-600 ${isLoading ? 'animate-spin' : ''}`} />
+              <span className="hidden sm:inline">Sincronizar</span>
+            </button>
+
+            {activeReportTab !== 'hub' && (
+              <button
+                type="button"
+                onClick={handlePrint}
+                className="px-3 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                title="Imprimir relatório"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>Imprimir</span>
+              </button>
+            )}
+          </>
+        }
+        tabs={[
+          {
+            id: 'executivo',
+            label: 'Relatório Executivo',
+            description:
+              'Consolidado oficial Bimestral ou Anual (PDF e Excel) para Direção, PAAC e Supervisão.',
+            tone: 'purple',
+            icon: <BarChart3 className="w-5 h-5" />,
+            badge: `${activeAcademicYear}`,
+          },
+          {
+            id: 'exportacoes_externas',
+            label: 'Conviva SP',
+            description:
+              'Exportações padronizadas em Excel (.xlsx) e CSV para Conviva SP e Busca Ativa Escolar.',
+            tone: 'teal',
+            icon: <FileSpreadsheet className="w-5 h-5" />,
+            badge: 'XLSX / CSV',
+          },
+          {
+            id: 'frequencia',
+            label: 'Frequências',
+            description:
+              'Percentuais de assiduidade por turma, faltas acumuladas, atestados e evolução no período.',
+            tone: 'indigo',
+            icon: <Users className="w-5 h-5" />,
+            badge: `${liveReport.averageAttendanceRate}%`,
+          },
+          {
+            id: 'busca_ativa',
+            label: 'Busca Ativa',
+            description:
+              'Alertas enviados via WhatsApp, devolutivas das famílias e casos em acompanhamento.',
+            tone: 'emerald',
+            icon: <MessageSquare className="w-5 h-5" />,
+            badge: activeSearchStats.alertsInRange.length,
+          },
+          {
+            id: 'ocorrencias',
+            label: 'Ocorrências',
+            description:
+              'Consolidado disciplinar do período por turma, motivo e status de mediação.',
+            tone: 'amber',
+            icon: <AlertOctagon className="w-5 h-5" />,
+            badge: occurrencesStats.totalInRange,
+          },
+          {
+            id: 'dossies',
+            label: 'Dossiês',
+            description:
+              'Consulta por estudante, turma, tutor ou período com visualização e impressão do histórico escolar e disciplinar.',
+            tone: 'rose',
+            icon: <FileText className="w-5 h-5" />,
+            badge: ocorrenciasData.registros.length,
+          },
+          {
+            id: 'equipamentos',
+            label: 'Equipamentos',
+            description:
+              'Histórico de agendamentos de tablets e notebooks, utilização e inventário.',
+            tone: 'sky',
+            icon: <Laptop className="w-5 h-5" />,
+            badge: equipmentStats.bookingsInRange.length,
+          },
+          {
+            id: 'portaria',
+            label: 'Entradas & Saídas',
+            description:
+              'Registros de entradas tardias e saídas antecipadas autorizadas no período.',
+            tone: 'blue',
+            icon: <DoorOpen className="w-5 h-5" />,
+            badge: gateStats.total,
+          },
+          {
+            id: 'transferidos',
+            label: 'Transferidos',
+            description:
+              'Relação nominal de estudantes transferidos e escola de destino.',
+            tone: 'slate',
+            icon: <Archive className="w-5 h-5" />,
+            badge: transferredStudents.length,
+          },
+        ]}
+        activeTabId={activeReportTab}
+        onSelectTab={id => {
+          setActiveReportTab(id as ReportTab);
+          setModuleSearchQuery('');
+        }}
+      />
+
+      {exportToast && (
+        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-semibold flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>{exportToast}</span>
           </div>
-          <h2 className="text-xl font-bold text-slate-900 mt-1">
-            Relatórios Pedagógicos
-          </h2>
-          <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-            Consolidado completo de frequências, busca ativa, ocorrências, uso e agendamento de equipamentos, portaria e transferências.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          <DateRangeCalendar
-            startDate={startDate}
-            endDate={endDate}
-            onChange={(start, end, isSingle) => {
-              setStartDate(start);
-              setEndDate(end);
-              setIsSingleDayMode(isSingle);
-            }}
-            availableDatesWithAttendance={availableDatesWithAttendance}
-          />
-
           <button
             type="button"
-            onClick={handleExportCSV}
-            className="p-2 sm:px-3 sm:py-2 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs sm:text-sm font-bold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
-            title="Exportar todos os relatórios do período em planilha CSV"
+            onClick={() => setExportToast('')}
+            className="text-emerald-700 hover:text-emerald-900 cursor-pointer"
           >
-            <Download className="w-4 h-4 text-emerald-700" />
-            <span className="hidden sm:inline">Exportar Geral (CSV)</span>
-            <span className="sm:hidden">CSV</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleRefresh}
-            disabled={isLoading}
-            className="p-2 sm:px-3 sm:py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-bold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer disabled:opacity-60"
-            title="Sincronizar todos os módulos com a nuvem"
-          >
-            <RefreshCw className={`w-4 h-4 text-slate-600 ${isLoading ? 'animate-spin' : ''}`} />
-            <span className="hidden sm:inline">Sincronizar</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handlePrint}
-            className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs sm:text-sm flex items-center gap-1.5 shadow-xs transition-all cursor-pointer"
-            title="Imprimir relatório"
-          >
-            <Printer className="w-4 h-4" />
-            <span>Imprimir</span>
+            <X className="w-4 h-4" />
           </button>
         </div>
-      </div>
+      )}
 
-      {/* Navegação por Abas de Todos os Relatórios */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-1.5 shadow-2xs flex overflow-x-auto no-scrollbar gap-1">
-        <button
-          type="button"
-          onClick={() => {
-            setActiveReportTab('frequencia');
-            setModuleSearchQuery('');
-          }}
-          className={`px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2 ${
-            activeReportTab === 'frequencia'
-              ? 'bg-indigo-600 text-white shadow-xs'
-              : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <Users className="w-4 h-4" />
-          <span>Frequências & Geral ({liveReport.averageAttendanceRate}%)</span>
-        </button>
+      {/* ========================================================================= */}
+      {/* ABA EXECUTIVA: RELATÓRIO EXECUTIVO BIMESTRAL / ANUAL (PDF & EXCEL)        */}
+      {/* ========================================================================= */}
+      {activeReportTab === 'executivo' && (
+        <div className="space-y-6">
+          {/* Cabeçalho do Relatório Executivo + Seletor de Recorte + Ações */}
+          <div className="bg-slate-900 text-white rounded-2xl p-4 sm:p-5 border border-slate-800 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-base sm:text-lg font-extrabold tracking-tight">
+                  Relatório Executivo
+                </h2>
+                <InfoTooltip
+                  title="Relatório Executivo"
+                  content={`Consolidado oficial (${activeAcademicYear}) para Direção, PAAC e Supervisão com indicadores de Frequência, Busca Ativa, Convivência, Planejamentos e Conselho.`}
+                />
+              </div>
+              <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
+                {executiveMetrics.periodLabel} · {formatIsoBr(executiveMetrics.startDate)} a {formatIsoBr(executiveMetrics.endDate)}
+              </p>
+            </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setActiveReportTab('busca_ativa');
-            setModuleSearchQuery('');
-          }}
-          className={`px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2 ${
-            activeReportTab === 'busca_ativa'
-              ? 'bg-rose-600 text-white shadow-xs'
-              : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <MessageSquare className="w-4 h-4" />
-          <span>Busca Ativa & Alertas ({activeSearchStats.alertsInRange.length})</span>
-        </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center bg-slate-800 p-1 rounded-xl border border-slate-700">
+                {(
+                  [
+                    { id: 'anual', label: 'Anual' },
+                    { id: '1B', label: '1º Bim' },
+                    { id: '2B', label: '2º Bim' },
+                    { id: '3B', label: '3º Bim' },
+                    { id: '4B', label: '4º Bim' },
+                  ] as Array<{ id: ExecutivePeriodScope; label: string }>
+                ).map(opt => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setExecutiveScope(opt.id)}
+                    className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                      executiveScope === opt.id
+                        ? 'bg-indigo-600 text-white shadow-xs'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setActiveReportTab('ocorrencias');
-            setModuleSearchQuery('');
-          }}
-          className={`px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2 ${
-            activeReportTab === 'ocorrencias'
-              ? 'bg-amber-600 text-white shadow-xs'
-              : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <AlertOctagon className="w-4 h-4" />
-          <span>Ocorrências & Mediação ({occurrencesStats.totalInRange})</span>
-        </button>
+              <button
+                type="button"
+                onClick={handleExportExecutivePdf}
+                className="px-3.5 py-2 rounded-xl bg-indigo-500 hover:bg-indigo-400 text-white font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs whitespace-nowrap"
+                title="Baixar Relatório Executivo Oficial em PDF"
+              >
+                <FileDown className="w-4 h-4" />
+                <span>PDF Oficial</span>
+              </button>
 
-        <button
-          type="button"
-          onClick={() => {
-            setActiveReportTab('equipamentos');
-            setModuleSearchQuery('');
-          }}
-          className={`px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2 ${
-            activeReportTab === 'equipamentos'
-              ? 'bg-sky-600 text-white shadow-xs'
-              : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <Laptop className="w-4 h-4" />
-          <span>Equipamentos & Agendamentos ({equipmentStats.bookingsInRange.length})</span>
-        </button>
+              <button
+                type="button"
+                onClick={handleExportExecutiveExcel}
+                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer shadow-xs whitespace-nowrap"
+                title="Baixar Relatório Executivo em Excel (.xlsx)"
+              >
+                <FileSpreadsheet className="w-4 h-4" />
+                <span>Excel (.xlsx)</span>
+              </button>
+            </div>
+          </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setActiveReportTab('portaria');
-            setModuleSearchQuery('');
-          }}
-          className={`px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2 ${
-            activeReportTab === 'portaria'
-              ? 'bg-blue-600 text-white shadow-xs'
-              : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <DoorOpen className="w-4 h-4" />
-          <span>Portaria ({gateStats.total})</span>
-        </button>
+          {/* 4 KPIs Executivos */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs">
+              <div className="text-xs font-semibold text-slate-500">Frequência Média da Escola</div>
+              <div className="text-2xl font-extrabold text-emerald-700 mt-1">
+                {executiveMetrics.frequencia.taxaMediaFrequencia}%
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1">
+                {executiveMetrics.frequencia.totalAtivos} ativos • {executiveMetrics.frequencia.alunosCriticos} em risco (&lt;75%)
+              </div>
+            </div>
 
-        <button
-          type="button"
-          onClick={() => {
-            setActiveReportTab('transferidos');
-            setModuleSearchQuery('');
-          }}
-          className={`px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-2 ${
-            activeReportTab === 'transferidos'
-              ? 'bg-slate-800 text-white shadow-xs'
-              : 'text-slate-700 hover:bg-slate-100'
-          }`}
-        >
-          <Archive className="w-4 h-4" />
-          <span>Transferidos ({transferredStudents.length})</span>
-        </button>
-      </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs">
+              <div className="text-xs font-semibold text-slate-500">Busca Ativa & Reintegração</div>
+              <div className="text-2xl font-extrabold text-indigo-700 mt-1">
+                {executiveMetrics.frequencia.reintegrados}{' '}
+                <span className="text-xs font-bold text-slate-500">
+                  / {executiveMetrics.frequencia.casosBuscaAtivaTotal} casos
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1">
+                {executiveMetrics.frequencia.totalAlertas} alertas •{' '}
+                {executiveMetrics.frequencia.encaminhamentosConselhoTutelar} Cons. Tutelar
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs">
+              <div className="text-xs font-semibold text-slate-500">Convivência Escolar</div>
+              <div className="text-2xl font-extrabold text-amber-700 mt-1">
+                {executiveMetrics.convivencia.totalOcorrencias}{' '}
+                <span className="text-xs font-bold text-slate-500">ocorrências</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1">
+                {executiveMetrics.convivencia.ocorrenciasConcluidas} mediadas •{' '}
+                {executiveMetrics.convivencia.mediacoesFamiliaresConcluidas} tratativas família
+              </div>
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs">
+              <div className="text-xs font-semibold text-slate-500">Planejamento & Conselho</div>
+              <div className="text-2xl font-extrabold text-purple-700 mt-1">
+                {executiveMetrics.planejamento.taxaValidacaoGeral}%{' '}
+                <span className="text-xs font-bold text-slate-500">validados</span>
+              </div>
+              <div className="text-[11px] text-slate-500 mt-1">
+                Média Conselho:{' '}
+                <strong>
+                  {executiveMetrics.conselho.mediaGeralEscola !== null
+                    ? executiveMetrics.conselho.mediaGeralEscola.toFixed(2)
+                    : '—'}
+                </strong>{' '}
+                ({executiveMetrics.conselho.taxaSatisfatoriaGeral}% ≥ corte)
+              </div>
+            </div>
+          </div>
+
+          {/* BLOCO 1: Frequência & Busca Ativa */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+            <div className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900">
+                    1. Taxa de Frequência por Turma ({executiveMetrics.periodScope.toUpperCase()})
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Média consolidada de presença escolar por turma no recorte selecionado
+                  </p>
+                </div>
+                <span className="text-[11px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-700">
+                  {executiveMetrics.frequencia.totalFaltasComputadas} faltas
+                </span>
+              </div>
+              <div className="h-60 w-full">
+                {executiveMetrics.frequencia.frequenciaPorTurma.length > 0 ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart
+                      data={executiveMetrics.frequencia.frequenciaPorTurma}
+                      margin={{ top: 8, right: 8, left: -18, bottom: 20 }}
+                    >
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                      <XAxis
+                        dataKey="className"
+                        tick={{ fontSize: 10, fill: '#64748b' }}
+                        angle={-20}
+                        textAnchor="end"
+                        interval={0}
+                      />
+                      <YAxis domain={[0, 100]} tick={{ fontSize: 11, fill: '#64748b' }} />
+                      <Tooltip
+                        formatter={(value: any) => [`${value}%`, 'Frequência Média']}
+                        contentStyle={{
+                          backgroundColor: '#ffffff',
+                          borderColor: '#e2e8f0',
+                          borderRadius: '8px',
+                          fontSize: '12px',
+                        }}
+                      />
+                      <Bar dataKey="frequencia" radius={[4, 4, 0, 0]}>
+                        {executiveMetrics.frequencia.frequenciaPorTurma.map((item, idx) => (
+                          <Cell
+                            key={item.classId || idx}
+                            fill={
+                              item.frequencia >= 85
+                                ? '#10b981'
+                                : item.frequencia >= 75
+                                ? '#f59e0b'
+                                : '#e11d48'
+                            }
+                          />
+                        ))}
+                      </Bar>
+                    </BarChart>
+                  </ResponsiveContainer>
+                ) : (
+                  <div className="h-full flex items-center justify-center text-xs text-slate-400">
+                    Nenhuma turma cadastrada para este ano letivo.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4">
+              <h3 className="text-sm font-extrabold text-slate-900">
+                Evolução da Busca Ativa Escolar
+              </h3>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-100">
+                  <div className="text-[11px] font-semibold text-indigo-700">Alertas Disparados</div>
+                  <div className="text-xl font-extrabold text-indigo-900 mt-0.5">
+                    {executiveMetrics.frequencia.totalAlertas}
+                  </div>
+                  <div className="text-[10px] text-indigo-600">
+                    {executiveMetrics.frequencia.alertasRespondidos} com retorno
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-sky-50 border border-sky-100">
+                  <div className="text-[11px] font-semibold text-sky-700">Contatos Realizados</div>
+                  <div className="text-xl font-extrabold text-sky-900 mt-0.5">
+                    {executiveMetrics.frequencia.contatosRealizados}
+                  </div>
+                  <div className="text-[10px] text-sky-600">Alertas + intervenções</div>
+                </div>
+                <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-100">
+                  <div className="text-[11px] font-semibold text-emerald-700">Reintegrados</div>
+                  <div className="text-xl font-extrabold text-emerald-900 mt-0.5">
+                    {executiveMetrics.frequencia.reintegrados}
+                  </div>
+                  <div className="text-[10px] text-emerald-600">Retorno regular à escola</div>
+                </div>
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-100">
+                  <div className="text-[11px] font-semibold text-rose-700">Conselho Tutelar</div>
+                  <div className="text-xl font-extrabold text-rose-900 mt-0.5">
+                    {executiveMetrics.frequencia.encaminhamentosConselhoTutelar}
+                  </div>
+                  <div className="text-[10px] text-rose-600">Encaminhamentos / CRAS</div>
+                </div>
+              </div>
+
+              {executiveMetrics.frequencia.etapasResumo.length > 0 && (
+                <div className="pt-2 border-t border-slate-100 space-y-1.5">
+                  <div className="text-[11px] font-bold text-slate-600 uppercase">
+                    Distribuição por Etapa
+                  </div>
+                  {executiveMetrics.frequencia.etapasResumo.map(et => (
+                    <div key={et.label} className="flex items-center justify-between text-xs">
+                      <span className="text-slate-700">{et.label}</span>
+                      <span className="font-extrabold text-slate-900 bg-slate-100 px-2 py-0.5 rounded">
+                        {et.count}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* BLOCO 2: Convivência Escolar */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900">
+                  2. Indicadores de Convivência Escolar e Mediação Familiar
+                </h3>
+                <p className="text-xs text-slate-500">
+                  Distribuição de ocorrências por categoria, turmas de maior incidência e mediações concluídas
+                </p>
+              </div>
+              <div className="flex items-center gap-2 text-xs font-bold">
+                <span className="px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-200">
+                  {executiveMetrics.convivencia.totalOcorrencias} Ocorrências
+                </span>
+                <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200">
+                  {executiveMetrics.convivencia.mediacoesFamiliaresConcluidas} Mediações Familiares
+                </span>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              <div className="space-y-2">
+                <div className="text-[11px] font-bold uppercase text-slate-500">
+                  Ocorrências por Categoria
+                </div>
+                {executiveMetrics.convivencia.porCategoria.length === 0 ? (
+                  <p className="text-xs text-slate-400 italic py-4">
+                    Nenhuma ocorrência registrada no período selecionado.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {executiveMetrics.convivencia.porCategoria.slice(0, 8).map(cat => (
+                      <div key={cat.categoria} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-medium text-slate-800 truncate pr-2">{cat.categoria}</span>
+                          <span className="font-bold text-slate-900 whitespace-nowrap">
+                            {cat.count} ({cat.pct}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-amber-500 rounded-full"
+                            style={{ width: `${Math.min(100, Math.max(4, cat.pct))}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-[11px] font-bold uppercase text-slate-500">
+                  Turmas com Maior Incidência
+                </div>
+                {executiveMetrics.convivencia.porTurma.length === 0 ? (
+                  <p className="text-xs text-slate-400 italic py-4">
+                    Sem ocorrências por turma no período.
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    {executiveMetrics.convivencia.porTurma.slice(0, 8).map(tr => (
+                      <div key={tr.turma} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-semibold text-slate-800">{tr.turma}</span>
+                          <span className="font-bold text-slate-900">
+                            {tr.count} ({tr.pct}%)
+                          </span>
+                        </div>
+                        <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-indigo-500 rounded-full"
+                            style={{ width: `${Math.min(100, Math.max(4, tr.pct))}%` }}
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* BLOCO 3: Planejamentos Pedagógicos */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <BookOpen className="w-4 h-4 text-indigo-600" />
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900">
+                    3. Entrega e Validação dos Planejamentos Pedagógicos ({activeAcademicYear})
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Planos de Ensino Bimestrais e Planos Quinzenais
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 text-xs font-bold">
+                <span className="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-800 border border-indigo-200">
+                  Entrega: {executiveMetrics.planejamento.taxaEntregaGeral}%
+                </span>
+                <span className="px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200">
+                  Validação: {executiveMetrics.planejamento.taxaValidacaoGeral}%
+                </span>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-50 border-y border-slate-200 text-[10px] font-bold uppercase text-slate-600">
+                  <tr>
+                    <th className="py-2.5 px-3">Documento Pedagógico</th>
+                    <th className="py-2.5 px-3 text-center">Total</th>
+                    <th className="py-2.5 px-3 text-center">Rascunho</th>
+                    <th className="py-2.5 px-3 text-center">Enviados</th>
+                    <th className="py-2.5 px-3 text-center">Em Ajustes</th>
+                    <th className="py-2.5 px-3 text-center">Validados</th>
+                    <th className="py-2.5 px-3 text-right">Taxa Entrega</th>
+                    <th className="py-2.5 px-3 text-right">Taxa Validação</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {executiveMetrics.planejamento.porTipo.map(row => (
+                    <tr key={row.tipo} className="hover:bg-slate-50/70">
+                      <td className="py-2.5 px-3 font-bold text-slate-900">{row.label}</td>
+                      <td className="py-2.5 px-3 text-center font-bold text-slate-800">{row.total}</td>
+                      <td className="py-2.5 px-3 text-center text-slate-500">{row.rascunho}</td>
+                      <td className="py-2.5 px-3 text-center text-sky-700 font-semibold">{row.enviados}</td>
+                      <td className="py-2.5 px-3 text-center text-amber-700 font-semibold">{row.ajustes}</td>
+                      <td className="py-2.5 px-3 text-center text-emerald-700 font-extrabold">
+                        {row.validados}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-bold text-indigo-700">
+                        {row.taxaEntrega}%
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-extrabold text-emerald-700">
+                        {row.taxaValidacao}%
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* BLOCO 4: Panorama de Rendimento do Conselho de Classe */}
+          <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <GraduationCap className="w-4 h-4 text-purple-600" />
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900">
+                    4. Panorama de Rendimento do Conselho de Classe por Série / Turma
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Consolidado das sínteses bimestrais (considerando notas deliberadas em Conselho quando houver)
+                  </p>
+                </div>
+              </div>
+              <span className="text-xs font-bold px-2.5 py-1 rounded-lg bg-purple-50 text-purple-800 border border-purple-200">
+                {executiveMetrics.conselho.sheetsFechadas}/{executiveMetrics.conselho.totalSheets} sínteses fechadas •{' '}
+                {executiveMetrics.conselho.totalAjustesConselho} ajuste(s) de Conselho
+              </span>
+            </div>
+
+            {executiveMetrics.conselho.porTurma.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500 bg-slate-50 rounded-xl border border-dashed border-slate-200">
+                Nenhuma síntese bimestral lançada para o ano letivo {activeAcademicYear} no período selecionado.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-y border-slate-200 text-[10px] font-bold uppercase text-slate-600">
+                    <tr>
+                      <th className="py-2.5 px-3">Turma</th>
+                      <th className="py-2.5 px-3">Série / Ano</th>
+                      <th className="py-2.5 px-3 text-center">Alunos Avaliados</th>
+                      <th className="py-2.5 px-3 text-center">Média Geral</th>
+                      <th className="py-2.5 px-3 text-center">% Notas ≥ Corte</th>
+                      <th className="py-2.5 px-3 text-center">Alunos c/ Defasagem</th>
+                      <th className="py-2.5 px-3 text-center">Ajustes Conselho</th>
+                      <th className="py-2.5 px-3 text-right">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {executiveMetrics.conselho.porTurma.map(row => (
+                      <tr key={row.classId} className="hover:bg-slate-50/70">
+                        <td className="py-2.5 px-3 font-extrabold text-slate-900">{row.className}</td>
+                        <td className="py-2.5 px-3 text-slate-600">{row.gradeSeries}</td>
+                        <td className="py-2.5 px-3 text-center font-semibold text-slate-800">
+                          {row.estudantesAvaliados}
+                        </td>
+                        <td className="py-2.5 px-3 text-center">
+                          <span
+                            className={`font-extrabold px-2 py-0.5 rounded ${
+                              row.mediaGeral !== null && row.mediaGeral >= 6
+                                ? 'bg-emerald-50 text-emerald-800'
+                                : row.mediaGeral !== null && row.mediaGeral >= 5
+                                ? 'bg-amber-50 text-amber-800'
+                                : 'bg-rose-50 text-rose-800'
+                            }`}
+                          >
+                            {row.mediaGeral !== null ? row.mediaGeral.toFixed(2) : '—'}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-center font-bold text-indigo-700">
+                          {row.taxaSatisfatoria}%
+                        </td>
+                        <td className="py-2.5 px-3 text-center font-bold text-rose-700">
+                          {row.alunosComDefasagem}
+                        </td>
+                        <td className="py-2.5 px-3 text-center font-semibold text-purple-700">
+                          {row.ajustesConselho}
+                        </td>
+                        <td className="py-2.5 px-3 text-right">
+                          <span
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                              row.statusFechamento === 'Fechado'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-slate-100 text-slate-700 border-slate-200'
+                            }`}
+                          >
+                            {row.statusFechamento}
+                          </span>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* ABA EXPORTAÇÕES EXTERNAS PADRONIZADAS (CONVIVA SP / BUSCA ATIVA)          */}
+      {/* ========================================================================= */}
+      {activeReportTab === 'exportacoes_externas' && (
+        <div className="space-y-5">
+          <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <FileSpreadsheet className="w-5 h-5 text-teal-600 shrink-0" />
+              <h3 className="text-sm sm:text-base font-bold text-slate-900">
+                Exportações Externas
+              </h3>
+              <InfoTooltip
+                title="Exportações Externas"
+                content="Planilhas padronizadas em Excel (.xlsx) e CSV (UTF-8 com ponto e vírgula) prontas para transcrição no Conviva SP e monitoramento da Busca Ativa Escolar."
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-xl shrink-0">
+              {(
+                [
+                  { id: 'anual', label: `${activeAcademicYear}` },
+                  { id: '1B', label: '1º Bim' },
+                  { id: '2B', label: '2º Bim' },
+                  { id: '3B', label: '3º Bim' },
+                  { id: '4B', label: '4º Bim' },
+                  { id: 'calendario', label: 'Período' },
+                ] as Array<{ id: 'calendario' | ExecutivePeriodScope; label: string }>
+              ).map(opt => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setExternalExportScope(opt.id)}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    externalExportScope === opt.id
+                      ? 'bg-teal-600 text-white shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {/* Card Conviva SP */}
+            <div className="bg-white border border-amber-200 rounded-2xl p-5 shadow-xs flex flex-col justify-between gap-4">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-800 flex items-center justify-center shrink-0">
+                    <AlertOctagon className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <h4 className="text-sm font-bold text-slate-900 truncate">
+                        Conviva SP
+                      </h4>
+                      <InfoTooltip
+                        title="Colunas Conviva SP"
+                        content="Exporta 2 abas no Excel com Data do Fato, Aula/Horário, Turma & RA, Tipificação, Relato, Medida Pedagógica, Mediação/Mediador e Tratativas Familiares."
+                      />
+                    </div>
+                    <p className="text-xs text-slate-500">{externalExportWindow.label}</p>
+                  </div>
+                </div>
+                <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-amber-50 text-amber-900 border border-amber-200 shrink-0">
+                  2 abas
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => handleExportConviva('xlsx')}
+                  className="py-2 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+                >
+                  <FileSpreadsheet className="w-4 h-4" />
+                  <span>Excel (.xlsx)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportConviva('csv')}
+                  className="py-2 px-3 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-300 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>CSV</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Card Busca Ativa Escolar */}
+            <div className="bg-white border border-emerald-200 rounded-2xl p-5 shadow-xs flex flex-col justify-between gap-4">
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-xl bg-emerald-100 text-emerald-800 flex items-center justify-center shrink-0">
+                      <Users className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <h4 className="text-sm font-bold text-slate-900 truncate">
+                          Busca Ativa Escolar
+                        </h4>
+                        <InfoTooltip
+                          title="Colunas Busca Ativa"
+                          content="Consolida RA, Turma, Responsável, Telefone, Endereço, Faltas & % Frequência, Nível de Risco, Alertas, Etapa, Reintegração e Conselho Tutelar."
+                        />
+                      </div>
+                      <p className="text-xs text-slate-500">{externalExportWindow.label}</p>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-900 border border-emerald-200 shrink-0 tabular-nums">
+                    {effectiveActiveStudents.length} ativos
+                  </span>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={buscaAtivaOnlyRisk}
+                    onChange={e => setBuscaAtivaOnlyRisk(e.target.checked)}
+                    className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>Somente alunos em risco ou com casos</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => handleExportBuscaAtivaExternal('xlsx')}
+                  className="py-2 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer shadow-xs"
+                >
+                  <FileSpreadsheet className="w-4 h-4" />
+                  <span>Excel (.xlsx)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportBuscaAtivaExternal('csv')}
+                  className="py-2 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border border-emerald-300 font-bold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>CSV</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ========================================================================= */}
       {/* ABA 1: FREQUÊNCIAS & GERAL                                                */}
@@ -1518,6 +2405,25 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
       )}
 
       {/* ========================================================================= */}
+      {/* ABA 3B: DOSSIÊS ESCOLARES E DISCIPLINARES (CONSULTA & IMPRESSÃO)          */}
+      {/* ========================================================================= */}
+      {activeReportTab === 'dossies' && (
+        <ReportsDossiesTab
+          students={reportStudents}
+          classes={reportClasses}
+          ocorrencias={ocorrenciasData.registros}
+          tratativasFamilia={ocorrenciasData.tratativasFamilia}
+          attendanceRecords={attendanceRecords}
+          startDate={startDate}
+          endDate={endDate}
+          activeAcademicYear={activeAcademicYear}
+          schoolName={currentSchool?.name}
+          currentUser={currentUser}
+          onOpenStudentDetail={onOpenStudentDetail}
+        />
+      )}
+
+      {/* ========================================================================= */}
       {/* ABA 4: EQUIPAMENTOS (INVENTÁRIO POR CONDIÇÃO + USO & AGENDAMENTOS)        */}
       {/* ========================================================================= */}
       {activeReportTab === 'equipamentos' && (
@@ -1535,27 +2441,27 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
             </div>
 
             <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 shadow-xs">
-              <div className="text-xs font-bold text-emerald-800">1. Em Uso</div>
+              <div className="text-xs font-bold text-emerald-800">Em uso</div>
               <div className="text-2xl font-black text-emerald-900 mt-1">
                 {equipmentStats.condCounts.em_uso}
               </div>
               <div className="text-[11px] text-emerald-700">Disponíveis na escola</div>
             </div>
 
-            <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 shadow-xs">
-              <div className="text-xs font-bold text-rose-800">2. Quebrado</div>
-              <div className="text-2xl font-black text-rose-900 mt-1">
-                {equipmentStats.condCounts.quebrado}
-              </div>
-              <div className="text-[11px] text-rose-700">Fora de operação</div>
-            </div>
-
             <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 shadow-xs">
-              <div className="text-xs font-bold text-amber-800">3. Em manutenção</div>
+              <div className="text-xs font-bold text-amber-800">Em reparo</div>
               <div className="text-2xl font-black text-amber-900 mt-1">
                 {equipmentStats.condCounts.em_manutencao}
               </div>
               <div className="text-[11px] text-amber-700">Em assistência técnica</div>
+            </div>
+
+            <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 shadow-xs">
+              <div className="text-xs font-bold text-rose-800">Quebrado/Avariado</div>
+              <div className="text-2xl font-black text-rose-900 mt-1">
+                {equipmentStats.condCounts.quebrado}
+              </div>
+              <div className="text-[11px] text-rose-700">Fora de operação</div>
             </div>
 
             <div className="bg-purple-50 border border-purple-200 rounded-xl p-4 shadow-xs">
@@ -1583,9 +2489,9 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
                     <tr>
                       <th className="py-2 px-3">Tipo</th>
                       <th className="py-2 px-2 text-center">Total</th>
-                      <th className="py-2 px-2 text-center">1. Em Uso</th>
-                      <th className="py-2 px-2 text-center">2. Quebrado</th>
-                      <th className="py-2 px-2 text-center">3. Manutenção</th>
+                      <th className="py-2 px-2 text-center">Em uso</th>
+                      <th className="py-2 px-2 text-center">Em reparo</th>
+                      <th className="py-2 px-2 text-center">Quebrado/Avariado</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -1594,8 +2500,8 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
                         <td className="py-2 px-3 font-bold text-slate-900">{tipo}</td>
                         <td className="py-2 px-2 text-center font-bold">{st.total}</td>
                         <td className="py-2 px-2 text-center font-bold text-emerald-700">{st.em_uso}</td>
-                        <td className="py-2 px-2 text-center font-bold text-rose-700">{st.quebrado}</td>
                         <td className="py-2 px-2 text-center font-bold text-amber-700">{st.em_manutencao}</td>
+                        <td className="py-2 px-2 text-center font-bold text-rose-700">{st.quebrado}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -1721,7 +2627,7 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
           <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
             <div className="p-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <h3 className="text-sm font-bold text-slate-900">
-                Registros de Portaria ({gateStats.filtered.length})
+                Registros de Entradas &amp; Saídas ({gateStats.filtered.length})
               </h3>
               <div className="relative w-full sm:w-72">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -1736,7 +2642,7 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
             </div>
             {gateStats.filtered.length === 0 ? (
               <div className="p-8 text-center text-xs text-slate-400">
-                Nenhum registro de portaria encontrado no período selecionado.
+                Nenhum registro de Entradas &amp; Saídas encontrado no período selecionado.
               </div>
             ) : (
               <div className="overflow-x-auto max-h-[420px] overflow-y-auto">

@@ -12,7 +12,8 @@ import {
   UserCheck,
   Shield,
   ArrowRight,
-  Search
+  Search,
+  Star
 } from 'lucide-react';
 
 interface SchoolSelectorModalProps {
@@ -23,6 +24,9 @@ interface SchoolSelectorModalProps {
   activeSchoolId?: string;
   onSelectSchool: (schoolId: string) => void;
   canManageSchools?: boolean;
+  isMasterAccount?: boolean;
+  defaultSchoolId?: string;
+  onSetDefaultSchool?: (schoolId: string | null) => Promise<void> | void;
   onOpenCreateSchool?: () => void;
   onOpenSystemManager?: () => void;
 }
@@ -35,10 +39,14 @@ export const SchoolSelectorModal: React.FC<SchoolSelectorModalProps> = ({
   activeSchoolId,
   onSelectSchool,
   canManageSchools,
+  isMasterAccount,
+  defaultSchoolId,
+  onSetDefaultSchool,
   onOpenCreateSchool,
   onOpenSystemManager,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [savingDefaultId, setSavingDefaultId] = useState<string | null>(null);
   const activeId = activeSchoolId || currentSchoolId;
 
   const filteredSchools = useMemo(() => {
@@ -87,7 +95,7 @@ export const SchoolSelectorModal: React.FC<SchoolSelectorModalProps> = ({
         {/* Content Body */}
         <div className="p-5 overflow-y-auto space-y-4">
           <p className="text-xs text-slate-600 leading-relaxed">
-            Selecione a instituição escolar que deseja gerenciar. O sistema isola de forma segura todas as turmas, estudantes, chamadas de frequência, ocorrências disciplinares e portaria por escola.
+            Selecione a instituição escolar que deseja gerenciar. O sistema isola de forma segura todas as turmas, estudantes, chamadas de frequência, ocorrências disciplinares e entradas e saídas por escola.
           </p>
 
           {/* Campo de Busca por Digitação */}
@@ -120,6 +128,7 @@ export const SchoolSelectorModal: React.FC<SchoolSelectorModalProps> = ({
             ) : (
               filteredSchools.map(sch => {
               const isActive = sch.id === activeId;
+              const isDefaultLoginSchool = Boolean(defaultSchoolId && defaultSchoolId === sch.id);
               return (
                 <div
                   key={sch.id}
@@ -154,6 +163,12 @@ export const SchoolSelectorModal: React.FC<SchoolSelectorModalProps> = ({
                             Unidade Ativa
                           </span>
                         )}
+                        {isMasterAccount && isDefaultLoginSchool && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-300 px-2 py-0.5 rounded-full uppercase tracking-wider">
+                            <Star className="w-3 h-3 fill-amber-500 text-amber-500" />
+                            Padrão ao entrar
+                          </span>
+                        )}
                       </div>
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 mt-1">
                         {sch.codeCie && (
@@ -182,7 +197,45 @@ export const SchoolSelectorModal: React.FC<SchoolSelectorModalProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center sm:justify-end gap-2 shrink-0">
+                  <div className="flex items-center sm:justify-end gap-2 shrink-0 flex-wrap">
+                    {isMasterAccount && onSetDefaultSchool && (
+                      <button
+                        type="button"
+                        disabled={savingDefaultId === sch.id}
+                        onClick={async (ev) => {
+                          ev.stopPropagation();
+                          setSavingDefaultId(sch.id);
+                          try {
+                            await onSetDefaultSchool(isDefaultLoginSchool ? null : sch.id);
+                          } finally {
+                            setSavingDefaultId(null);
+                          }
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors border ${
+                          isDefaultLoginSchool
+                            ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300'
+                            : 'bg-white hover:bg-amber-50 text-slate-600 hover:text-amber-800 border-slate-200 hover:border-amber-300'
+                        }`}
+                        title={
+                          isDefaultLoginSchool
+                            ? 'Remover vínculo de escola padrão ao entrar'
+                            : 'Vincular como minha escola padrão ao entrar no sistema'
+                        }
+                      >
+                        <Star
+                          className={`w-3.5 h-3.5 ${
+                            isDefaultLoginSchool ? 'fill-amber-500 text-amber-500' : 'text-slate-400'
+                          }`}
+                        />
+                        <span>
+                          {savingDefaultId === sch.id
+                            ? 'Salvando...'
+                            : isDefaultLoginSchool
+                            ? 'Escola Padrão'
+                            : 'Definir Padrão'}
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1 cursor-pointer transition-colors ${

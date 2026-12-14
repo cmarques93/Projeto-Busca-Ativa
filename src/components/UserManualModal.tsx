@@ -235,26 +235,26 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
   const audienceTitleMap: Record<ManualAudienceFilter, string> = {
     completo: 'Manual Completo do Usuário (Todos os Perfis)',
     professor: 'Guia do Usuário — Perfil Professor(a) Regente',
-    aoe: 'Guia do Usuário — Perfil AOE / Secretaria & Portaria',
+    aoe: 'Guia do Usuário — Perfil AOE / Secretaria & Entradas/Saídas',
     gestao_paac: 'Guia do Usuário — Perfil Coordenação Pedagógica / Gestão / PAAC',
     admin: 'Guia do Usuário — Perfil Administrador da Unidade Escolar',
     super_admin: 'Guia do Usuário — Perfil Painel Master Global',
   };
 
   const permissionMatrix = [
-    { feature: 'Diário do Professor (Faltas / Atestados)', prof: 'Sim', aoe: 'Consulta', gestao: 'Sim', admin: 'Sim', master: 'Auxílio' },
-    { feature: 'Chamada por Turma & Frequência Geral', prof: 'Não', aoe: 'Consulta', gestao: 'Sim', admin: 'Sim', master: 'Auxílio' },
-    { feature: 'Controle de Portaria (Atrasos & Saídas)', prof: 'Não', aoe: 'Sim', gestao: 'Sim', admin: 'Sim', master: 'Auxílio' },
+    { feature: 'Ausências do Dia (Faltas / Atestados)', prof: 'Sim', aoe: 'Consulta', gestao: 'Sim', admin: 'Sim', master: 'Auxílio' },
+    { feature: 'Frequência Diária por Turma', prof: 'Não', aoe: 'Sim', gestao: 'Sim', admin: 'Sim', master: 'Auxílio' },
+    { feature: 'Entradas & Saídas (Atrasos & Dispensas)', prof: 'Não', aoe: 'Sim', gestao: 'Sim', admin: 'Sim', master: 'Auxílio' },
     { feature: 'Busca Ativa (WhatsApp & Casos Críticos)', prof: 'Não', aoe: 'Não', gestao: 'Sim', admin: 'Sim', master: 'Auxílio' },
-    { feature: 'Telefones dos Responsáveis (LGPD)', prof: 'Oculto', aoe: 'Portaria', gestao: 'Sim', admin: 'Sim', master: 'Auxílio' },
+    { feature: 'Telefones dos Responsáveis (LGPD)', prof: 'Oculto', aoe: 'Secretaria', gestao: 'Sim', admin: 'Sim', master: 'Auxílio' },
     { feature: 'Registrar Ocorrência & Ver Devolutivas', prof: 'Sim', aoe: 'Não', gestao: 'Sim', admin: 'Sim', master: 'Auxílio' },
     { feature: 'Triagem, Mediação & Tratativa com Família', prof: 'Não', aoe: 'Não', gestao: 'Sim', admin: 'Sim', master: 'Auxílio' },
-    { feature: 'Agendamento de Equipamentos (Tablets)', prof: 'Reservar', aoe: 'Conferir', gestao: 'Gestão Total', admin: 'Gestão Total', master: 'Auxílio' },
+    { feature: 'Agendamento de Equipamentos (Tablets)', prof: 'Reservar', aoe: 'Não', gestao: 'Gestão Total', admin: 'Gestão Total', master: 'Auxílio' },
     { feature: 'Grade Curricular & Calendário Letivo', prof: 'Consulta', aoe: 'Roteiro AOE', gestao: 'Editar/Gerar', admin: 'Editar/Gerar', master: 'Auxílio' },
     { feature: 'Meu Horário Multiplica (Auto-edição)', prof: 'Sim', aoe: 'Não', gestao: 'Sim', admin: 'Sim', master: 'Não' },
     { feature: 'Relatório de Acompanhamento & Pedagógicos', prof: 'Não', aoe: 'Não', gestao: 'Sim', admin: 'Sim', master: 'Não' },
-    { feature: 'Cadastro/Exclusão de Turmas e Estudantes', prof: 'Não', aoe: 'Consulta', gestao: 'Sim', admin: 'Sim', master: 'Sim' },
-    { feature: 'Gestão de Operadores & Senhas PIN', prof: 'Não', aoe: 'Não', gestao: 'Não', admin: 'Sim', master: 'Sim' },
+    { feature: 'Turmas & Salas (Criar/Editar Turmas e Alunos)', prof: 'Não', aoe: 'Criar/Editar', gestao: 'Sim', admin: 'Sim', master: 'Sim' },
+    { feature: 'Gestão de Servidores & Acessos Google', prof: 'Não', aoe: 'Não', gestao: 'Não', admin: 'Sim', master: 'Sim' },
     { feature: 'Backup Offline & Restaurar Backup JSON', prof: 'Não', aoe: 'Não', gestao: 'Sim', admin: 'Sim', master: 'Sim' },
     { feature: 'Criar Unidades Escolares & Módulos SaaS', prof: 'Não', aoe: 'Não', gestao: 'Não', admin: 'Não', master: 'Exclusivo' },
   ];
@@ -320,7 +320,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
               [
                 { id: 'completo', label: 'Manual Completo (Todos)' },
                 { id: 'professor', label: 'Professor' },
-                { id: 'aoe', label: 'AOE / Portaria' },
+                { id: 'aoe', label: 'AOE / Entradas & Saídas' },
                 { id: 'gestao_paac', label: 'Gestão / PAAC' },
                 { id: 'admin', label: 'Administrador' },
                 { id: 'super_admin', label: 'Master Global' },
@@ -378,7 +378,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                 {schoolName}
               </h2>
               <p className="text-sm text-slate-300 max-w-3xl leading-relaxed">
-                Guia completo e ilustrado de operação do Portal Integrado de Gestão Escolar, Frequência, Busca Ativa (Resolução SEDUC 39/2023), Portaria, Ocorrências &amp; Mediação, Agendamento de Equipamentos, Grade Horária e Calendário Letivo.
+                Guia completo e ilustrado de operação do Portal Integrado de Gestão Escolar, Frequência Diária, Busca Ativa (Resolução SEDUC 39/2023), Entradas &amp; Saídas, Ocorrências &amp; Mediação, Agendamento de Equipamentos, Grade Horária e Calendário Letivo.
               </p>
             </div>
 
@@ -389,7 +389,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                   O que você encontra neste manual
                 </p>
                 <ul className="space-y-1 text-slate-200 list-disc list-inside">
-                  <li>Acesso com PIN, navegação por cards e sincronização automática</li>
+                  <li>Acesso exclusivo via Conta Google cadastrada, navegação por cards e sincronização automática</li>
                   <li>Matriz completa de permissões por perfil e regras LGPD</li>
                   <li>Passo a passo detalhado de cada função e botão da plataforma</li>
                   <li>Telas ilustradas com legendas numeradas (①, ②, ③...)</li>
@@ -403,7 +403,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                   </p>
                   <div className="flex flex-wrap gap-1.5 mt-2">
                     {showProfessor && <span className="px-2.5 py-0.5 rounded-full bg-emerald-500/25 border border-emerald-400/40 text-emerald-100 font-bold text-[11px]">Professor(a)</span>}
-                    {showAOE && <span className="px-2.5 py-0.5 rounded-full bg-sky-500/25 border border-sky-400/40 text-sky-100 font-bold text-[11px]">AOE / Portaria</span>}
+                    {showAOE && <span className="px-2.5 py-0.5 rounded-full bg-sky-500/25 border border-sky-400/40 text-sky-100 font-bold text-[11px]">AOE / Entradas &amp; Saídas</span>}
                     {showGestao && <span className="px-2.5 py-0.5 rounded-full bg-indigo-500/30 border border-indigo-400/40 text-indigo-100 font-bold text-[11px]">Gestão / PAAC</span>}
                     {showAdmin && <span className="px-2.5 py-0.5 rounded-full bg-purple-500/30 border border-purple-400/40 text-purple-100 font-bold text-[11px]">Administrador</span>}
                     {showMaster && <span className="px-2.5 py-0.5 rounded-full bg-amber-500/30 border border-amber-400/40 text-amber-100 font-bold text-[11px]">Master Global</span>}
@@ -432,10 +432,10 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
               <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50">
                 <div className="flex items-center gap-2 font-extrabold text-slate-900 mb-1.5">
                   <KeyRound className="w-4 h-4 text-indigo-600" />
-                  <span>1. Login com PIN de 4 dígitos</span>
+                  <span>1. Acesso exclusivo via Conta Google cadastrada</span>
                 </div>
                 <p className="text-slate-600 leading-relaxed">
-                  Acesse o link oficial no computador ou celular, confirme a unidade escolar, selecione seu nome na lista de operadores e digite sua senha PIN pessoal de 4 números.
+                  Acesse o link oficial no computador ou celular, clique em <strong>Entrar com Google</strong> utilizando o e-mail Google previamente autorizado pela unidade escolar e o sistema carregará automaticamente seu perfil.
                 </p>
               </div>
               <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50">
@@ -462,16 +462,16 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
             <ScreenFigure
               screenId="tela_login"
               number="1"
-              title="Tela de Login e Identificação do Operador"
-              subtitle="Primeiro acesso no computador ou celular"
+              title="Tela de Login — Acesso Exclusivo via Conta Google"
+              subtitle="Primeiro acesso no computador ou celular com e-mail Google autorizado"
               customImage={customScreens['tela_login']}
               onUploadImage={handleUploadScreen}
               onResetImage={handleResetScreen}
               callouts={[
                 { num: '1', label: 'Unidade Escolar', desc: `Confirma a escola ativa (${schoolName}).` },
-                { num: '2', label: 'Seleção de Perfil/Operador', desc: 'Escolha seu nome cadastrado (Professor, AOE, Gestão ou Admin).' },
-                { num: '3', label: 'Senha PIN (4 dígitos)', desc: 'Digite seu código numérico pessoal fornecido pela Administração.' },
-                { num: '4', label: 'Botão Entrar', desc: 'Carrega automaticamente os cards e permissões do seu perfil.' },
+                { num: '2', label: 'Conta Google Cadastrada', desc: 'Utilize o e-mail Google vinculado pela Administração ao seu perfil (Professor, AOE, Gestão ou Admin).' },
+                { num: '3', label: 'Autenticação Segura', desc: 'A validação é feita diretamente pelo Firebase Auth + Google, sem senhas compartilhadas ou códigos manuais.' },
+                { num: '4', label: 'Botão Entrar com Google', desc: 'Carrega automaticamente os cards, turmas e permissões do seu perfil.' },
               ]}
             >
               <div className="p-5 bg-linear-to-br from-slate-900 via-indigo-950 to-slate-900 flex items-center justify-center">
@@ -488,16 +488,16 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                   </div>
                   <div className="space-y-2">
                     <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
-                      <span className="text-slate-700 font-semibold">Operador: Profª. Maria Oliveira (Professor)</span>
+                      <span className="text-slate-700 font-semibold">Conta Google: prof.maria@prof.educacao.sp.gov.br</span>
                       <PinBadge n="2" />
                     </div>
-                    <div className="flex items-center justify-between bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
-                      <span className="text-slate-500 font-mono tracking-widest">PIN: • • • •</span>
+                    <div className="flex items-center justify-between bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                      <span className="text-emerald-800 font-semibold">Acesso exclusivo via Conta Google cadastrada (LGPD)</span>
                       <PinBadge n="3" />
                     </div>
                   </div>
                   <div className="bg-indigo-600 text-white font-extrabold text-center py-2 rounded-xl flex items-center justify-center gap-2">
-                    <span>Entrar no Sistema</span>
+                    <span>Entrar com Conta Google</span>
                     <PinBadge n="4" />
                   </div>
                 </div>
@@ -533,7 +533,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                 <div className="bg-white border-b border-slate-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[10px]">
                   <div className="flex flex-wrap items-center gap-1.5 font-semibold text-slate-700">
                     <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-700">Início</span>
-                    <span>Diário &amp; Portaria</span>
+                    <span>Frequência Diária</span>
                     <span>Busca Ativa</span>
                     <span>Ocorrências</span>
                     <span>Equipamentos</span>
@@ -550,8 +550,8 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px]">
                     <div className="bg-white border border-indigo-200 rounded-xl p-2.5">
                       <div className="flex justify-between items-center mb-1"><UserCheck className="w-4 h-4 text-indigo-600" /><PinBadge n="3" /></div>
-                      <p className="font-extrabold text-slate-900">Diário &amp; Portaria</p>
-                      <p className="text-slate-500 text-[9px]">Chamada, Portaria, Turmas</p>
+                      <p className="font-extrabold text-slate-900">Frequência Diária</p>
+                      <p className="text-slate-500 text-[9px]">Chamada, Entradas &amp; Saídas, Turmas</p>
                     </div>
                     <div className="bg-white border border-rose-200 rounded-xl p-2.5">
                       <div className="flex justify-between items-center mb-1"><ShieldAlert className="w-4 h-4 text-rose-600" /></div>
@@ -592,7 +592,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                     <tr className="bg-slate-900 text-white">
                       <th className="py-2.5 px-3 font-extrabold">Funcionalidade / Módulo</th>
                       <th className="py-2.5 px-2 text-center font-bold">Professor</th>
-                      <th className="py-2.5 px-2 text-center font-bold">AOE / Portaria</th>
+                      <th className="py-2.5 px-2 text-center font-bold">AOE / Secretaria</th>
                       <th className="py-2.5 px-2 text-center font-bold">Gestão / PAAC</th>
                       <th className="py-2.5 px-2 text-center font-bold">Admin Escola</th>
                       <th className="py-2.5 px-2 text-center font-bold">Master Global</th>
@@ -661,7 +661,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                       <li><strong>Nova Ocorrência:</strong> escolha data, aula, turma, estudante, tipo de ocorrência, medida tomada e se precisa de auxílio da gestão. Você pode usar o botão <strong>Formatar Relato com IA</strong> para melhorar a redação pedagógica.</li>
                       <li><strong>Meus Registros:</strong> edite ocorrências lançadas por você.</li>
                       <li><strong>Minhas Devolutivas:</strong> leia o retorno/mediação registrada pela Coordenação.</li>
-                      <li><strong>Meus Alunos Tutorados:</strong> acompanhe ocorrências e assiduidade dos estudantes sob sua tutoria.</li>
+                      <li><strong>Tutoria PEI (Meus Tutorados):</strong> acompanhe o histórico completo de ocorrências e assiduidade dos estudantes sob sua tutoria dentro da ficha do tutorado.</li>
                     </ul>
                   </div>
 
@@ -687,7 +687,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
               </div>
             )}
 
-            {/* 3.2 AOE / PORTARIA */}
+            {/* 3.2 AOE / ENTRADAS & SAÍDAS */}
             {showAOE && (
               <div className="manual-avoid-break rounded-2xl border-2 border-blue-200 bg-blue-50/30 p-5 space-y-4">
                 <div className="flex items-center justify-between flex-wrap gap-2 pb-3 border-b border-blue-200">
@@ -697,19 +697,19 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                     </div>
                     <div>
                       <span className="text-[10px] font-black uppercase tracking-wider text-blue-700">Perfil 2</span>
-                      <h3 className="text-base font-black text-slate-900">AOE — Agente de Organização Escolar (Secretaria &amp; Portaria)</h3>
+                      <h3 className="text-base font-black text-slate-900">AOE — Agente de Organização Escolar (Secretaria &amp; Entradas/Saídas)</h3>
                     </div>
                   </div>
                   <span className="text-[11px] font-bold bg-blue-100 text-blue-900 px-3 py-1 rounded-full">
-                    5 Cards Operacionais • Controle de Fluxo Escolar
+                    4 Cards Operacionais • Controle de Fluxo Escolar
                   </span>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                   <div className="bg-white rounded-xl p-3.5 border border-slate-200 space-y-1.5">
-                    <p className="font-extrabold text-blue-800">1. Controle de Portaria (Entradas &amp; Saídas)</p>
+                    <p className="font-extrabold text-blue-800">1. Entradas &amp; Saídas</p>
                     <ol className="list-decimal list-inside space-y-1 text-slate-600">
-                      <li>Clique em <strong>Controle de Portaria</strong>.</li>
+                      <li>Clique em <strong>Entradas &amp; Saídas</strong>.</li>
                       <li>Selecione o tipo de registro: <strong>Entrada Tardia</strong> (aluno chegou atrasado) ou <strong>Saída Antecipada</strong>.</li>
                       <li>Busque o estudante, informe o horário, aula/intervalo, motivo e o nome/telefone do responsável autorizador.</li>
                       <li>Também permite lançamentos retroativos quando necessário. Tudo fica disponível instantaneamente para a Gestão nos relatórios.</li>
@@ -717,17 +717,16 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                   </div>
 
                   <div className="bg-white rounded-xl p-3.5 border border-slate-200 space-y-1.5">
-                    <p className="font-extrabold text-indigo-800">2. Consulta de Frequência &amp; Relação de Turmas</p>
-                    <ul className="list-disc list-inside space-y-1 text-slate-600">
-                      <li><strong>Consulta de Frequência:</strong> confira em tempo real quais alunos estão presentes ou ausentes no dia para averiguação no pátio.</li>
-                      <li><strong>Relação de Turmas &amp; Salas:</strong> localize rapidamente em qual sala/turma cada estudante está matriculado para atendimento na secretaria.</li>
-                    </ul>
+                    <p className="font-extrabold text-indigo-800">2. Frequência Diária</p>
+                    <p className="text-slate-600 leading-relaxed">
+                      Realize a conferência de presenças e faltas do dia por turma com disparo integrado de alertas e consulta em tempo real para averiguação no pátio.
+                    </p>
                   </div>
 
                   <div className="bg-white rounded-xl p-3.5 border border-slate-200 space-y-1.5">
-                    <p className="font-extrabold text-sky-800">3. Grade de Equipamentos (Apoio de Entrega)</p>
+                    <p className="font-extrabold text-slate-800">3. Turmas &amp; Salas (Cadastro e Edição)</p>
                     <p className="text-slate-600 leading-relaxed">
-                      Consulte a grade do dia para saber qual professor reservou tablets/notebooks em cada aula, a quantidade solicitada e a condição dos equipamentos (<strong>1. Em Uso</strong>, <strong>2. Quebrado</strong>, <strong>3. Em Manutenção</strong>) antes da entrega e no recolhimento.
+                      Cadastre e edite turmas/salas, inclua ou importe estudantes (individual, CSV ou Lista Piloto SED) e atualize dados cadastrais na secretaria. O vínculo manual de <strong>Professor Tutor</strong> permanece exclusivo da Administração Geral.
                     </p>
                   </div>
 
@@ -780,7 +779,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                   <div className="bg-white rounded-xl p-3.5 border border-slate-200 space-y-1.5">
                     <p className="font-extrabold text-teal-800">3. Grade Curricular, Gerador de Horários &amp; Calendário</p>
                     <ul className="list-disc list-inside space-y-1 text-slate-600">
-                      <li>Configure <strong>Matriz Curricular</strong>, <strong>Equipe Docente</strong> (incluindo Multiplica) e <strong>Critérios Anuais</strong>.</li>
+                      <li>Configure sequencialmente <strong>1. Matriz</strong>, <strong>2. Atribuição</strong> (incluindo PAAC, vagas sem docente e Multiplica) e <strong>3. Critérios</strong>.</li>
                       <li>Use a distribuição automática (NOTE / EMA / Base), faça ajustes manuais com detecção de conflitos em tempo real e gerencie <strong>Substituições</strong> diárias.</li>
                       <li>Cadastre bimestres, feriados, recessos, conselhos de classe e sábados letivos no <strong>Calendário Letivo</strong>.</li>
                     </ul>
@@ -821,7 +820,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                   <div className="bg-white rounded-xl p-3.5 border border-slate-200 space-y-1.5">
                     <p className="font-extrabold text-purple-800">1. Gerenciador Central do Sistema</p>
                     <ul className="list-disc list-inside space-y-1 text-slate-600">
-                      <li><strong>Operadores &amp; Senhas PIN:</strong> crie contas para professores, AOEs e coordenação, defina ou redefina PINs de 4 dígitos e ative/desative acessos.</li>
+                      <li><strong>Servidores &amp; Acessos Google:</strong> cadastre o e-mail Google institucional ou pessoal de professores, AOEs e coordenação, defina o perfil de permissão e ative/desative acessos.</li>
                       <li><strong>Configurações de Ocorrências:</strong> personalize a lista de tipos de ocorrências, medidas pedagógicas, aulas e horários de início/término.</li>
                       <li><strong>Inventário de Equipamentos:</strong> cadastre novos tablets/notebooks, patrimônio e altere a condição operacional.</li>
                     </ul>
@@ -830,7 +829,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                   <div className="bg-white rounded-xl p-3.5 border border-slate-200 space-y-1.5">
                     <p className="font-extrabold text-indigo-800">2. Governança, Nuvem Firebase &amp; Backups</p>
                     <ul className="list-disc list-inside space-y-1 text-slate-600">
-                      <li>Acesso completo a todos os módulos da Gestão (Diário, Portaria, Busca Ativa, Ocorrências, Equipamentos, Grade e Relatórios).</li>
+                      <li>Acesso completo a todos os módulos da Gestão (Frequência Diária, Entradas &amp; Saídas, Busca Ativa, Ocorrências, Equipamentos, Grade e Relatórios).</li>
                       <li><strong>Backup Offline (JSON):</strong> exporte semanalmente todo o estado da unidade escolar para arquivo local no computador.</li>
                       <li><strong>Restaurar Backup:</strong> importe arquivos JSON salvos para restaurar registros diretamente na nuvem Firebase com prévia de confirmação.</li>
                     </ul>
@@ -858,7 +857,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                 </div>
                 <ul className="list-disc list-inside space-y-1.5 text-xs text-slate-700 bg-white rounded-xl p-4 border border-amber-200">
                   <li><strong>Central Master:</strong> crie, edite ou desative Unidades Escolares com isolamento total de banco de dados (CIE/INEP, rede, município, direção).</li>
-                  <li><strong>Controle Modular por Escola:</strong> habilite ou desabilite individualmente os módulos (Diário, Portaria, Busca Ativa, Ocorrências, Equipamentos, Grade/Calendário e Relatórios) para cada escola cadastrada.</li>
+                  <li><strong>Controle Modular por Escola:</strong> habilite ou desabilite individualmente os módulos (Frequência Diária, Entradas &amp; Saídas, Busca Ativa, Ocorrências, Equipamentos, Grade/Calendário e Relatórios) para cada escola cadastrada.</li>
                   <li><strong>Modo Auxílio Master (&quot;Trocar Escola&quot;):</strong> alterne instantaneamente para qualquer unidade escolar pelo botão superior para prestar suporte técnico e administrativo sem misturar dados.</li>
                 </ul>
               </div>
@@ -879,27 +878,27 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
               </p>
             </div>
 
-            {/* TELA 3: DIÁRIO & PORTARIA */}
+            {/* TELA 3: FREQUÊNCIA DIÁRIA & ENTRADAS/SAÍDAS */}
             {(showProfessor || showAOE || showGestao || showAdmin) && (
               <ScreenFigure
                 screenId="tela_diario_portaria"
                 number="3"
-                title="Diário & Portaria (Chamada por Turma, Diário do Professor e Entradas/Saídas)"
-                subtitle="Controle diário de frequência, justificativas, atestados e movimentação de portaria"
+                title="Frequência Diária & Entradas/Saídas (Chamada por Turma, Ausências do Dia e Entradas & Saídas)"
+                subtitle="Controle diário de frequência, justificativas, atestados e movimentação de entradas e saídas"
                 customImage={customScreens['tela_diario_portaria']}
                 onUploadImage={handleUploadScreen}
                 onResetImage={handleResetScreen}
                 callouts={[
                   { num: '1', label: 'Seletor de Turma e Data', desc: 'Escolha a sala e o dia letivo antes de lançar presenças ou faltas.' },
                   { num: '2', label: 'Botões de Status do Aluno', desc: 'Presente (P), Falta (F), Justificada (FJ), Atestado (AM - não soma falta) e Atraso.' },
-                  { num: '3', label: 'Registro de Portaria (AOE)', desc: 'Entrada Tardia ou Saída Antecipada com horário, motivo e responsável.' },
+                  { num: '3', label: 'Registro de Entradas & Saídas (AOE)', desc: 'Entrada Tardia ou Saída Antecipada com horário, motivo e responsável.' },
                   { num: '4', label: 'Salvar & Sincronizar', desc: 'Grava imediatamente no Firebase e atualiza o percentual de frequência.' },
                 ]}
               >
                 <div className="p-3.5 bg-slate-50 grid grid-cols-1 sm:grid-cols-2 gap-3 text-[10px]">
                   <div className="bg-white border border-slate-200 rounded-xl p-3 space-y-2">
                     <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
-                      <span className="font-extrabold text-indigo-700">Chamada • 9º Ano A • Hoje</span>
+                      <span className="font-extrabold text-indigo-700">Frequência Diária • 9º Ano A • Hoje</span>
                       <PinBadge n="1" />
                     </div>
                     {[
@@ -916,13 +915,13 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                       </div>
                     ))}
                     <div className="pt-1 flex justify-end items-center gap-1.5">
-                      <span className="px-3 py-1 rounded-lg bg-indigo-600 text-white font-bold">Salvar Chamada</span>
+                      <span className="px-3 py-1 rounded-lg bg-indigo-600 text-white font-bold">Salvar Frequência</span>
                       <PinBadge n="4" />
                     </div>
                   </div>
                   <div className="bg-white border border-blue-200 rounded-xl p-3 space-y-2">
                     <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
-                      <span className="font-extrabold text-blue-700">Controle de Portaria (AOE)</span>
+                      <span className="font-extrabold text-blue-700">Entradas &amp; Saídas (AOE)</span>
                       <PinBadge n="3" />
                     </div>
                     <div className="grid grid-cols-2 gap-1.5">
@@ -1004,7 +1003,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                 onUploadImage={handleUploadScreen}
                 onResetImage={handleResetScreen}
                 callouts={[
-                  { num: '1', label: 'Abas do Módulo', desc: 'Nova Ocorrência, Pendentes/Triagem, Concluídas, Devolutivas, Tutorados e Relatórios.' },
+                  { num: '1', label: 'Abas do Módulo', desc: 'Novo Registro, Pendentes, Em Andamento, Concluídos, Em Sala, Meus Registros e Devolutivas (Dossiês e Indicadores ficam na Central de Relatórios).' },
                   { num: '2', label: 'Formulário & IA', desc: 'Preencha turma, aluno, aula, ocorrência e use Formatar com IA se desejar.' },
                   { num: '3', label: 'Mediação da Gestão', desc: 'Coordenação registra parecer e devolutiva visível ao professor autor.' },
                   { num: '4', label: 'Tratativa com Família', desc: 'Registra contatos, reuniões e permite impressão oficial da ocorrência.' },
@@ -1012,10 +1011,10 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
               >
                 <div className="p-3.5 bg-slate-50 space-y-2.5 text-[10px]">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-bold">+ Nova Ocorrência</span>
-                    <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 font-bold text-slate-700">Pendentes (Triagem)</span>
+                    <span className="px-2.5 py-1 rounded-lg bg-amber-600 text-white font-bold">+ Novo Registro</span>
+                    <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 font-bold text-slate-700">Pendentes</span>
+                    <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 font-bold text-slate-700">Em Andamento</span>
                     <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 font-bold text-slate-700">Devolutivas</span>
-                    <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 font-bold text-slate-700">Tutorados</span>
                     <PinBadge n="1" />
                   </div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -1051,17 +1050,16 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                 onUploadImage={handleUploadScreen}
                 onResetImage={handleResetScreen}
                 callouts={[
-                  { num: '1', label: 'Abas Grade / Inventário', desc: 'Alterna entre a Grade Semanal de Reservas e o Cadastro de Equipamentos.' },
+                  { num: '1', label: 'Grade Semanal de Reservas', desc: 'Visualização operacional por semana e aula; o inventário patrimonial fica centralizado no Gerenciador Central.' },
                   { num: '2', label: 'Seletor de Semana e Tipo', desc: 'Avance/volte semanas e filtre por tipo (Tablet, Notebook, Projetor, etc.).' },
-                  { num: '3', label: 'Célula de Reserva', desc: 'Mostra professor, turma, quantidade reservada e saldo disponível naquela aula.' },
-                  { num: '4', label: 'Condição do Equipamento', desc: '1. Em Uso (disponível), 2. Quebrado ou 3. Em Manutenção (descontados do saldo).' },
+                  { num: '3', label: 'Célula de Reserva', desc: 'Mostra professor, turma, quantidade reservada, status de retirada/devolução e botão Reportar Avaria.' },
+                  { num: '4', label: 'Condição do Equipamento', desc: 'Em uso (disponível), Em reparo ou Quebrado/Avariado (descontados do saldo).' },
                 ]}
               >
                 <div className="p-3.5 bg-slate-50 space-y-2 text-[10px]">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5">
                       <span className="px-2.5 py-1 rounded-lg bg-sky-600 text-white font-bold">Grade Semanal</span>
-                      <span className="px-2.5 py-1 rounded-lg bg-white border border-slate-300 font-bold text-slate-700">Inventário &amp; Condição</span>
                       <PinBadge n="1" />
                     </div>
                     <div className="flex items-center gap-1.5">
@@ -1107,7 +1105,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                 onUploadImage={handleUploadScreen}
                 onResetImage={handleResetScreen}
                 callouts={[
-                  { num: '1', label: 'Abas de Planejamento', desc: 'Grade Geral, Por Professor, Matriz Curricular, Equipe, Critérios, Auditoria, Painéis, Substituições e Calendário.' },
+                  { num: '1', label: 'Etapas Sequenciais', desc: '1. Matriz, 2. Atribuição, 3. Critérios, 4. Distribuição Automática, 5. Conflitos, 6. Horários & Fluxo AOE, Calendário Letivo e Substituições.' },
                   { num: '2', label: 'Gerador & Ajuste Manual', desc: 'Distribuição automática (NOTE/EMA/Base) com detecção de choques de horário.' },
                   { num: '3', label: 'Horário Multiplica', desc: 'Professores podem atualizar seu dia/horário relógio diretamente da Tela Inicial.' },
                   { num: '4', label: 'Calendário & Roteiro AOE', desc: 'Bimestres, feriados, sábados letivos e visão diária das salas para a equipe AOE.' },
@@ -1115,7 +1113,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
               >
                 <div className="p-3.5 bg-slate-50 space-y-2 text-[10px]">
                   <div className="flex flex-wrap items-center gap-1">
-                    {['Grade', 'Por Professor', 'Matriz', 'Equipe', 'Critérios', 'Auditoria', 'Substituições', 'Calendário'].map((t, idx) => (
+                    {['1. Matriz', '2. Atribuição', '3. Critérios', '4. Distribuição', '5. Conflitos', '6. Horários & AOE', 'Calendário', 'Substituições'].map((t, idx) => (
                       <span
                         key={t}
                         className={`px-2 py-0.5 rounded font-bold text-[9px] ${
@@ -1168,7 +1166,7 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
                   { num: '1', label: 'Relatório de Acompanhamento', desc: 'Documento oficial consolidado (frequência, busca ativa, ocorrências e assinaturas).' },
                   { num: '2', label: 'Backup Offline (JSON)', desc: 'Baixa 1 arquivo completo com turmas, alunos, chamadas, intervenções, ocorrências e equipamentos.' },
                   { num: '3', label: 'Restaurar Backup', desc: 'Carrega arquivo JSON (ou texto colado), mostra prévia com datas e grava de volta no Firebase.' },
-                  { num: '4', label: 'Gerenciador Central', desc: 'Cadastro de operadores/PINs, turmas, alunos e configurações gerais da escola.' },
+                  { num: '4', label: 'Gerenciador Central', desc: 'Cadastro de servidores com Conta Google, turmas, alunos e configurações gerais da escola.' },
                 ]}
               >
                 <div className="p-3.5 bg-slate-50 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[10px]">
@@ -1224,10 +1222,10 @@ export const UserManualModal: React.FC<UserManualModalProps> = ({
               <div className="p-4 rounded-2xl border border-slate-200 bg-slate-50 space-y-1">
                 <p className="font-extrabold text-slate-900 flex items-center gap-1.5">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>Esqueci minha senha PIN de 4 dígitos. O que fazer?</span>
+                  <span>Minha Conta Google não foi reconhecida no login. O que fazer?</span>
                 </p>
                 <p className="text-slate-600 leading-relaxed">
-                  Solicite ao <strong>Administrador da Unidade Escolar</strong> (ou Direção/Coordenação com perfil Admin). Ele pode consultar ou alterar seu PIN em poucos segundos pelo <em>Gerenciador Central → Operadores &amp; Senhas PIN</em>.
+                  O acesso é exclusivo via Conta Google cadastrada. Solicite ao <strong>Administrador da Unidade Escolar</strong> (ou Direção/Coordenação com perfil Admin) para conferir ou vincular o seu e-mail Google no <em>Gerenciador Central → Servidores &amp; Acessos Google</em>.
                 </p>
               </div>
 

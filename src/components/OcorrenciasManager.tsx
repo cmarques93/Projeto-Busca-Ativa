@@ -1,4 +1,5 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { formatDateBr, getLocalTodayISO } from '../utils/dateUtils';
 import {
   AlertOctagon,
   CheckCircle2,
@@ -37,61 +38,63 @@ import {
   School,
   Key,
   Eye,
-  EyeOff
+  EyeOff,
+  Mic,
+  MicOff,
+  FileSignature,
+  Download,
+  Flame,
+  HeartHandshake
 } from 'lucide-react';
-import { SchoolClass, Student, AttendanceRecord, UserAccount } from '../types';
+import {
+  SchoolClass,
+  Student,
+  AttendanceRecord,
+  UserAccount,
+  UserRole,
+  TutoriaDimensao,
+  TutoriaRegistro,
+  canViewConfidentialTutoria,
+  isAiEnabledForSchool,
+} from '../types';
 import { getStudentPhones, cleanPhoneForWhatsApp } from '../utils/phoneUtils';
 import { storageService } from '../data/storageService';
 import { DEFAULT_SCHOOL_ID } from '../data/fallbackData';
-import { carregarOcorrenciasSeguro, salvarOcorrenciaSeguro, excluirOcorrenciaSeguro, salvarConfigOcorrenciasSeguro, lerCacheOcorrencias } from '../lib/sheetsSyncService';
+import { registrarAuditoria } from '../lib/auditService';
+import { carregarOcorrenciasSeguro, salvarOcorrenciaSeguro, excluirOcorrenciaSeguro, salvarConfigOcorrenciasSeguro, lerCacheOcorrencias, salvarCacheOcorrencias } from '../lib/sheetsSyncService';
+import { getDemoStore, isDemoModeActive } from '../lib/demoSimulationStore';
 import { firestoreService } from '../lib/firestoreService';
+import { GESTAO_ADMIN_ROLES, publishSchoolNotification } from '../lib/notificationService';
+import { tutoriaFirestoreService } from '../lib/tutoriaFirestoreService';
+import { getActiveAcademicYear } from '../lib/academicYearState';
+import { isStudentTutorMatch } from '../utils/scheduleUtils';
 import { formatarRelatoComGemini, limparTextoFormatado, verificarStatusIA } from '../lib/geminiClient';
 import { getLocalTodayStr } from '../utils/reportCalculator';
 import ocorrenciasBaseline from '../data/ocorrenciasBaseline.json';
+import { ModuleHeaderShell, ModuleTabItem } from './ModuleLayout';
+import { InfoTooltip } from './InfoTooltip';
+import { useAcademicYear } from '../contexts/AcademicYearContext';
+import {
+  GRADE_HORARIOS_PADRAO,
+  HorarioAula,
+  OcorrenciaRecord,
+  TratativaFamilia,
+  OcorrenciasDatabase,
+} from '../data/ocorrenciasDefaults';
+import {
+  QUICK_TYPIFICATION_CHIPS,
+  MEDIATION_QUICK_PHRASES,
+  matchCatalogOptionForChip,
+  useVoiceDictation,
+  appendSpokenOrTemplateText,
+  evaluateStudentBimesterRecurrence,
+  getBimesterRecurrentStudents,
+  normalizePeriodLabel,
+  generateMediationMinutesPdf,
+} from '../utils/ocorrenciasEnhancements';
 
-export interface HorarioAula {
-  id: string;
-  nome: string; // Ex: '1ª Aula', '2ª Aula', 'Intervalo / Recreio', '7ª Aula', etc.
-  inicio: string; // '07:00'
-  fim: string; // '07:45'
-  tipo: 'aula' | 'intervalo';
-}
-
-export const GRADE_HORARIOS_PADRAO: HorarioAula[] = [
-  { id: '1', nome: '1ª Aula', inicio: '07:00', fim: '07:45', tipo: 'aula' },
-  { id: '2', nome: '2ª Aula', inicio: '07:45', fim: '08:30', tipo: 'aula' },
-  { id: '3', nome: '3ª Aula', inicio: '08:30', fim: '09:15', tipo: 'aula' },
-  { id: '4', nome: 'Intervalo / Recreio Manhã', inicio: '09:15', fim: '09:35', tipo: 'intervalo' },
-  { id: '5', nome: '4ª Aula', inicio: '09:35', fim: '10:20', tipo: 'aula' },
-  { id: '6', nome: '5ª Aula', inicio: '10:20', fim: '11:05', tipo: 'aula' },
-  { id: '7', nome: '6ª Aula', inicio: '11:05', fim: '11:50', tipo: 'aula' },
-  { id: '8', nome: 'Almoço / Intervalo Intermediário', inicio: '11:50', fim: '12:40', tipo: 'intervalo' },
-  { id: '9', nome: '7ª Aula', inicio: '12:40', fim: '13:25', tipo: 'aula' },
-  { id: '10', nome: '8ª Aula', inicio: '13:25', fim: '14:10', tipo: 'aula' },
-  { id: '11', nome: '9ª Aula', inicio: '14:10', fim: '14:55', tipo: 'aula' },
-];
-
-export interface OcorrenciaRecord {
-  id: string;
-  data: string;
-  aula: string;
-  turma: string;
-  estudante: string;
-  tutor?: string;
-  professor: string;
-  ocorrencia: string;
-  medida: string;
-  auxilio: string;
-  descricao?: string;
-  mediacao?: string;
-  mediador?: string;
-  status: string;
-  // Campos de auditoria de preenchimento (exclusivo para monitoramento da gestão)
-  criadoEm?: string;
-  horarioRegistro?: string;
-  dataPreenchimento?: string;
-  timestampPreenchimento?: number;
-}
+export { GRADE_HORARIOS_PADRAO };
+export type { HorarioAula, OcorrenciaRecord, TratativaFamilia, OcorrenciasDatabase };
 
 export interface PreenchimentoInfo {
   dataHoraFormatada: string;
@@ -101,28 +104,6 @@ export interface PreenchimentoInfo {
   detalheAuditoria?: string;
   tagBadge: string;
   isEstimado: boolean;
-}
-
-export interface TratativaFamilia {
-  id?: string;
-  data: string;
-  estudante: string;
-  tratativa: string;
-  mediador: string;
-}
-
-export interface OcorrenciasDatabase {
-  estudantes: Array<{ nome: string; turma: string; tutor: string }>;
-  professores: Array<{ nome: string; pin: string | number; perfil: string }>;
-  turmasPersonalizadas?: string[];
-  ocorrencias: string[];
-  medidas: string[];
-  aulas: string[];
-  gradeHorarios?: HorarioAula[];
-  auxilio: string[];
-  registros: OcorrenciaRecord[];
-  tratativasFamilia: TratativaFamilia[];
-  geminiApiKey?: string;
 }
 
 /**
@@ -378,10 +359,11 @@ export const isOcorrenciaPendente = (r: OcorrenciaRecord): boolean => {
 };
 
 interface OcorrenciasManagerProps {
-  currentUser?: { id: string; name: string; role: string; pin?: string } | null;
+  currentUser?: { id: string; name: string; role: string } | null;
   classes: SchoolClass[];
   students: Student[];
   initialTab?: string;
+  resetToHubKey?: number;
 }
 
 export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
@@ -389,7 +371,9 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
   classes,
   students,
   initialTab,
+  resetToHubKey,
 }) => {
+  const { activeYear, isArchived } = useAcademicYear();
   const [carregando, setCarregando] = useState(true);
   const [enviando, setEnviando] = useState(false);
   const [mensagem, setMensagem] = useState<{ texto: string; tipo: 'sucesso' | 'erro' | '' }>({
@@ -399,6 +383,14 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
 
   // Base de Dados vinda do Firestore / Google Sheets + Fallback local e baseline oficial (com ocorrências recentes em 1º lugar)
   const [bancoDeDados, setBancoDeDados] = useState<OcorrenciasDatabase>(() => {
+    if (isDemoModeActive()) {
+      const demoOc = getDemoStore().ocorrencias;
+      return {
+        ...demoOc,
+        registros: ordenarOcorrenciasPorMaisRecentes(demoOc.registros || []),
+        tratativasFamilia: [...(demoOc.tratativasFamilia || [])],
+      };
+    }
     const activeSchoolId = storageService.getActiveSchoolId();
     try {
       const parsed = lerCacheOcorrencias(activeSchoolId);
@@ -480,7 +472,13 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
   });
 
   useEffect(() => {
-    firestoreService.getUsers().then(users => {
+    const startedInDemo = isDemoModeActive();
+    if (startedInDemo) {
+      setUsuariosCadastrados([...getDemoStore().users]);
+      return;
+    }
+    firestoreService.getUsers(storageService.getActiveSchoolId()).then(users => {
+      if (isDemoModeActive()) return;
       if (users && users.length > 0) {
         setUsuariosCadastrados(users);
       }
@@ -519,27 +517,72 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
   const [modoProfessorAvulso, setModoProfessorAvulso] = useState(false);
   const [modoMediadorAvulso, setModoMediadorAvulso] = useState(false);
 
-  // Abas de Navegação
-  const [abaGestao, setAbaGestao] = useState<
-    'pendentes' | 'em_andamento' | 'concluidos' | 'sala' | 'consulta' | 'estatisticas' | 'registrar' | 'meus_registros' | 'devolutivas' | 'tutorados' | 'config_admin'
-  >(isGestao ? 'pendentes' : 'registrar');
+  // Abas de Navegação (inicia no Hub de Cards do módulo, salvo atalho direto)
+  type AbaGestaoOcorrencias =
+    | 'hub'
+    | 'pendentes'
+    | 'em_andamento'
+    | 'concluidos'
+    | 'sala'
+    | 'registrar'
+    | 'meus_registros'
+    | 'devolutivas'
+    | 'config_admin';
+  type AbaProfessorOcorrencias = 'hub' | 'registrar' | 'meus_registros' | 'devolutivas';
+
+  const sanitizeGestaoTab = (tab?: string): AbaGestaoOcorrencias => {
+    const allowed: AbaGestaoOcorrencias[] = [
+      'hub',
+      'pendentes',
+      'em_andamento',
+      'concluidos',
+      'sala',
+      'registrar',
+      'meus_registros',
+      'devolutivas',
+      'config_admin',
+    ];
+    return tab && allowed.includes(tab as AbaGestaoOcorrencias)
+      ? (tab as AbaGestaoOcorrencias)
+      : 'hub';
+  };
+
+  const sanitizeProfessorTab = (tab?: string): AbaProfessorOcorrencias => {
+    const allowed: AbaProfessorOcorrencias[] = ['hub', 'registrar', 'meus_registros', 'devolutivas'];
+    return tab && allowed.includes(tab as AbaProfessorOcorrencias)
+      ? (tab as AbaProfessorOcorrencias)
+      : 'hub';
+  };
+
+  const [abaGestao, setAbaGestao] = useState<AbaGestaoOcorrencias>(() =>
+    sanitizeGestaoTab(initialTab)
+  );
 
   // Filtro interno para a aba de Concluídos: Todos | Gestão | Resolvidos em Sala
   const [filtroConcluidos, setFiltroConcluidos] = useState<'todos' | 'gestao' | 'sala'>('todos');
 
-  const [abaProfessor, setAbaProfessor] = useState<'registrar' | 'meus_registros' | 'devolutivas' | 'tutorados'>(
-    'registrar'
+  const [abaProfessor, setAbaProfessor] = useState<AbaProfessorOcorrencias>(() =>
+    sanitizeProfessorTab(initialTab)
   );
 
   // Sincroniza aba quando passado initialTab (por exemplo ao navegar da Tela Inicial)
   useEffect(() => {
     if (initialTab) {
       if (isGestao) {
-        setAbaGestao(initialTab as any);
+        setAbaGestao(sanitizeGestaoTab(initialTab));
       }
-      setAbaProfessor(initialTab as any);
+      setAbaProfessor(sanitizeProfessorTab(initialTab));
     }
   }, [initialTab, isGestao]);
+
+  const prevResetKeyRef = useRef(resetToHubKey);
+  useEffect(() => {
+    if (resetToHubKey !== prevResetKeyRef.current) {
+      prevResetKeyRef.current = resetToHubKey;
+      setAbaGestao('hub');
+      setAbaProfessor('hub');
+    }
+  }, [resetToHubKey]);
 
   // Estados do Painel de Administração (Edição de Ocorrências Principais, Medidas Tomadas, Grade de Horários e IA Gemini)
   const [abaAdminConfig, setAbaAdminConfig] = useState<'ocorrencias' | 'medidas' | 'horarios' | 'ia_gemini'>('ocorrencias');
@@ -579,8 +622,6 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
   const [formatandoWhatsAppIA, setFormatandoWhatsAppIA] = useState(false);
 
   // Estados de Interface
-  const [tutoradosExpandidos, setTutoradosExpandidos] = useState<Record<string, boolean>>({});
-  const [termoBusca, setTermoBusca] = useState('');
   const [buscaEstudanteForm, setBuscaEstudanteForm] = useState('');
 
   const isHorarioMultiTurma = (aulaStr: string) =>
@@ -618,24 +659,221 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
     mediador: userName,
   });
 
-  // Modal de Tratativa com Família
+  // Integração com Tutoria PEI (Acolhimento / Mediação Conjunta vinculada a ocorrências)
+  const [tutoriaRegistros, setTutoriaRegistros] = useState<TutoriaRegistro[]>([]);
+  const [modalAcolhimentoTutoria, setModalAcolhimentoTutoria] = useState<{
+    reg?: OcorrenciaRecord;
+    studentId: string;
+    studentName: string;
+    classId: string;
+    className: string;
+    tutorName: string;
+  } | null>(null);
+  const [formAcolhimento, setFormAcolhimento] = useState<{
+    data: string;
+    dimensao: TutoriaDimensao;
+    resumo: string;
+    combinados: string;
+    proximoRetorno: string;
+    sigiloso: boolean;
+  }>({
+    data: getLocalTodayISO(),
+    dimensao: 'pessoal',
+    resumo: '',
+    combinados: '',
+    proximoRetorno: '',
+    sigiloso: false,
+  });
+  const [salvandoAcolhimento, setSalvandoAcolhimento] = useState(false);
+
+  const tutoriaViewerUser = useMemo(
+    () =>
+      currentUser
+        ? {
+            id: currentUser.id,
+            name: currentUser.name,
+            role: currentUser.role as UserRole,
+          }
+        : null,
+    [currentUser]
+  );
+
+  useEffect(() => {
+    const sId = storageService.getActiveSchoolId();
+    const year = getActiveAcademicYear();
+    const unsub = tutoriaFirestoreService.subscribeRegistros(sId, setTutoriaRegistros, year);
+    return () => unsub();
+  }, [students]);
+
+  const resolveStudentForOcorrencia = (studentName: string, fallbackTutor?: string) => {
+    const norm = (studentName || '').trim().toLowerCase();
+    const catalogList = students.length > 0 ? students : storageService.getStudents();
+    const matched = catalogList.find(s => s.name.trim().toLowerCase() === norm);
+    const resolvedTutor =
+      (matched?.tutor || '').trim() ||
+      (fallbackTutor || '').trim();
+    return {
+      student: matched,
+      tutorName:
+        resolvedTutor &&
+        resolvedTutor.toLowerCase() !== 'não informado' &&
+        resolvedTutor.toLowerCase() !== 'sem tutor'
+          ? resolvedTutor
+          : '',
+    };
+  };
+
+  const abrirModalAcolhimentoTutoria = (params: {
+    reg?: OcorrenciaRecord;
+    studentName: string;
+    className: string;
+    fallbackTutor?: string;
+  }) => {
+    const resolved = resolveStudentForOcorrencia(params.studentName, params.fallbackTutor);
+    setModalAcolhimentoTutoria({
+      reg: params.reg,
+      studentId: resolved.student?.id || `stu_${params.studentName.trim().toLowerCase().replace(/\s+/g, '_')}`,
+      studentName: resolved.student?.name || params.studentName,
+      classId: resolved.student?.classId || '',
+      className: resolved.student?.className || params.className,
+      tutorName: resolved.tutorName || userName,
+    });
+    setFormAcolhimento({
+      data: getLocalTodayISO(),
+      dimensao: 'pessoal',
+      resumo: '',
+      combinados: '',
+      proximoRetorno: '',
+      sigiloso: false,
+    });
+  };
+
+  const handleSalvarAcolhimentoTutoria = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!modalAcolhimentoTutoria || !formAcolhimento.resumo.trim()) return;
+    setSalvandoAcolhimento(true);
+    try {
+      const sId = storageService.getActiveSchoolId();
+      const year = getActiveAcademicYear();
+      await tutoriaFirestoreService.saveRegistro(
+        sId,
+        {
+          anoLetivo: year,
+          studentId: modalAcolhimentoTutoria.studentId,
+          studentName: modalAcolhimentoTutoria.studentName,
+          classId: modalAcolhimentoTutoria.classId,
+          className: modalAcolhimentoTutoria.className,
+          tutorId: currentUser?.id,
+          tutorName: modalAcolhimentoTutoria.tutorName || userName,
+          data: formAcolhimento.data || getLocalTodayISO(),
+          dimensao: formAcolhimento.dimensao,
+          resumo: formAcolhimento.resumo.trim(),
+          combinados: formAcolhimento.combinados.trim(),
+          proximoRetorno: formAcolhimento.proximoRetorno || undefined,
+          sigiloso: formAcolhimento.sigiloso,
+          ocorrenciaId: modalAcolhimentoTutoria.reg?.id,
+        },
+        tutoriaViewerUser
+      );
+
+      publishSchoolNotification({
+        schoolId: sId,
+        category: 'tutoria',
+        priority: 'media',
+        title: `Acolhimento de Tutoria: ${modalAcolhimentoTutoria.studentName}`,
+        message: `${userName} registrou acolhimento / mediação conjunta${
+          modalAcolhimentoTutoria.reg ? ` vinculado à ocorrência ${modalAcolhimentoTutoria.reg.id}` : ''
+        }.`,
+        createdBy: userName,
+        targetRoles: GESTAO_ADMIN_ROLES,
+        excludeActorName: userName,
+        actionModule: 'ocorrencias',
+        actionSubTab: 'gestao',
+        actionLabel: 'Abrir Ocorrências',
+        referenceId: modalAcolhimentoTutoria.reg?.id,
+      });
+
+      if (
+        modalAcolhimentoTutoria.tutorName &&
+        modalAcolhimentoTutoria.tutorName.toLowerCase() !== userName.toLowerCase()
+      ) {
+        publishSchoolNotification({
+          schoolId: sId,
+          category: 'tutoria',
+          priority: 'media',
+          title: `Acolhimento de Tutoria: ${modalAcolhimentoTutoria.studentName}`,
+          message: `${userName} registrou acolhimento / mediação conjunta${
+            modalAcolhimentoTutoria.reg ? ` vinculado à ocorrência ${modalAcolhimentoTutoria.reg.id}` : ''
+          }.`,
+          createdBy: userName,
+          targetUserNames: [modalAcolhimentoTutoria.tutorName],
+          excludeActorName: userName,
+          actionModule: 'tutoria',
+          actionSubTab: modalAcolhimentoTutoria.studentId,
+          actionLabel: 'Abrir Tutoria',
+          referenceId: modalAcolhimentoTutoria.reg?.id || modalAcolhimentoTutoria.studentId,
+        });
+      }
+
+      setMensagem({
+        texto: '✅ Acolhimento / mediação conjunta de Tutoria registrado com sucesso!',
+        tipo: 'sucesso',
+      });
+      setModalAcolhimentoTutoria(null);
+      setTimeout(() => setMensagem({ texto: '', tipo: '' }), 4000);
+    } catch (err: any) {
+      setMensagem({
+        texto: `Erro ao salvar acolhimento de Tutoria: ${err?.message || 'tente novamente.'}`,
+        tipo: 'erro',
+      });
+    } finally {
+      setSalvandoAcolhimento(false);
+    }
+  };
+
+  // Ditado por voz nativo (Web Speech API pt-BR, 100% local/offline-friendly)
+  const {
+    isSupported: isVoiceSupported,
+    activeField: voiceActiveField,
+    isRequestingPermission: isVoiceRequestingPermission,
+    interimText: voiceInterimText,
+    voiceError,
+    clearVoiceError,
+    toggleDictation,
+    stopDictation,
+  } = useVoiceDictation();
+
+  // Chip de tipificação rápida selecionado para exibir frases-base opcionais
+  const [activeQuickChipId, setActiveQuickChipId] = useState<string | null>(null);
+
+  // Calendário letivo
+  const schoolCalendar = useMemo(
+    () => storageService.getSchoolCalendar(),
+    [bancoDeDados.registros.length]
+  );
+
+  // Modal de Tratativa com Família (com campos estruturados para Ata de Mediação / Termo de Ciência PDF)
   const [modalFamilia, setModalFamilia] = useState<{
     nome: string;
     turma?: string;
     tutor?: string;
   } | null>(null);
-  const [formFamilia, setFormFamilia] = useState({ tratativa: '' });
+  const [formFamilia, setFormFamilia] = useState<{
+    data: string;
+    horario: string;
+    local: string;
+    participantes: string;
+    relatoFatos: string;
+    tratativa: string;
+  }>({
+    data: todayIso,
+    horario: '09:00',
+    local: 'Sala de Mediação / Coordenação Escolar',
+    participantes: '',
+    relatoFatos: '',
+    tratativa: '',
+  });
 
-  // Modal de Dossiê Imprimível Oficial
-  const [dossieAluno, setDossieAluno] = useState<{
-    nome: string;
-    turma: string;
-    tutor: string;
-    ocorrencias: OcorrenciaRecord[];
-    tratativas: TratativaFamilia[];
-    estudanteObj?: Student;
-    historicoFrequencia?: AttendanceRecord[];
-  } | null>(null);
 
   // Modal de Disparo de WhatsApp de Ocorrência para os Responsáveis (Exclusivo Gestão)
   const [modalWhatsApp, setModalWhatsApp] = useState<{
@@ -695,26 +933,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
   }, [userName]);
 
   // Formatador de Data BR
-  const formatarDataBR = (dataStr: string) => {
-    if (!dataStr) return '';
-    if (dataStr.includes('/') && dataStr.length === 10) return dataStr;
-    try {
-      if (dataStr.includes('-') && dataStr.length === 10) {
-        const [a, m, d] = dataStr.split('-');
-        return `${d}/${m}/${a}`;
-      }
-      const dataObjeto = new Date(dataStr);
-      if (!isNaN(dataObjeto.getTime())) {
-        const dia = String(dataObjeto.getDate()).padStart(2, '0');
-        const mes = String(dataObjeto.getMonth() + 1).padStart(2, '0');
-        const ano = dataObjeto.getFullYear();
-        return `${dia}/${mes}/${ano}`;
-      }
-      return dataStr;
-    } catch {
-      return dataStr;
-    }
-  };
+  const formatarDataBR = (dataStr: string) => formatDateBr(dataStr);
 
   const verificarResolvidoEmSala = (auxilioStr: string) => {
     const aux = String(auxilioStr || '').toLowerCase();
@@ -726,12 +945,14 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
     );
   };
 
-  // Carregamento via Serviço Seguro de Sincronização (com tripla redundância)
-  const carregarDados = async () => {
-    setCarregando(true);
+  // Carregamento via Serviço Seguro de Sincronização (respeitando cache de 3 min para navegação instantânea)
+  const carregarDados = async (forceRefresh = false) => {
+    if (forceRefresh || bancoDeDados.registros.length === 0) {
+      setCarregando(true);
+    }
 
     try {
-      const resultado = await carregarOcorrenciasSeguro(classes, students);
+      const resultado = await carregarOcorrenciasSeguro(classes, students, forceRefresh);
       const data = resultado.data;
 
       if (data) {
@@ -800,19 +1021,21 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
 
         setBancoDeDados(novoDb);
 
-        if (resultado.source === 'api' || resultado.source === 'direct') {
-          setMensagem({
-            texto: `✅ Base sincronizada com sucesso com o Firebase! (${registrosLimpos.length} ocorrências e ${novoDb.estudantes.length} estudantes carregados)`,
-            tipo: 'sucesso',
-          });
-        } else {
-          setMensagem({
-            texto: `ℹ️ Modo local ativado: ${registrosLimpos.length} ocorrências disponíveis (${resultado.message || 'offline'})`,
-            tipo: 'info',
-          });
+        if (forceRefresh) {
+          if (resultado.source === 'api' || resultado.source === 'direct') {
+            setMensagem({
+              texto: `✅ Base sincronizada com sucesso com o Firebase! (${registrosLimpos.length} ocorrências e ${novoDb.estudantes.length} estudantes carregados)`,
+              tipo: 'sucesso',
+            });
+          } else {
+            setMensagem({
+              texto: `ℹ️ Modo local ativado: ${registrosLimpos.length} ocorrências disponíveis (${resultado.message || 'offline'})`,
+              tipo: 'info',
+            });
+          }
+          setTimeout(() => setMensagem({ texto: '', tipo: '' }), 5000);
         }
-        setTimeout(() => setMensagem({ texto: '', tipo: '' }), 5000);
-      } else {
+      } else if (forceRefresh) {
         setMensagem({
           texto: 'Conectado à base do Firebase',
           tipo: 'info',
@@ -830,9 +1053,11 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
   };
 
   useEffect(() => {
-    carregarDados();
-    const handleAutoSync = () => {
-      carregarDados();
+    carregarDados(false);
+    const handleAutoSync = (ev: Event) => {
+      const scope = (ev as CustomEvent)?.detail?.scope;
+      if (scope === 'attendance' || scope === 'timetable') return;
+      carregarDados(false);
     };
     window.addEventListener('sigaescola-data-synced', handleAutoSync);
     return () => window.removeEventListener('sigaescola-data-synced', handleAutoSync);
@@ -995,6 +1220,13 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
   // Envio de nova Ocorrência
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isArchived) {
+      setMensagem({
+        texto: `Ano Letivo ${activeYear} arquivado (somente consulta). Altere para um ano ativo para registrar ocorrências.`,
+        tipo: 'erro',
+      });
+      return;
+    }
     if (form.estudantes.length === 0) {
       setMensagem({ texto: '⚠️ Selecione pelo menos um estudante envolvido.', tipo: 'erro' });
       return;
@@ -1028,6 +1260,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
 
       const payload = {
         ...form,
+        anoLetivo: activeYear,
         turma: turmaEst,
         estudante: est.nome,
         tutor: est.tutor,
@@ -1069,16 +1302,91 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
     setBancoDeDados(prev => {
       const atualizados = ordenarOcorrenciasPorMaisRecentes([...novosRegistrosParaCache, ...prev.registros]);
       const novoDb = { ...prev, registros: atualizados };
-      localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
+      salvarCacheOcorrencias(novoDb);
       return novoDb;
     });
 
     setEnviando(false);
     if (erroCount === 0 || sucessoCount > 0) {
+      const sIdNotif = storageService.getActiveSchoolId();
+      const nomesEstudantes = form.estudantes.map(e => e.nome);
+      const tutoresAlvo: string[] = Array.from(
+        new Set<string>(
+          form.estudantes
+            .map(e => resolveStudentForOcorrencia(e.nome, e.tutor).tutorName)
+            .filter((t): t is string => Boolean(t))
+        )
+      );
+      const resolvidoSala = verificarResolvidoEmSala(form.auxilio);
+      const resumoEst =
+        nomesEstudantes.length === 1
+          ? `${nomesEstudantes[0]} (${novosRegistrosParaCache[0]?.turma || form.turma || 'Turma'})`
+          : `${nomesEstudantes.length} estudantes (${nomesEstudantes.slice(0, 2).join(', ')}${nomesEstudantes.length > 2 ? '...' : ''})`;
+
+      publishSchoolNotification({
+        schoolId: sIdNotif,
+        category: 'ocorrencia',
+        priority: resolvidoSala ? 'media' : 'alta',
+        title: resolvidoSala
+          ? `Nova ocorrência registrada: ${resumoEst}`
+          : `Ocorrência solicitando mediação: ${resumoEst}`,
+        message: `${form.ocorrencia || 'Ocorrência escolar'} · ${form.auxilio || 'Aguardando ciência da gestão'}. Registrada por ${form.professor || userName}.`,
+        createdBy: form.professor || userName,
+        targetRoles: GESTAO_ADMIN_ROLES,
+        targetUserNames: tutoresAlvo.length > 0 ? tutoresAlvo : undefined,
+        excludeActorName: userName,
+        actionModule: 'ocorrencias',
+        actionSubTab: 'gestao',
+        actionLabel: 'Abrir Ocorrência',
+        referenceId: novosRegistrosParaCache[0]?.id,
+      });
+
+      // Alerta automático de reincidência no bimestre (>= 3 ocorrências) para PAAC / Direção
+      const todosRegistrosPosEnvio = [...novosRegistrosParaCache, ...bancoDeDados.registros];
+      form.estudantes.forEach(est => {
+        const rec = evaluateStudentBimesterRecurrence({
+          studentName: est.nome,
+          registros: todosRegistrosPosEnvio,
+          calendar: schoolCalendar,
+          referenceDateRaw: form.data || todayIso,
+        });
+        if (rec.isRecurrent) {
+          const turmaLabel =
+            est.turma ||
+            (form.turma && form.turma !== 'TODAS' ? form.turma : '') ||
+            'Turma';
+          publishSchoolNotification({
+            schoolId: sIdNotif,
+            category: 'ocorrencia',
+            priority: 'alta',
+            title: `Reincidência no Bimestre (${rec.countInBimester} registros): ${est.nome}`,
+            message: `${est.nome} (${turmaLabel}) acumulou ${rec.countInBimester} ocorrências no ${rec.bimesterName}. Sugere-se abertura imediata de Mediação Familiar / Termo de Ciência junto ao PAAC e Direção.`,
+            createdBy: form.professor || userName,
+            targetRoles: GESTAO_ADMIN_ROLES,
+            targetUserNames:
+              est.tutor && est.tutor.trim() && est.tutor.toLowerCase() !== 'sem tutor'
+                ? [est.tutor.trim()]
+                : undefined,
+            actionModule: 'relatorios',
+            actionSubTab: 'dossies',
+            actionLabel: 'Abrir Dossiê',
+            referenceId: novosRegistrosParaCache[0]?.id,
+          });
+          void registrarAuditoria(
+            'ALERTA_REINCIDENCIA_BIMESTRE',
+            'ocorrencias',
+            novosRegistrosParaCache[0]?.id || est.nome,
+            `Alerta automático de reincidência no ${rec.bimesterName} (${rec.countInBimester} ocorrências) disparado para ${est.nome} (${turmaLabel}).`
+          );
+        }
+      });
+
       setMensagem({
         texto: `✅ ${sucessoCount || form.estudantes.length} ocorrência(s) registrada(s) com sucesso na nuvem!`,
         tipo: 'sucesso',
       });
+      stopDictation();
+      setActiveQuickChipId(null);
       setBuscaEstudanteForm('');
       setForm(prev => ({
         ...prev,
@@ -1103,6 +1411,12 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
 
   // Abrir Modal de Mediação
   const abrirMediacao = (r: OcorrenciaRecord) => {
+    void registrarAuditoria(
+      'ABRIU_OCORRENCIA',
+      'ocorrencias',
+      r.id,
+      `Abriu ocorrência para mediação do estudante ${r.estudante} (${r.turma}) — ${r.ocorrencia}.`
+    );
     setModalMediacao(r);
     const statusInicial = isOcorrenciaConcluida(r)
       ? 'Concluído'
@@ -1121,58 +1435,103 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
   // Salvar Mediação da Gestão
   const handleSalvarMediacao = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isArchived) {
+      setMensagem({
+        texto: `Ano Letivo ${activeYear} arquivado (somente consulta).`,
+        tipo: 'erro',
+      });
+      return;
+    }
     if (!modalMediacao) return;
     setEnviando(true);
 
-    const mediadorFinal = (formMediacao.mediador || userName).trim();
-    const statusFinal = formMediacao.status; // 'Concluído' | 'Em Andamento' | 'Pendente'
+    try {
+      const mediadorFinal = (formMediacao.mediador || userName).trim();
+      const statusFinal = formMediacao.status; // 'Concluído' | 'Em Andamento' | 'Pendente'
 
-    const payload = {
-      action: 'mediacao',
-      acao: 'mediar',
-      id: modalMediacao.id,
-      status: statusFinal,
-      mediacao: formMediacao.mediacao,
-      mediador: mediadorFinal,
-    };
+      const payload = {
+        action: 'mediacao',
+        acao: 'mediar',
+        id: modalMediacao.id,
+        status: statusFinal,
+        mediacao: formMediacao.mediacao,
+        mediador: mediadorFinal,
+      };
 
-    await salvarOcorrenciaSeguro(payload);
+      await salvarOcorrenciaSeguro(payload);
 
-    // Atualiza base local com registros recentes sempre no topo
-    setBancoDeDados(prev => {
-      const registrosAtualizados = prev.registros.map(r =>
-        r.id === modalMediacao.id
-          ? {
-              ...r,
-              status: statusFinal,
-              mediacao: formMediacao.mediacao,
-              mediador: mediadorFinal,
-            }
-          : r
+      // Atualiza base local com registros recentes sempre no topo
+      setBancoDeDados(prev => {
+        const registrosAtualizados = prev.registros.map(r =>
+          r.id === modalMediacao.id
+            ? {
+                ...r,
+                status: statusFinal,
+                mediacao: formMediacao.mediacao,
+                mediador: mediadorFinal,
+              }
+            : r
+        );
+        const novoDb = { ...prev, registros: ordenarOcorrenciasPorMaisRecentes(registrosAtualizados) };
+        salvarCacheOcorrencias(novoDb);
+        return novoDb;
+      });
+
+      const resolvedTutorMed = resolveStudentForOcorrencia(
+        modalMediacao.estudante,
+        modalMediacao.tutor
+      ).tutorName;
+      const destinatariosMediacao = Array.from(
+        new Set(
+          [modalMediacao.professor, resolvedTutorMed]
+            .map(n => (n || '').trim())
+            .filter(n => n && n.toLowerCase() !== 'não informado' && n.toLowerCase() !== 'sem tutor')
+        )
       );
-      const novoDb = { ...prev, registros: ordenarOcorrenciasPorMaisRecentes(registrosAtualizados) };
-      localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
-      return novoDb;
-    });
 
-    setEnviando(false);
-    const msgSucesso =
-      statusFinal === 'Em Andamento'
-        ? '⏳ Ocorrência registrada e alocada na aba "Em Andamento"!'
-        : statusFinal === 'Concluído'
-        ? '✅ Ocorrência concluída com sucesso e movida para a aba "Concluídos"!'
-        : '✅ Parecer de mediação registrado com sucesso!';
+      if (destinatariosMediacao.length > 0) {
+        publishSchoolNotification({
+          schoolId: storageService.getActiveSchoolId(),
+          category: 'mediacao',
+          priority: 'alta',
+          title: `Devolutiva de mediação (${statusFinal}): ${modalMediacao.estudante}`,
+          message: `${mediadorFinal} registrou a mediação da turma ${modalMediacao.turma}: "${(formMediacao.mediacao || '').trim().slice(0, 180)}${(formMediacao.mediacao || '').trim().length > 180 ? '...' : ''}"`,
+          createdBy: mediadorFinal,
+          targetUserNames: destinatariosMediacao,
+          excludeActorName: userName,
+          actionModule: 'ocorrencias',
+          actionSubTab: 'devolutivas',
+          actionLabel: 'Ver Devolutiva',
+          referenceId: modalMediacao.id,
+        });
+      }
 
-    setMensagem({ texto: msgSucesso, tipo: 'sucesso' });
-    setModalMediacao(null);
-    setFormMediacao({ status: 'Concluído', mediacao: '', mediador: userName });
-    setTimeout(() => setMensagem({ texto: '', tipo: '' }), 4000);
-    carregarDados();
+      const msgSucesso =
+        statusFinal === 'Em Andamento'
+          ? '⏳ Ocorrência registrada e alocada na aba "Em Andamento"!'
+          : statusFinal === 'Concluído'
+          ? '✅ Ocorrência concluída com sucesso e movida para a aba "Concluídos"!'
+          : '✅ Parecer de mediação registrado com sucesso!';
+
+      setMensagem({ texto: msgSucesso, tipo: 'sucesso' });
+      setModalMediacao(null);
+      setFormMediacao({ status: 'Concluído', mediacao: '', mediador: userName });
+      setTimeout(() => setMensagem({ texto: '', tipo: '' }), 4000);
+      carregarDados();
+    } catch (err: any) {
+      console.error('Erro ao salvar mediação:', err);
+      setMensagem({
+        texto: `Erro ao salvar parecer de mediação: ${err?.message || 'verifique sua conexão e tente novamente.'}`,
+        tipo: 'erro',
+      });
+    } finally {
+      setEnviando(false);
+    }
   };
 
   // Confirmar Exclusão de Ocorrência (Exclusivo Administrador)
   const handleConfirmarExclusaoOcorrencia = async () => {
-    if (!ocorrenciaParaExcluir || !isAdmin) return;
+    if (isArchived || !ocorrenciaParaExcluir || !isAdmin) return;
     setExcluindoOcorrencia(true);
     try {
       await excluirOcorrenciaSeguro(ocorrenciaParaExcluir.id, bancoDeDados);
@@ -1181,7 +1540,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
       setBancoDeDados(prev => {
         const registrosAtualizados = prev.registros.filter(r => r.id !== ocorrenciaParaExcluir.id);
         const novoDb = { ...prev, registros: registrosAtualizados };
-        localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
+        salvarCacheOcorrencias(novoDb);
         return novoDb;
       });
 
@@ -1200,6 +1559,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
 
   // Abrir Modal de Edição de Ocorrência Registrada (somente antes da mediação)
   const abrirEdicaoOcorrencia = (r: OcorrenciaRecord) => {
+    if (isArchived) return;
     if (r.mediacao && r.mediacao.trim().length > 0) {
       setMensagem({
         texto: '🔒 Esta ocorrência já recebeu mediação da gestão escolar e não pode mais ser editada.',
@@ -1310,7 +1670,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
           return r;
         });
         const novoDb = { ...prev, registros: ordenarOcorrenciasPorMaisRecentes(registrosAtualizados) };
-        localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
+        salvarCacheOcorrencias(novoDb);
         return novoDb;
       });
 
@@ -1366,47 +1726,245 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
     }
   };
 
+  // Abrir Modal de Reunião & Tratativa com a Família com campos pré-preenchidos
+  const abrirModalFamilia = (aluno: { nome: string; turma?: string; tutor?: string }) => {
+    const stObj = encontrarEstudante(aluno.nome, aluno.turma);
+    const now = new Date();
+    const horaAtual = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const ocorrenciasDoAluno = bancoDeDados.registros
+      .filter(r => r.estudante.trim().toLowerCase() === aluno.nome.trim().toLowerCase())
+      .slice(0, 3);
+    const recInfo = evaluateStudentBimesterRecurrence({
+      studentName: aluno.nome,
+      registros: bancoDeDados.registros,
+      calendar: schoolCalendar,
+    });
+    const guardianLabel = stObj?.guardianName
+      ? `${stObj.guardianName} (${stObj.guardianRelationship || 'Responsável Legal'})`
+      : 'Responsável Legal';
+    const participantesPadrao = `${guardianLabel}; ${aluno.nome} (Estudante); ${userName} (PAAC / Gestão Escolar)`;
+    const relatoPadrao =
+      ocorrenciasDoAluno.length > 0
+        ? `Reunião de mediação escolar referente a ${
+            recInfo.isRecurrent
+              ? `reincidência no ${recInfo.bimesterName} (${recInfo.countInBimester} registros)`
+              : `${ocorrenciasDoAluno.length} ocorrência(s) recente(s)`
+          }, destacando: ${ocorrenciasDoAluno
+            .map(o => `${formatarDataBR(o.data)} — ${o.ocorrencia}`)
+            .join('; ')}.`
+        : '';
+
+    setFormFamilia({
+      data: todayIso,
+      horario: horaAtual,
+      local: 'Sala de Mediação / Coordenação Escolar',
+      participantes: participantesPadrao,
+      relatoFatos: relatoPadrao,
+      tratativa: '',
+    });
+    setModalFamilia(aluno);
+  };
+
+  // Gerar PDF da Ata de Mediação / Termo de Ciência a partir do modal de Tratativa
+  const handleGerarAtaPdfDoModalFamilia = () => {
+    if (!modalFamilia) return;
+    const school = storageService.getActiveSchool();
+    const stObj = encontrarEstudante(modalFamilia.nome, modalFamilia.turma);
+    const related = ordenarOcorrenciasPorMaisRecentes(
+      bancoDeDados.registros.filter(
+        r => r.estudante.trim().toLowerCase() === modalFamilia.nome.trim().toLowerCase()
+      )
+    );
+    generateMediationMinutesPdf({
+      school,
+      studentName: modalFamilia.nome,
+      studentClass: modalFamilia.turma || stObj?.className,
+      student: stObj,
+      meetingDate: formFamilia.data,
+      meetingTime: formFamilia.horario,
+      meetingLocation: formFamilia.local,
+      participants: formFamilia.participantes,
+      factualSummary: formFamilia.relatoFatos,
+      commitments: formFamilia.tratativa,
+      mediatorName: userName,
+      relatedOccurrences: related,
+      currentUser,
+    });
+    void registrarAuditoria(
+      'EXPORTOU_PDF',
+      'ocorrencias',
+      stObj?.id || modalFamilia.nome,
+      `Gerou PDF "Ata de Mediação / Termo de Ciência" para ${modalFamilia.nome} (${modalFamilia.turma || stObj?.className || 'Turma'}).`
+    );
+    setMensagem({
+      texto: `✅ PDF "Ata de Mediação / Termo de Ciência" de ${modalFamilia.nome} gerado com sucesso!`,
+      tipo: 'sucesso',
+    });
+    setTimeout(() => setMensagem({ texto: '', tipo: '' }), 4500);
+  };
+
+  // Gerar PDF da Ata de Mediação / Termo de Ciência a partir de uma Tratativa já salva
+  const handleGerarAtaPdfDaTratativa = (
+    aluno: { nome: string; turma?: string; tutor?: string; ocorrencias?: OcorrenciaRecord[] },
+    tratativa: TratativaFamilia
+  ) => {
+    const school = storageService.getActiveSchool();
+    const stObj = encontrarEstudante(aluno.nome, aluno.turma);
+    const related =
+      aluno.ocorrencias && aluno.ocorrencias.length > 0
+        ? aluno.ocorrencias
+        : ordenarOcorrenciasPorMaisRecentes(
+            bancoDeDados.registros.filter(
+              r => r.estudante.trim().toLowerCase() === aluno.nome.trim().toLowerCase()
+            )
+          );
+    generateMediationMinutesPdf({
+      school,
+      studentName: aluno.nome,
+      studentClass: aluno.turma || stObj?.className,
+      student: stObj,
+      meetingDate: tratativa.data,
+      meetingTime: tratativa.horario,
+      participants: tratativa.participantes,
+      factualSummary: tratativa.relatoFatos || '',
+      commitments: tratativa.combinados || tratativa.tratativa,
+      mediatorName: tratativa.mediador,
+      relatedOccurrences: related,
+      tratativaRecord: tratativa,
+      currentUser,
+    });
+    void registrarAuditoria(
+      'EXPORTOU_PDF',
+      'ocorrencias',
+      tratativa.id || stObj?.id || aluno.nome,
+      `Gerou PDF "Ata de Mediação / Termo de Ciência" da tratativa (${tratativa.data}) de ${aluno.nome}.`
+    );
+    setMensagem({
+      texto: `✅ PDF "Ata de Mediação / Termo de Ciência" de ${aluno.nome} baixado com sucesso!`,
+      tipo: 'sucesso',
+    });
+    setTimeout(() => setMensagem({ texto: '', tipo: '' }), 4500);
+  };
+
+  // Gerar PDF da Ata de Mediação / Termo de Ciência a partir do modal de Mediação
+  const handleGerarAtaPdfDaMediacao = () => {
+    if (!modalMediacao) return;
+    const school = storageService.getActiveSchool();
+    const stObj = encontrarEstudante(modalMediacao.estudante, modalMediacao.turma);
+    generateMediationMinutesPdf({
+      school,
+      studentName: modalMediacao.estudante,
+      studentClass: modalMediacao.turma,
+      student: stObj,
+      meetingDate: todayIso,
+      factualSummary: `Ocorrência registrada em ${formatarDataBR(modalMediacao.data)} (${modalMediacao.aula}) — ${modalMediacao.ocorrencia}. Relato: ${modalMediacao.descricao || 'Não detalhado'}. Medida imediata: ${modalMediacao.medida || 'Orientação'}.`,
+      commitments: formMediacao.mediacao || modalMediacao.mediacao || '',
+      mediatorName: formMediacao.mediador || userName,
+      relatedOccurrences: [modalMediacao],
+      currentUser,
+    });
+    void registrarAuditoria(
+      'EXPORTOU_PDF',
+      'ocorrencias',
+      modalMediacao.id,
+      `Gerou PDF "Ata de Mediação / Termo de Ciência" na mediação de ${modalMediacao.estudante} (${modalMediacao.turma}).`
+    );
+  };
+
   // Salvar Tratativa com a Família
   const handleSalvarFamilia = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!modalFamilia) return;
     setEnviando(true);
+    stopDictation();
 
-    const hojeBR = new Date().toLocaleDateString('pt-BR');
-    const payload = {
-      acao: 'tratativa_familia',
-      estudante: modalFamilia.nome,
-      tratativa: formFamilia.tratativa,
-      mediador: userName,
-    };
+    try {
+      const dataTratativaBr = formatarDataBR(formFamilia.data || todayIso);
+      const payload = {
+        acao: 'tratativa_familia',
+        estudante: modalFamilia.nome,
+        data: dataTratativaBr,
+        horario: formFamilia.horario,
+        participantes: formFamilia.participantes,
+        relatoFatos: formFamilia.relatoFatos,
+        combinados: formFamilia.tratativa,
+        tratativa: formFamilia.tratativa,
+        mediador: userName,
+      };
 
-    await salvarOcorrenciaSeguro(payload);
+      await salvarOcorrenciaSeguro(payload);
 
-    // Salva localmente
-    const novaTratativa: TratativaFamilia = {
-      id: `TRAT-${Date.now()}`,
-      data: hojeBR,
-      estudante: modalFamilia.nome,
-      tratativa: formFamilia.tratativa,
-      mediador: userName,
-    };
+      // Salva localmente
+      const novaTratativa: TratativaFamilia = {
+        id: `TRAT-${Date.now()}`,
+        data: dataTratativaBr,
+        horario: formFamilia.horario,
+        estudante: modalFamilia.nome,
+        participantes: formFamilia.participantes,
+        relatoFatos: formFamilia.relatoFatos,
+        combinados: formFamilia.tratativa,
+        tratativa: formFamilia.tratativa,
+        mediador: userName,
+      };
 
-    setBancoDeDados(prev => {
-      const tratativas = [novaTratativa, ...prev.tratativasFamilia];
-      const novoDb = { ...prev, tratativasFamilia: tratativas };
-      localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
-      return novoDb;
-    });
+      setBancoDeDados(prev => {
+        const tratativas = [novaTratativa, ...prev.tratativasFamilia];
+        const novoDb = { ...prev, tratativasFamilia: tratativas };
+        salvarCacheOcorrencias(novoDb);
+        return novoDb;
+      });
 
-    setEnviando(false);
-    setMensagem({
-      texto: '✅ Registro de reunião e acordo com a família salvo com sucesso!',
-      tipo: 'sucesso',
-    });
-    setModalFamilia(null);
-    setFormFamilia({ tratativa: '' });
-    setTimeout(() => setMensagem({ texto: '', tipo: '' }), 4000);
-    carregarDados();
+      const tutorEstudante = resolveStudentForOcorrencia(
+        modalFamilia.nome,
+        (modalFamilia as { tutor?: string }).tutor
+      ).tutorName;
+      publishSchoolNotification({
+        schoolId: storageService.getActiveSchoolId(),
+        category: 'mediacao',
+        priority: 'media',
+        title: `Tratativa com a família registrada: ${modalFamilia.nome}`,
+        message: `${userName} registrou atendimento com responsáveis: "${(formFamilia.tratativa || '').trim().slice(0, 180)}${(formFamilia.tratativa || '').trim().length > 180 ? '...' : ''}"`,
+        createdBy: userName,
+        targetRoles: GESTAO_ADMIN_ROLES,
+        targetUserNames: tutorEstudante ? [tutorEstudante] : undefined,
+        excludeActorName: userName,
+        actionModule: 'ocorrencias',
+        actionSubTab: 'familias',
+        actionLabel: 'Ver Tratativa',
+        referenceId: novaTratativa.id,
+      });
+
+      void registrarAuditoria(
+        'EDITOU_MEDIACAO_FAMILIAR',
+        'ocorrencias',
+        novaTratativa.id,
+        `Registrou tratativa/ata de reunião com a família do estudante ${novaTratativa.estudante}${modalFamilia.turma ? ` (${modalFamilia.turma})` : ''}.`
+      );
+
+      setMensagem({
+        texto: '✅ Registro de reunião e acordo com a família salvo com sucesso!',
+        tipo: 'sucesso',
+      });
+      setModalFamilia(null);
+      setFormFamilia({
+        data: todayIso,
+        horario: '09:00',
+        local: 'Sala de Mediação / Coordenação Escolar',
+        participantes: '',
+        relatoFatos: '',
+        tratativa: '',
+      });
+      setTimeout(() => setMensagem({ texto: '', tipo: '' }), 4000);
+      carregarDados();
+    } catch (err: any) {
+      console.error('Erro ao salvar tratativa com a família:', err);
+      setMensagem({
+        texto: `Erro ao salvar registro de reunião com a família: ${err?.message || 'verifique sua conexão e tente novamente.'}`,
+        tipo: 'erro',
+      });
+    } finally {
+      setEnviando(false);
+    }
   };
 
   // Helper para localizar o objeto completo do estudante
@@ -1420,65 +1978,6 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
     return match;
   };
 
-  // Gerador de Dossiê Geral Oficial Completo (Frequência + Ocorrências + Reuniões/Tratativas)
-  const abrirDossie = (aluno: {
-    nome: string;
-    turma: string;
-    tutor: string;
-    ocorrencias: OcorrenciaRecord[];
-    tratativas: TratativaFamilia[];
-  }) => {
-    const stObj = encontrarEstudante(aluno.nome, aluno.turma);
-    let freqHistory: AttendanceRecord[] = [];
-
-    if (stObj) {
-      try {
-        freqHistory = storageService.getAttendanceRecords()
-          .filter(r => r.studentId === stObj.id || r.studentName.toLowerCase() === aluno.nome.toLowerCase())
-          .sort((a, b) => b.date.localeCompare(a.date));
-      } catch (err) {
-        console.warn('Erro ao carregar frequência para o dossiê:', err);
-      }
-    }
-
-    // Calcula as estatísticas de ausências fielmente a partir do histórico real de registros
-    let computedTotalAbsences = stObj?.totalAbsences || 0;
-    let computedConsecutive = stObj?.consecutiveAbsences || 0;
-    let computedRate = stObj?.attendanceRate ?? 100;
-
-    if (freqHistory.length > 0) {
-      const absenceRecs = freqHistory.filter(
-        r => r.status === 'falta_injustificada' || r.status === 'falta_justificada' || r.status === 'atestado_medico'
-      );
-      computedTotalAbsences = absenceRecs.length;
-
-      let cons = 0;
-      for (const r of freqHistory) {
-        if (r.status === 'falta_injustificada' || r.status === 'falta_justificada' || r.status === 'atestado_medico') {
-          cons++;
-        } else if (r.status === 'presente' || (r.status as any) === 'atraso') {
-          break;
-        }
-      }
-      computedConsecutive = cons;
-      const totalDays = stObj?.totalSchoolDays || 46;
-      computedRate = Math.max(0, Math.min(100, Math.round(((totalDays - computedTotalAbsences) / totalDays) * 100)));
-    }
-
-    const synchronizedStudent = stObj ? {
-      ...stObj,
-      totalAbsences: computedTotalAbsences,
-      consecutiveAbsences: computedConsecutive,
-      attendanceRate: computedRate,
-    } : undefined;
-
-    setDossieAluno({
-      ...aluno,
-      ocorrencias: ordenarOcorrenciasPorMaisRecentes(aluno.ocorrencias),
-      estudanteObj: synchronizedStudent,
-      historicoFrequencia: freqHistory,
-    });
-  };
 
   // Abrir Modal de Disparo de WhatsApp para os Pais (Exclusivo Gestão)
   const abrirWhatsAppOcorrencia = (reg: OcorrenciaRecord) => {
@@ -1525,6 +2024,13 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
 
   // --- FORMATAÇÃO INTELIGENTE DE DESCRIÇÃO COM GEMINI ---
   const handleFormatarDescricaoIA = async () => {
+    if (!isAiEnabledForSchool(storageService.getActiveSchool())) {
+      setMensagem({
+        texto: 'ℹ️ Recursos de IA não estão habilitados no plano atual desta escola (modo 100% local).',
+        tipo: 'erro',
+      });
+      return;
+    }
     const textoRelato = (form.descricao || '').trim();
     if (!textoRelato) {
       setMensagem({
@@ -1578,6 +2084,13 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
   // --- FORMATAÇÃO INTELIGENTE DA MENSAGEM WHATSAPP COM GEMINI ---
   const handleFormatarWhatsAppIA = async () => {
     if (!modalWhatsApp) return;
+    if (!isAiEnabledForSchool(storageService.getActiveSchool())) {
+      setMensagem({
+        texto: 'ℹ️ Recursos de IA não estão habilitados no plano atual desta escola (modo 100% local).',
+        tipo: 'erro',
+      });
+      return;
+    }
     setFormatandoWhatsAppIA(true);
     try {
       const activeSchoolName = storageService.getActiveSchool()?.name || 'Unidade Escolar';
@@ -1652,7 +2165,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
       };
 
       setBancoDeDados(novoDb);
-      localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
+      salvarCacheOcorrencias(novoDb);
 
       await salvarConfigOcorrenciasSeguro({
         ocorrencias: novasOcorrencias,
@@ -1695,7 +2208,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
       };
 
       setBancoDeDados(novoDb);
-      localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
+      salvarCacheOcorrencias(novoDb);
 
       await salvarConfigOcorrenciasSeguro({
         ocorrencias: novasOcorrencias,
@@ -1733,7 +2246,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
       };
 
       setBancoDeDados(novoDb);
-      localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
+      salvarCacheOcorrencias(novoDb);
 
       await salvarConfigOcorrenciasSeguro({
         ocorrencias: novasOcorrencias,
@@ -1765,7 +2278,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
 
       setBancoDeDados(novoDb);
       setGradeHorarios(novaGrade);
-      localStorage.setItem('CACHE_OCORRENCIAS_APP', JSON.stringify(novoDb));
+      salvarCacheOcorrencias(novoDb);
 
       await salvarConfigOcorrenciasSeguro({
         gradeHorarios: novaGrade,
@@ -1819,10 +2332,11 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
     setGradeHorarios(novaGrade);
   };
 
+  const [confirmandoRestaurarGrade, setConfirmandoRestaurarGrade] = useState(false);
+
   const handleRestaurarGradePadrao = () => {
-    if (window.confirm('Deseja restaurar a grade de horários para a tabela oficial padrão da SEDUC / PEI?')) {
-      handleSalvarGradeHorarios(GRADE_HORARIOS_PADRAO);
-    }
+    setConfirmandoRestaurarGrade(false);
+    handleSalvarGradeHorarios(GRADE_HORARIOS_PADRAO);
   };
 
   // Card de Ocorrência Reutilizável
@@ -1842,6 +2356,13 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
     const concluido = tipoStatus === 'concluido' || isOcorrenciaConcluida(reg);
     const emAndamento = !concluido && (tipoStatus === 'em_andamento' || isOcorrenciaEmAndamento(reg));
     const ehResolvidoEmSala = resolvidoEmSala ?? verificarResolvidoEmSala(reg.auxilio);
+    const resolvedTutorName = resolveStudentForOcorrencia(reg.estudante, reg.tutor).tutorName;
+    const isMyTutoradoReg = Boolean(
+      resolvedTutorName && isStudentTutorMatch({ tutor: resolvedTutorName }, userName)
+    );
+    const linkedTutoria = tutoriaRegistros.filter(
+      t => t.ocorrenciaId === reg.id && canViewConfidentialTutoria(t, tutoriaViewerUser)
+    );
 
     return (
       <div
@@ -1912,6 +2433,35 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
             )
           )}
 
+          {linkedTutoria.length > 0 && (
+            <div className="mt-3 bg-purple-50/80 p-3 rounded-xl border border-purple-200/80 text-xs space-y-2">
+              <p className="font-bold text-purple-900 flex items-center gap-1.5">
+                <HeartHandshake className="w-3.5 h-3.5 text-purple-600" />
+                <span>Acolhimento / Mediação Conjunta (Tutoria):</span>
+              </p>
+              {linkedTutoria.map(tut => (
+                <div key={tut.id} className="bg-white/80 rounded-lg p-2 border border-purple-100 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-purple-800 font-semibold">
+                    <span>{formatDateBr(tut.data)}</span>
+                    <span>·</span>
+                    <span>Tutor(a): {tut.tutorName}</span>
+                    {tut.sigiloso && (
+                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px]">
+                        <Lock className="w-2.5 h-2.5" /> Sigiloso
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-slate-800 whitespace-pre-line">{tut.resumo}</p>
+                  {tut.combinados && (
+                    <p className="text-[11px] text-purple-900">
+                      <strong>Combinados:</strong> {tut.combinados}
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+
           {/* Auditoria de Data e Horário de Preenchimento pelo Professor (VISÍVEL SOMENTE PARA ADMINISTRADOR E GESTÃO/PAAC) */}
           {isGestao && (() => {
             const info = obterInfoPreenchimento(reg, gradeHorarios);
@@ -1956,6 +2506,25 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
         </div>
 
         <div className="flex flex-col sm:flex-row items-center sm:items-start gap-2 shrink-0">
+          {(isMyTutoradoReg || isGestao) && (
+            <button
+              type="button"
+              onClick={() =>
+                abrirModalAcolhimentoTutoria({
+                  reg,
+                  studentName: reg.estudante,
+                  className: reg.turma,
+                  fallbackTutor: resolvedTutorName || reg.tutor,
+                })
+              }
+              className="w-full sm:w-auto bg-purple-50 hover:bg-purple-100 text-purple-800 font-bold py-2 px-3 rounded-xl text-xs border border-purple-200 shadow-xs transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+              title="Registrar acolhimento ou mediação conjunta de Tutoria vinculado a esta ocorrência"
+            >
+              <HeartHandshake className="w-3.5 h-3.5 text-purple-600" />
+              <span>Acolhimento Tutoria</span>
+            </button>
+          )}
+
           {/* Envio via WhatsApp aos Responsáveis - Restrito para Perfil de Gestão */}
           {isGestao && (
             <button
@@ -1996,10 +2565,10 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
             >
               <span>
                 {concluido
-                  ? 'Ver / Atualizar Parecer'
+                  ? 'Ver Parecer'
                   : emAndamento
-                  ? 'Atualizar Andamento / Concluir'
-                  : 'Registrar Mediação'}
+                  ? 'Atualizar Caso'
+                  : 'Mediar'}
               </span>
             </button>
           )}
@@ -2025,11 +2594,77 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
   const renderFormularioRegistro = () => {
     const modoMultiTurma = isHorarioMultiTurma(form.aula);
 
+    // Avalia reincidência no bimestre (>= 3 registros, ou 2 anteriores que completarão 3 com este registro)
+    const alertasReincidenciaForm = form.estudantes
+      .map(est => {
+        const rec = evaluateStudentBimesterRecurrence({
+          studentName: est.nome,
+          registros: bancoDeDados.registros,
+          calendar: schoolCalendar,
+          referenceDateRaw: form.data || todayIso,
+        });
+        const totalProjetado = rec.countInBimester + 1;
+        return {
+          ...est,
+          ...rec,
+          totalProjetado,
+          exibirAlerta: rec.countInBimester >= 3 || totalProjetado >= 3,
+        };
+      })
+      .filter(item => item.exibirAlerta);
+
+    const activeQuickChip =
+      QUICK_TYPIFICATION_CHIPS.find(c => c.id === activeQuickChipId) || null;
+
     return (
       <form
         onSubmit={handleSubmit}
         className="space-y-4 bg-white p-6 rounded-2xl shadow-xs border border-slate-200"
       >
+        {/* Alerta Automático de Reincidência no Cabeçalho do Formulário */}
+        {alertasReincidenciaForm.length > 0 && (
+          <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-300 space-y-2 text-xs">
+            {alertasReincidenciaForm.map(item => (
+              <div
+                key={`${item.nome}::${item.turma || ''}`}
+                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+              >
+                <div className="flex items-start gap-2 text-rose-950">
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-extrabold flex items-center gap-2 flex-wrap">
+                      <span>{item.nome}</span>
+                      <span className="px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
+                        Reincidência no Bimestre ({item.countInBimester >= 3 ? item.countInBimester : item.totalProjetado} registros)
+                      </span>
+                    </div>
+                    <p className="text-rose-900 mt-0.5">
+                      {item.countInBimester >= 3
+                        ? `Já acumula ${item.countInBimester} ocorrências no ${item.bimesterName}. Recomenda-se abertura de Mediação Familiar.`
+                        : `Já possui ${item.countInBimester} ocorrências no ${item.bimesterName} — este registro completará ${item.totalProjetado} ocorrências e disparará alerta de Mediação Familiar ao PAAC/Direção.`}
+                    </p>
+                  </div>
+                </div>
+                {isGestao && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      abrirModalFamilia({
+                        nome: item.nome,
+                        turma: item.turma || form.turma,
+                        tutor: item.tutor,
+                      })
+                    }
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-[11px] shrink-0 cursor-pointer whitespace-nowrap"
+                  >
+                    Abrir Mediação Familiar
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           <div>
             <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
@@ -2249,6 +2884,12 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                       const isChecked = form.estudantes.some(
                         e => e.nome === a.nome && (!e.turma || e.turma === a.turma)
                       );
+                      const recAluno = evaluateStudentBimesterRecurrence({
+                        studentName: a.nome,
+                        registros: bancoDeDados.registros,
+                        calendar: schoolCalendar,
+                        referenceDateRaw: form.data || todayIso,
+                      });
                       return (
                         <label
                           key={`${a.nome}::${a.turma}`}
@@ -2295,6 +2936,14 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                             >
                               {a.nome}
                             </span>
+                            {recAluno.isRecurrent && (
+                              <span
+                                className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-200 shrink-0"
+                                title={`Reincidência no ${recAluno.bimesterName}: ${recAluno.countInBimester} registros`}
+                              >
+                                Reincidência ({recAluno.countInBimester})
+                              </span>
+                            )}
                           </div>
                           <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-slate-100 text-slate-600 shrink-0">
                             {a.turma}
@@ -2329,9 +2978,43 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
         </div>
 
       <div>
-        <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-          Ocorrência Principal
-        </label>
+        <div className="flex items-center justify-between flex-wrap gap-1.5 mb-1.5">
+          <label className="block text-xs font-bold text-slate-700 uppercase">
+            Ocorrência Principal
+          </label>
+          <span className="text-[11px] text-slate-500">
+            Atalhos rápidos de tipificação (preenchimento offline):
+          </span>
+        </div>
+
+        {/* Chips / Etiquetas Rápidas de Tipificação Escolar */}
+        <div className="flex flex-wrap gap-1.5 mb-2">
+          {QUICK_TYPIFICATION_CHIPS.map(chip => {
+            const isActive = activeQuickChipId === chip.id;
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={() => {
+                  const matchedOcorrencia = matchCatalogOptionForChip(chip, bancoDeDados.ocorrencias);
+                  setActiveQuickChipId(prev => (prev === chip.id ? null : chip.id));
+                  setForm(prev => ({
+                    ...prev,
+                    ocorrencia: matchedOcorrencia,
+                  }));
+                }}
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                  isActive
+                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-2xs'
+                    : 'bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-800 border-slate-200 hover:border-indigo-300'
+                }`}
+              >
+                {chip.label}
+              </button>
+            );
+          })}
+        </div>
+
         <select
           name="ocorrencia"
           value={form.ocorrencia}
@@ -2340,12 +3023,49 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
           className="w-full p-2.5 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-hidden font-semibold text-slate-800"
         >
           <option value="">Selecione a infração principal...</option>
+          {form.ocorrencia && !bancoDeDados.ocorrencias.includes(form.ocorrencia) && (
+            <option value={form.ocorrencia}>{form.ocorrencia}</option>
+          )}
           {bancoDeDados.ocorrencias.map(o => (
             <option key={o} value={o}>
               {o}
             </option>
           ))}
         </select>
+
+        {/* Frases-Base Opcionais para o Chip Selecionado */}
+        {activeQuickChip && (
+          <div className="mt-2 p-2.5 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] font-bold text-indigo-900">
+              <span>Frases-base opcionais para "{activeQuickChip.label}" (clique para inserir no relato):</span>
+              <button
+                type="button"
+                onClick={() => setActiveQuickChipId(null)}
+                className="text-indigo-600 hover:text-indigo-900 cursor-pointer"
+                title="Fechar sugestões"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="space-y-1">
+              {activeQuickChip.basePhrases.map((phrase, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() =>
+                    setForm(prev => ({
+                      ...prev,
+                      descricao: appendSpokenOrTemplateText(prev.descricao, phrase),
+                    }))
+                  }
+                  className="w-full text-left text-[11px] p-2 rounded-lg bg-white hover:bg-indigo-100/70 border border-indigo-200/80 text-slate-700 transition-colors cursor-pointer"
+                >
+                  + {phrase}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       <div>
@@ -2369,42 +3089,117 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
       </div>
 
       <div>
-        <div className="flex items-center justify-between mb-1">
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
           <label className="block text-xs font-bold text-slate-700 uppercase">
             Descrição / Relato Detalhado <span className="text-rose-600 font-extrabold">* (Obrigatório)</span>
           </label>
-          <button
-            type="button"
-            onClick={handleFormatarDescricaoIA}
-            disabled={formatandoComIA}
-            className="inline-flex items-center gap-1.5 px-3 py-1 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white rounded-lg text-xs font-bold shadow-xs transition-all cursor-pointer disabled:opacity-50"
-            title="Ajusta o texto com IA do Gemini para uma linguagem formal, correta e clara para os responsáveis"
-          >
-            {formatandoComIA ? (
-              <>
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                <span>Formatando com IA...</span>
-              </>
-            ) : (
-              <>
-                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                <span>✨ Formatar com IA (Gemini)</span>
-              </>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Botão Nativo de Ditado por Voz (Web Speech API pt-BR) */}
+            <button
+              type="button"
+              disabled={isVoiceRequestingPermission}
+              onClick={() =>
+                toggleDictation('form_descricao', spoken =>
+                  setForm(prev => ({
+                    ...prev,
+                    descricao: appendSpokenOrTemplateText(prev.descricao, spoken),
+                  }))
+                )
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-bold border transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap ${
+                voiceActiveField === 'form_descricao'
+                  ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-600 shadow-xs'
+                  : 'bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300'
+              }`}
+              title={
+                isVoiceSupported
+                  ? 'Ditar relato por voz (pt-BR) direto pelo microfone do celular ou notebook'
+                  : 'Ditado por voz requer navegador compatível com Web Speech API (Chrome/Edge)'
+              }
+            >
+              {isVoiceRequestingPermission ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+                  <span>Autorizando microfone...</span>
+                </>
+              ) : voiceActiveField === 'form_descricao' ? (
+                <>
+                  <MicOff className="w-3.5 h-3.5" />
+                  <span>Parar Ditado</span>
+                </>
+              ) : (
+                <>
+                  <Mic className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Ditar Relato</span>
+                </>
+              )}
+            </button>
+
+            {isAiEnabledForSchool(storageService.getActiveSchool()) && (
+              <button
+                type="button"
+                onClick={handleFormatarDescricaoIA}
+                disabled={formatandoComIA}
+                className="inline-flex items-center gap-1.5 px-3 py-1 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white rounded-lg text-xs font-bold shadow-xs transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                title="Ajusta o texto com IA do Gemini para uma linguagem formal, correta e clara para os responsáveis"
+              >
+                {formatandoComIA ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Formatando com IA...</span>
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                    <span>✨ Formatar com IA (Gemini)</span>
+                  </>
+                )}
+              </button>
             )}
-          </button>
+          </div>
         </div>
+
+        {voiceActiveField === 'form_descricao' && (
+          <div className="mb-1.5 px-3 py-1.5 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-900 flex items-center justify-between gap-2">
+            <span className="font-semibold">
+              Microfone ativo (pt-BR) — fale o relato naturalmente{voiceInterimText ? `: "${voiceInterimText}"` : '...'}
+            </span>
+            <button
+              type="button"
+              onClick={stopDictation}
+              className="font-bold underline text-rose-700 cursor-pointer shrink-0"
+            >
+              Encerrar
+            </button>
+          </div>
+        )}
+
+        {voiceError && (
+          <div className="mb-1.5 px-3 py-2 rounded-lg bg-amber-50 border border-amber-300 text-[11px] text-amber-950 font-medium flex items-start justify-between gap-2">
+            <span>{voiceError}</span>
+            <button
+              type="button"
+              onClick={clearVoiceError}
+              className="text-amber-700 hover:text-amber-950 font-bold shrink-0 cursor-pointer"
+              aria-label="Fechar aviso do microfone"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         <textarea
           name="descricao"
           value={form.descricao}
           onChange={handleChange}
           required
           rows={3}
-          placeholder="Descreva o relato detalhado da ocorrência (obrigatório). Em seguida, você pode clicar em '✨ Formatar com IA' para revisar a gramática e o tom respeitoso..."
+          placeholder="Descreva ou dite o relato detalhado da ocorrência (obrigatório). Em seguida, se o Plano Premium estiver ativo, você pode clicar em '✨ Formatar com IA' para revisar a gramática e o tom respeitoso..."
           className="w-full p-2.5 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-hidden text-slate-800 font-medium bg-white"
         />
         <p className="text-[11px] text-slate-500 mt-1 flex items-center gap-1">
-          <Sparkles className="w-3 h-3 text-indigo-500" />
-          <span>A IA Gemini formata o relato de forma formal, clara e acessível para envio aos responsáveis via WhatsApp.</span>
+          <Mic className="w-3 h-3 text-indigo-500" />
+          <span>Use "Ditar Relato" (100% local) ou os chips rápidos acima para agilizar o preenchimento em sala.</span>
         </p>
       </div>
 
@@ -2420,533 +3215,6 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
     );
   };
 
-  // Painel Estratégico (Estatísticas Globais)
-  const renderEstatisticasGlobais = () => {
-    const registros = bancoDeDados.registros;
-    if (registros.length === 0) {
-      return (
-        <div className="text-center p-12 bg-white rounded-2xl shadow-xs border border-slate-200 text-slate-500">
-          <BookOpen className="w-10 h-10 mx-auto text-slate-300 mb-2" />
-          <p className="font-bold text-sm">Sem dados suficientes para gerar relatórios.</p>
-          <p className="text-xs text-slate-400 mt-1">
-            Lance a primeira ocorrência para alimentar os gráficos.
-          </p>
-        </div>
-      );
-    }
-
-    const autonomiaPorProf: Record<string, { resSala: number; encGestao: number; total: number }> =
-      {};
-    let encGestaoGeral = 0;
-    let resSalaGeral = 0;
-
-    registros.forEach(r => {
-      const prof = r.professor || 'Desconhecido';
-      if (!autonomiaPorProf[prof])
-        autonomiaPorProf[prof] = { resSala: 0, encGestao: 0, total: 0 };
-
-      if (verificarResolvidoEmSala(r.auxilio)) {
-        autonomiaPorProf[prof].resSala++;
-        resSalaGeral++;
-      } else {
-        autonomiaPorProf[prof].encGestao++;
-        encGestaoGeral++;
-      }
-      autonomiaPorProf[prof].total++;
-    });
-
-    const listaAutonomia = Object.entries(autonomiaPorProf).sort(
-      (a, b) => b[1].total - a[1].total
-    );
-
-    const totalAux = encGestaoGeral + resSalaGeral;
-    const pctSalaGeral = totalAux > 0 ? Math.round((resSalaGeral / totalAux) * 100) : 0;
-    const pctGestaoGeral = totalAux > 0 ? Math.round((encGestaoGeral / totalAux) * 100) : 0;
-
-    const contTurmas: Record<string, number> = {};
-    registros.forEach(r => {
-      if (r.turma) contTurmas[r.turma] = (contTurmas[r.turma] || 0) + 1;
-    });
-    const topTurmas = Object.entries(contTurmas)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 5);
-
-    const contAlunos: Record<string, number> = {};
-    registros.forEach(r => {
-      if (r.estudante) contAlunos[r.estudante] = (contAlunos[r.estudante] || 0) + 1;
-    });
-    const topAlunos = Object.entries(contAlunos)
-      .sort((a, b) => b[1] - a[1])
-      .filter(a => a[1] > 1)
-      .slice(0, 5);
-
-    const contAulas: Record<string, number> = {};
-    registros.forEach(r => {
-      if (r.aula) contAulas[r.aula] = (contAulas[r.aula] || 0) + 1;
-    });
-    const topAulas = Object.entries(contAulas).sort((a, b) => b[1] - a[1]);
-
-    const contOcorrencias: Record<string, number> = {};
-    const contMedidas: Record<string, number> = {};
-    registros.forEach(r => {
-      if (r.ocorrencia) contOcorrencias[r.ocorrencia] = (contOcorrencias[r.ocorrencia] || 0) + 1;
-      if (r.medida) contMedidas[r.medida] = (contMedidas[r.medida] || 0) + 1;
-    });
-    const topOcorrencias = Object.entries(contOcorrencias)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 7);
-    const topMedidas = Object.entries(contMedidas)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 7);
-
-    return (
-      <div className="space-y-6">
-        <div>
-          <h2 className="text-xl font-black text-slate-900">Painel Estratégico & Clima Escolar</h2>
-          <p className="text-xs text-slate-500 font-medium">
-            Diagnóstico consolidado com base em <strong>{registros.length}</strong> registro(s).
-          </p>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <div className="bg-white p-6 rounded-2xl shadow-xs border border-slate-200 flex flex-col justify-center items-center">
-            <p className="text-xs text-slate-500 font-bold uppercase tracking-wider">
-              Total de Ocorrências
-            </p>
-            <p className="text-4xl font-black text-indigo-600 mt-2">{registros.length}</p>
-
-            <div className="w-full mt-6 pt-5 border-t border-slate-100 text-center">
-              <h3 className="text-[11px] font-bold text-slate-700 uppercase mb-2">
-                Autonomia Geral da Equipe
-              </h3>
-              <div className="flex justify-between text-xs font-bold mb-1">
-                <span className="text-emerald-700">Resolvidos em Sala: {pctSalaGeral}%</span>
-                <span className="text-rose-600">Gestão: {pctGestaoGeral}%</span>
-              </div>
-              <div className="w-full bg-slate-100 rounded-full h-2.5 flex overflow-hidden">
-                <div
-                  className="bg-emerald-500 h-2.5 transition-all"
-                  style={{ width: `${pctSalaGeral}%` }}
-                />
-                <div
-                  className="bg-rose-500 h-2.5 transition-all"
-                  style={{ width: `${pctGestaoGeral}%` }}
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="bg-white p-6 rounded-2xl shadow-xs border border-slate-200 md:col-span-2">
-            <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
-              Autonomia Docente (Por Professor)
-            </h3>
-            <p className="text-xs text-slate-500 mb-3">
-              Proporção de casos resolvidos em sala (Verde) vs. Encaminhados à Gestão (Vermelho)
-            </p>
-
-            <div className="overflow-y-auto max-h-48 pr-2 space-y-3">
-              {listaAutonomia.map(([prof, stats]) => {
-                const pctS = Math.round((stats.resSala / stats.total) * 100);
-                const pctG = Math.round((stats.encGestao / stats.total) * 100);
-                return (
-                  <div key={prof}>
-                    <div className="flex justify-between text-xs font-bold mb-1">
-                      <span className="text-slate-800 truncate pr-2">
-                        {prof}{' '}
-                        <span className="font-normal text-slate-500">({stats.total} reg.)</span>
-                      </span>
-                      <span className="text-slate-500">
-                        <span className="text-emerald-700">{pctS}%</span> /{' '}
-                        <span className="text-rose-600">{pctG}%</span>
-                      </span>
-                    </div>
-                    <div className="w-full bg-slate-100 rounded-full h-2.5 flex overflow-hidden">
-                      {pctS > 0 && (
-                        <div
-                          className="bg-emerald-500 h-2.5 transition-all"
-                          style={{ width: `${pctS}%` }}
-                        />
-                      )}
-                      {pctG > 0 && (
-                        <div
-                          className="bg-rose-500 h-2.5 transition-all"
-                          style={{ width: `${pctG}%` }}
-                        />
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200">
-            <h3 className="text-sm font-bold text-slate-800 mb-3 flex items-center gap-2">
-              <Clock className="w-4 h-4 text-amber-500" />
-              <span>Mapa de Horários Quentes</span>
-            </h3>
-            {topAulas.map(([aula, qtd]) => {
-              const pct = Math.round((qtd / registros.length) * 100);
-              return (
-                <div key={aula} className="mb-2.5">
-                  <div className="flex justify-between text-xs font-semibold text-slate-700 mb-1">
-                    <span className="truncate pr-2">{aula}</span>
-                    <span className="font-bold text-amber-600">{qtd} reg.</span>
-                  </div>
-                  <div className="w-full bg-amber-50 rounded-full h-2 overflow-hidden">
-                    <div
-                      className="bg-amber-500 h-2 rounded-full"
-                      style={{ width: `${pct}%` }}
-                    />
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <div className="bg-white p-5 rounded-2xl shadow-xs border border-rose-200 border-t-4 border-t-rose-500">
-            <h3 className="text-sm font-bold text-rose-800 mb-3 flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 text-rose-600" />
-              <span>Alerta de Reincidência (Alunos)</span>
-            </h3>
-            {topAlunos.length === 0 ? (
-              <p className="text-xs text-slate-500 italic">
-                Nenhum estudante com mais de 1 ocorrência registrada.
-              </p>
-            ) : (
-              <ul className="space-y-2">
-                {topAlunos.map(([aluno, qtd], index) => (
-                  <li
-                    key={aluno}
-                    className="flex justify-between items-center p-2.5 bg-rose-50 rounded-xl border border-rose-100 text-xs"
-                  >
-                    <span className="font-bold text-rose-950 truncate">
-                      <span className="text-rose-400 mr-2">#{index + 1}</span>
-                      {aluno}
-                    </span>
-                    <span className="bg-rose-500 text-white text-[11px] font-black px-2.5 py-0.5 rounded-full">
-                      {qtd} registros
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200">
-            <h3 className="text-sm font-bold text-slate-800 mb-3">Principais Infrações</h3>
-            {topOcorrencias.map(([nome, qtd]) => (
-              <div
-                key={nome}
-                className="flex justify-between text-xs mb-2 border-b border-slate-100 pb-1"
-              >
-                <span className="truncate pr-2 text-slate-600">{nome}</span>
-                <span className="font-bold text-slate-900">{qtd}</span>
-              </div>
-            ))}
-          </div>
-
-          <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200">
-            <h3 className="text-sm font-bold text-slate-800 mb-3">Medidas Docentes Tomadas</h3>
-            {topMedidas.map(([nome, qtd]) => (
-              <div
-                key={nome}
-                className="flex justify-between text-xs mb-2 border-b border-slate-100 pb-1"
-              >
-                <span className="truncate pr-2 text-slate-600">{nome}</span>
-                <span className="font-bold text-indigo-600">{qtd}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-    );
-  };
-
-  // Consulta e Impressão de Dossiê
-  const renderConsultaImpressao = () => {
-    const busca = termoBusca.toLowerCase().trim();
-    const ocorrenciasPorAluno: Record<
-      string,
-      {
-        nome: string;
-        turma: string;
-        tutor: string;
-        ocorrencias: OcorrenciaRecord[];
-        tratativas: TratativaFamilia[];
-      }
-    > = {};
-
-    bancoDeDados.registros.forEach(r => {
-      if (
-        !busca ||
-        r.estudante.toLowerCase().includes(busca) ||
-        r.id.toLowerCase().includes(busca) ||
-        (r.turma && r.turma.toLowerCase().includes(busca))
-      ) {
-        if (!ocorrenciasPorAluno[r.estudante]) {
-          const tutorDoAluno =
-            bancoDeDados.estudantes.find(e => e.nome === r.estudante)?.tutor || 'Sem Tutor';
-          ocorrenciasPorAluno[r.estudante] = {
-            nome: r.estudante,
-            turma: r.turma,
-            tutor: tutorDoAluno,
-            ocorrencias: [],
-            tratativas: [],
-          };
-        }
-        ocorrenciasPorAluno[r.estudante].ocorrencias.push(r);
-      }
-    });
-
-    (bancoDeDados.tratativasFamilia || []).forEach(t => {
-      if (!busca || t.estudante.toLowerCase().includes(busca)) {
-        if (!ocorrenciasPorAluno[t.estudante]) {
-          const alunoDb = bancoDeDados.estudantes.find(e => e.nome === t.estudante);
-          ocorrenciasPorAluno[t.estudante] = {
-            nome: t.estudante,
-            turma: alunoDb ? alunoDb.turma : '',
-            tutor: alunoDb ? alunoDb.tutor : 'Sem Tutor',
-            ocorrencias: [],
-            tratativas: [],
-          };
-        }
-      }
-    });
-
-    const listaAlunos = Object.values(ocorrenciasPorAluno).sort((a, b) =>
-      a.nome.localeCompare(b.nome)
-    );
-    listaAlunos.forEach(alunoItem => {
-      // Ocorrências do aluno em ordem cronológica decrescente (mais recentes primeiro)
-      alunoItem.ocorrencias = ordenarOcorrenciasPorMaisRecentes(alunoItem.ocorrencias);
-      alunoItem.tratativas = (bancoDeDados.tratativasFamilia || [])
-        .filter(t => t.estudante.trim().toLowerCase() === alunoItem.nome.trim().toLowerCase())
-        .sort((a, b) => parseDataOcorrenciaToTimestamp(b.data) - parseDataOcorrenciaToTimestamp(a.data));
-    });
-
-    const listaExibicao = busca ? listaAlunos : listaAlunos.slice(0, 15);
-
-    return (
-      <div className="space-y-4">
-        <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200">
-          <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider mb-2 flex items-center gap-2">
-            <Search className="w-4 h-4 text-indigo-600" />
-            <span>Buscar Dossiê do Estudante</span>
-          </h3>
-          <input
-            type="text"
-            placeholder="Digite o nome do estudante, turma ou código da ocorrência..."
-            value={termoBusca}
-            onChange={e => setTermoBusca(e.target.value)}
-            className="w-full p-3 border border-indigo-200 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-hidden bg-indigo-50/30 text-xs font-medium"
-          />
-        </div>
-
-        {listaExibicao.length === 0 ? (
-          <div className="bg-white p-12 text-center rounded-2xl shadow-xs border border-slate-200 text-slate-500">
-            <Inbox className="w-10 h-10 mx-auto text-slate-300 mb-2" />
-            <p className="font-bold text-xs">
-              Nenhum estudante com ocorrências ou tratativas localizado.
-            </p>
-          </div>
-        ) : (
-          <div className="grid gap-4">
-            {listaExibicao.map(aluno => (
-              <div
-                key={aluno.nome}
-                className="bg-white rounded-2xl shadow-xs border border-slate-200 overflow-hidden"
-              >
-                <div className="bg-slate-50 p-4 border-b border-slate-200 flex justify-between items-center flex-wrap gap-3">
-                  <div>
-                    <h3 className="text-base font-extrabold text-slate-900">
-                      {aluno.nome}{' '}
-                      <span className="bg-indigo-100 text-indigo-800 text-xs px-2 py-0.5 rounded-md font-semibold">
-                        {aluno.turma}
-                      </span>
-                    </h3>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Total de <strong>{aluno.ocorrencias.length}</strong> ocorrência(s) e{' '}
-                      <strong>{aluno.tratativas.length}</strong> reunião(ões) com a família.
-                    </p>
-                  </div>
-                  <div className="flex gap-2 w-full sm:w-auto">
-                    <button
-                      type="button"
-                      onClick={() => setModalFamilia(aluno)}
-                      className="flex-1 sm:flex-none bg-amber-500 hover:bg-amber-600 text-white font-bold py-2 px-3.5 rounded-xl shadow-xs text-xs flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Users className="w-3.5 h-3.5" />
-                      <span>Reunião Família</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => abrirDossie(aluno)}
-                      className="flex-1 sm:flex-none bg-slate-900 hover:bg-slate-800 text-white font-bold py-2 px-3.5 rounded-xl shadow-xs text-xs flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Printer className="w-3.5 h-3.5" />
-                      <span>Dossiê PDF</span>
-                    </button>
-                  </div>
-                </div>
-
-                <div className="p-4 grid grid-cols-1 lg:grid-cols-2 gap-4">
-                  <div>
-                    <h4 className="font-bold text-xs text-slate-700 border-b border-slate-200 pb-2 mb-2">
-                      Histórico de Infrações ({aluno.ocorrencias.length}) — Mais Recentes Primeiro
-                    </h4>
-                    {aluno.ocorrencias.length === 0 ? (
-                      <p className="text-xs text-slate-400 italic">
-                        Sem ocorrências registradas para este estudante.
-                      </p>
-                    ) : (
-                      <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                        {aluno.ocorrencias.map(o => (
-                          <div
-                            key={o.id}
-                            className="bg-slate-50 p-2.5 rounded-xl border border-slate-200 text-xs"
-                          >
-                            <div className="flex justify-between font-bold text-slate-600 mb-1">
-                              <span>
-                                📅 {formatarDataBR(o.data)} ({o.aula})
-                              </span>
-                              <span
-                                className={
-                                  o.status === 'Resolvido' ? 'text-emerald-700' : 'text-amber-600'
-                                }
-                              >
-                                {o.status}
-                              </span>
-                            </div>
-                            <p className="text-slate-900 font-semibold">{o.ocorrencia}</p>
-                            <p className="text-slate-500 text-[11px] mt-0.5">
-                              Ação: {o.medida} (Prof: {o.professor})
-                            </p>
-                            {o.descricao && (
-                              <p className="text-[11px] text-slate-600 mt-1.5 bg-white p-2 rounded-lg italic border border-slate-200">
-                                "{o.descricao}"
-                              </p>
-                            )}
-                            {o.mediacao && (
-                              <div className="mt-1.5 bg-indigo-50 p-2 rounded-lg border border-indigo-100 text-[11px]">
-                                <p className="font-bold text-indigo-900">📋 Parecer Gestão:</p>
-                                <p className="text-indigo-950 whitespace-pre-line">{o.mediacao}</p>
-                              </div>
-                            )}
-
-                            {/* Auditoria de Preenchimento (VISÍVEL SOMENTE PARA ADMINISTRADOR E GESTÃO/PAAC) */}
-                            {isGestao && (() => {
-                              const info = obterInfoPreenchimento(o, gradeHorarios);
-                              return (
-                                <div className="mt-1.5 p-2 bg-slate-100/90 rounded-lg border border-slate-200 text-[10px] space-y-1">
-                                  <div className="flex items-center justify-between gap-1 flex-wrap">
-                                    <span className="text-slate-600 font-medium">
-                                      🕒 Preenchido pelo prof: <strong className="text-slate-900 font-mono">{info.dataHoraFormatada}</strong>
-                                    </span>
-                                    <span className={`font-bold px-1.5 py-0.5 rounded text-[9px] ${
-                                      info.tempoDecorridoOuTipo === 'no_ato'
-                                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
-                                        : info.tempoDecorridoOuTipo === 'posterior'
-                                        ? (info.diasDiferenca && info.diasDiferenca > 1)
-                                          ? 'bg-rose-100 text-rose-800 border border-rose-200'
-                                          : 'bg-amber-100 text-amber-800 border border-amber-200'
-                                        : 'bg-slate-200 text-slate-700'
-                                    }`}>
-                                      {info.tagBadge}
-                                    </span>
-                                  </div>
-                                  {info.detalheAuditoria && (
-                                    <p className="text-[10px] text-slate-500 font-mono">
-                                      {info.detalheAuditoria}
-                                    </p>
-                                  )}
-                                </div>
-                              );
-                            })()}
-
-                            {(isGestao || isAdmin) && (
-                              <div className="mt-2 pt-1.5 border-t border-slate-200 flex justify-end items-center gap-2 flex-wrap">
-                                {isGestao && (
-                                  <>
-                                    <button
-                                      type="button"
-                                      onClick={() => abrirWhatsAppOcorrencia(o)}
-                                      className="text-[11px] font-bold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1 rounded-lg border border-emerald-200 flex items-center gap-1 cursor-pointer transition-colors"
-                                      title="Enviar este registro via WhatsApp aos responsáveis"
-                                    >
-                                      <Phone className="w-3 h-3 text-emerald-600" />
-                                      <span>WhatsApp Responsáveis</span>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => abrirMediacao(o)}
-                                      className="text-[11px] font-bold text-amber-700 hover:text-amber-800 bg-amber-50 hover:bg-amber-100 px-2.5 py-1 rounded-lg border border-amber-200 flex items-center gap-1 cursor-pointer transition-colors"
-                                      title="Mediar ou atualizar parecer desta ocorrência"
-                                    >
-                                      <Shield className="w-3 h-3 text-amber-600" />
-                                      <span>{o.mediacao ? 'Editar Mediação' : 'Mediar'}</span>
-                                    </button>
-                                  </>
-                                )}
-                                {isAdmin && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setOcorrenciaParaExcluir(o)}
-                                    className="text-[11px] font-bold text-rose-700 hover:text-rose-800 bg-rose-50 hover:bg-rose-100 px-2 py-1 rounded-lg border border-rose-200 flex items-center gap-1 cursor-pointer transition-colors"
-                                    title="Excluir ocorrência (Exclusivo Administrador)"
-                                  >
-                                    <Trash2 className="w-3 h-3 text-rose-600" />
-                                    <span>Excluir</span>
-                                  </button>
-                                )}
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  <div>
-                    <h4 className="font-bold text-xs text-indigo-900 border-b border-indigo-200 pb-2 mb-2">
-                      Tratativas com a Família ({aluno.tratativas.length})
-                    </h4>
-                    {aluno.tratativas.length === 0 ? (
-                      <div className="bg-indigo-50/50 p-4 rounded-xl text-center border border-indigo-100">
-                        <p className="text-xs text-indigo-700 italic">
-                          Nenhum registro oficial de reunião com a família até o momento.
-                        </p>
-                      </div>
-                    ) : (
-                      <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                        {aluno.tratativas.map((t, idx) => (
-                          <div
-                            key={t.id || idx}
-                            className="bg-white p-2.5 rounded-xl border-l-4 border-indigo-500 shadow-2xs border-slate-200 border text-xs"
-                          >
-                            <p className="font-bold text-indigo-900 mb-0.5">
-                              {t.data} — Mediador: {t.mediador}
-                            </p>
-                            <p className="text-slate-700 whitespace-pre-line leading-relaxed">
-                              {t.tratativa}
-                            </p>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-    );
-  };
 
   // Meus Registros: Ocorrências lançadas pelo usuário atual que AINDA NÃO POSSUEM MEDIAÇÃO da gestão
   // SOMENTE AQUI É PERMITIDO EDITAR A OCORRÊNCIA!
@@ -3054,82 +3322,6 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
     );
   };
 
-  // Meus Tutorados (Ocorrências mais recentes em primeiro lugar)
-  const renderMeusTutorados = () => {
-    const meus = bancoDeDados.estudantes
-      .filter(e => e.tutor.toLowerCase() === userName.toLowerCase())
-      .sort((a, b) => a.nome.localeCompare(b.nome));
-
-    if (meus.length === 0) {
-      return (
-        <div className="bg-white p-8 text-center rounded-2xl shadow-xs border border-slate-200 text-slate-500 text-xs">
-          <p className="font-bold">Você não possui estudantes vinculados à sua tutoria na base.</p>
-        </div>
-      );
-    }
-
-    return (
-      <div className="space-y-4">
-        <h2 className="text-base font-bold text-slate-900">
-          Acompanhamento de Tutorados ({meus.length})
-        </h2>
-        <div className="grid gap-3">
-          {meus.map(aluno => {
-            const ocorrenciasDoAluno = ordenarOcorrenciasPorMaisRecentes(
-              bancoDeDados.registros.filter(r => r.estudante.trim().toLowerCase() === aluno.nome.trim().toLowerCase())
-            );
-            const qtd = ocorrenciasDoAluno.length;
-            const isExpandido = tutoradosExpandidos[aluno.nome];
-
-            return (
-              <div
-                key={aluno.nome}
-                className="bg-white rounded-2xl shadow-xs border border-slate-200 overflow-hidden"
-              >
-                <div className="p-4 flex justify-between items-center gap-3">
-                  <div>
-                    <h3 className="font-extrabold text-slate-900 text-sm">
-                      {aluno.nome}{' '}
-                      <span className="text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded text-xs">
-                        {aluno.turma}
-                      </span>
-                    </h3>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      {qtd} ocorrência(s) registrada(s)
-                    </p>
-                  </div>
-
-                  {qtd > 0 && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setTutoradosExpandidos(p => ({ ...p, [aluno.nome]: !p[aluno.nome] }))
-                      }
-                      className="px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 cursor-pointer"
-                    >
-                      {isExpandido ? 'Ocultar' : 'Ver Histórico'}
-                    </button>
-                  )}
-                </div>
-
-                {isExpandido && qtd > 0 && (
-                  <div className="bg-slate-50 p-4 border-t border-slate-200 space-y-2">
-                    {ocorrenciasDoAluno.map(reg => (
-                      <OcorrenciaCard
-                        key={reg.id}
-                        reg={reg}
-                        resolvidoEmSala={verificarResolvidoEmSala(reg.auxilio)}
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-      </div>
-    );
-  };
 
   // Painel de Gestão do Administrador (Ocorrências Principais e Medidas Pedagógicas)
   const renderPainelAdminConfig = () => {
@@ -3412,15 +3604,36 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                     Grade Atual de Horários ({gradeHorarios.length} períodos)
                   </h3>
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={salvandoHorarios}
-                      onClick={handleRestaurarGradePadrao}
-                      className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-all cursor-pointer"
-                      title="Restaura os horários oficiais para a grade padrão SEDUC/PEI"
-                    >
-                      🔄 Restaurar Padrão SEDUC
-                    </button>
+                    {confirmandoRestaurarGrade ? (
+                      <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-50 border border-amber-200 text-xs">
+                        <span className="font-semibold text-amber-900">Restaurar padrão SEDUC?</span>
+                        <button
+                          type="button"
+                          disabled={salvandoHorarios}
+                          onClick={handleRestaurarGradePadrao}
+                          className="px-2 py-0.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer"
+                        >
+                          Confirmar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmandoRestaurarGrade(false)}
+                          className="px-2 py-0.5 rounded-lg bg-white border border-slate-200 text-slate-600 hover:bg-slate-50 font-semibold cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={salvandoHorarios}
+                        onClick={() => setConfirmandoRestaurarGrade(true)}
+                        className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-xl transition-all cursor-pointer"
+                        title="Restaura os horários oficiais para a grade padrão SEDUC/PEI"
+                      >
+                        Restaurar Padrão SEDUC
+                      </button>
+                    )}
                     <button
                       type="button"
                       disabled={salvandoHorarios}
@@ -3755,8 +3968,11 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
     );
   }, [bancoDeDados.registros, userName]);
 
+  const isHubOcorrencias = (isGestao ? abaGestao : abaProfessor) === 'hub';
+
   // Listas filtradas pela barra de busca rápida
   const pendentesFiltrados = useMemo(() => {
+    if (isHubOcorrencias) return [];
     if (!buscaPendentes.trim()) return pendentes;
     const q = buscaPendentes.toLowerCase().trim();
     return pendentes.filter(
@@ -3767,9 +3983,10 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
         r.ocorrencia.toLowerCase().includes(q) ||
         (r.id && r.id.toLowerCase().includes(q))
     );
-  }, [pendentes, buscaPendentes]);
+  }, [isHubOcorrencias, pendentes, buscaPendentes]);
 
   const emAndamentoFiltrados = useMemo(() => {
+    if (isHubOcorrencias) return [];
     if (!buscaEmAndamento.trim()) return emAndamento;
     const q = buscaEmAndamento.toLowerCase().trim();
     return emAndamento.filter(
@@ -3782,9 +3999,10 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
         (r.mediacao && r.mediacao.toLowerCase().includes(q)) ||
         (r.id && r.id.toLowerCase().includes(q))
     );
-  }, [emAndamento, buscaEmAndamento]);
+  }, [isHubOcorrencias, emAndamento, buscaEmAndamento]);
 
   const concluidosFiltrados = useMemo(() => {
+    if (isHubOcorrencias) return [];
     let base = concluidos;
     if (filtroConcluidos === 'gestao') {
       base = concluidosGestao;
@@ -3802,9 +4020,10 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
         r.ocorrencia.toLowerCase().includes(q) ||
         (r.id && r.id.toLowerCase().includes(q))
     );
-  }, [concluidos, concluidosGestao, resolvidosEmSala, filtroConcluidos, buscaConcluidos]);
+  }, [isHubOcorrencias, concluidos, concluidosGestao, resolvidosEmSala, filtroConcluidos, buscaConcluidos]);
 
   const salaFiltrados = useMemo(() => {
+    if (isHubOcorrencias) return [];
     if (!buscaSala.trim()) return resolvidosEmSala;
     const q = buscaSala.toLowerCase().trim();
     return resolvidosEmSala.filter(
@@ -3815,32 +4034,129 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
         r.ocorrencia.toLowerCase().includes(q) ||
         (r.id && r.id.toLowerCase().includes(q))
     );
-  }, [resolvidosEmSala, buscaSala]);
+  }, [isHubOcorrencias, resolvidosEmSala, buscaSala]);
 
   return (
     <div className="space-y-6">
-      {/* Top Banner do Módulo */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-3">
-          <div className="w-12 h-12 rounded-2xl bg-indigo-600 text-white flex items-center justify-center shadow-xs">
-            <AlertOctagon className="w-6 h-6" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-xl font-black text-slate-900 tracking-tight">
-                Gestão de Ocorrências & Mediação Disciplinar
-              </h1>
-              <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 uppercase">
-                {isAdmin ? 'Painel Administrador (Master)' : isGestao ? 'Painel de Gestão' : 'Portal do Professor'}
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 font-medium">
-              Base Unificada do Sistema • Usuário ativo:{' '}
-              <strong className="text-slate-800">{userName}</strong>
-            </p>
-          </div>
-        </div>
-      </div>
+      {/* Cabeçalho e Submenus Padronizados do Módulo */}
+      <ModuleHeaderShell
+        icon={<AlertOctagon className="w-5 h-5" />}
+        title="Ocorrências"
+        helpTitle="Ocorrências & Mediação"
+        helpContent={
+          isGestao
+            ? 'Gerencie ocorrências registradas pelos professores, acompanhe atendimentos em andamento, registre pareceres de mediação e acompanhe devolutivas. Dossiês e indicadores consolidados ficam na Central de Relatórios.'
+            : 'Registre novas ocorrências disciplinares ou pedagógicas, edite seus registros ainda sem parecer da gestão e consulte devolutivas. O histórico dos seus tutorados está disponível em Tutoria PEI.'
+        }
+        tabs={
+          isGestao
+            ? ([
+                {
+                  id: 'pendentes',
+                  label: 'Pendentes',
+                  description:
+                    'Novas ocorrências encaminhadas pelos professores aguardando primeiro atendimento da gestão.',
+                  tone: 'amber',
+                  icon: <AlertTriangle className="w-5 h-5" />,
+                  badge: pendentes.length,
+                  badgeTone: pendentes.length > 0 ? 'warning' : 'neutral',
+                },
+                {
+                  id: 'em_andamento',
+                  label: 'Em Andamento',
+                  description:
+                    'Casos com mediação iniciada, acompanhamento contínuo e tratativas com responsáveis.',
+                  tone: 'blue',
+                  icon: <Clock className="w-5 h-5" />,
+                  badge: emAndamento.length,
+                },
+                {
+                  id: 'concluidos',
+                  label: 'Concluídos',
+                  description:
+                    'Histórico de ocorrências finalizadas com parecer da gestão ou resolvidas em sala.',
+                  tone: 'emerald',
+                  icon: <CheckCircle2 className="w-5 h-5" />,
+                  badge: concluidos.length,
+                  badgeTone: 'success',
+                },
+                {
+                  id: 'sala',
+                  label: 'Em Sala',
+                  description:
+                    'Registros solucionados diretamente pelo docente em sala de aula sem pedido de mediação.',
+                  tone: 'teal',
+                  icon: <BookOpen className="w-5 h-5" />,
+                  badge: resolvidosEmSala.length,
+                },
+                {
+                  id: 'registrar',
+                  label: 'Novo Registro',
+                  description:
+                    'Registre uma nova ocorrência disciplinar ou pedagógica com apoio de formatação inteligente.',
+                  tone: 'rose',
+                  icon: <PlusCircle className="w-5 h-5" />,
+                },
+                {
+                  id: 'meus_registros',
+                  label: 'Meus Registros',
+                  description:
+                    'Acompanhe ou edite as ocorrências que você lançou e ainda aguardam mediação.',
+                  tone: 'slate',
+                  icon: <FileText className="w-5 h-5" />,
+                  badge: meusRegistrosSemMediacao.length,
+                },
+                {
+                  id: 'devolutivas',
+                  label: 'Devolutivas',
+                  description:
+                    'Consulte pareceres e medidas registradas pela gestão sobre os seus encaminhamentos.',
+                  tone: 'emerald',
+                  icon: <Inbox className="w-5 h-5" />,
+                  badge: minhasDevolutivasComMediacao.length,
+                  badgeTone: minhasDevolutivasComMediacao.length > 0 ? 'success' : 'neutral',
+                },
+              ] as ModuleTabItem[])
+            : ([
+                {
+                  id: 'registrar',
+                  label: 'Novo Registro',
+                  description:
+                    'Registrar nova ocorrência disciplinar ou pedagógica com relato detalhado e encaminhamento.',
+                  tone: 'amber',
+                  icon: <PlusCircle className="w-5 h-5" />,
+                },
+                {
+                  id: 'meus_registros',
+                  label: 'Meus Registros',
+                  description:
+                    'Consultar ou editar ocorrências registradas por você que ainda aguardam parecer da gestão.',
+                  tone: 'indigo',
+                  icon: <FileText className="w-5 h-5" />,
+                  badge: meusRegistrosSemMediacao.length,
+                },
+                {
+                  id: 'devolutivas',
+                  label: 'Devolutivas',
+                  description:
+                    'Visualizar o retorno e as medidas de mediação aplicadas pela equipe gestora.',
+                  actionLabel: 'Abrir Devolutivas',
+                  tone: 'emerald',
+                  icon: <Inbox className="w-5 h-5" />,
+                  badge: minhasDevolutivasComMediacao.length,
+                  badgeTone: minhasDevolutivasComMediacao.length > 0 ? 'success' : 'neutral',
+                },
+              ] as ModuleTabItem[])
+        }
+        activeTabId={isGestao ? abaGestao : abaProfessor}
+        onSelectTab={id => {
+          if (isGestao) {
+            setAbaGestao(id as typeof abaGestao);
+          } else {
+            setAbaProfessor(id as typeof abaProfessor);
+          }
+        }}
+      />
 
       {/* Toast de Mensagem */}
       {mensagem.texto && (
@@ -3869,235 +4185,6 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
         </div>
       )}
 
-      {/* Abas de Navegação */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-1.5 shadow-2xs flex overflow-x-auto no-scrollbar gap-1">
-        {isGestao ? (
-          <>
-            {/* Aba 1: Pendentes */}
-            <button
-              type="button"
-              onClick={() => setAbaGestao('pendentes')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                abaGestao === 'pendentes'
-                  ? 'bg-indigo-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <span>🚨 Pendentes</span>
-              <span
-                className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                  abaGestao === 'pendentes' ? 'bg-white/20 text-white' : 'bg-amber-100 text-amber-800'
-                }`}
-              >
-                {pendentes.length}
-              </span>
-            </button>
-
-            {/* Aba 2: Em Andamento */}
-            <button
-              type="button"
-              onClick={() => setAbaGestao('em_andamento')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                abaGestao === 'em_andamento'
-                  ? 'bg-blue-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <span>⏳ Em Andamento</span>
-              <span
-                className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                  abaGestao === 'em_andamento' ? 'bg-white/20 text-white' : 'bg-blue-100 text-blue-800'
-                }`}
-              >
-                {emAndamento.length}
-              </span>
-            </button>
-
-            {/* Aba 3: Concluídos */}
-            <button
-              type="button"
-              onClick={() => setAbaGestao('concluidos')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                abaGestao === 'concluidos'
-                  ? 'bg-emerald-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <span>✅ Concluídos</span>
-              <span
-                className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                  abaGestao === 'concluidos' ? 'bg-white/20 text-white' : 'bg-emerald-100 text-emerald-800'
-                }`}
-              >
-                {concluidos.length}
-              </span>
-            </button>
-
-            {/* Aba 4: Resolvidos em Sala */}
-            <button
-              type="button"
-              onClick={() => setAbaGestao('sala')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                abaGestao === 'sala'
-                  ? 'bg-indigo-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <span>📂 Resolvidos em Sala</span>
-              <span
-                className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                  abaGestao === 'sala' ? 'bg-white/20 text-white' : 'bg-slate-100 text-slate-700'
-                }`}
-              >
-                {resolvidosEmSala.length}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setAbaGestao('consulta')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-                abaGestao === 'consulta'
-                  ? 'bg-indigo-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              🔍 Consulta & Dossiê
-            </button>
-            <button
-              type="button"
-              onClick={() => setAbaGestao('estatisticas')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-                abaGestao === 'estatisticas'
-                  ? 'bg-indigo-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              📊 Painel Estratégico
-            </button>
-            <button
-              type="button"
-              onClick={() => setAbaGestao('registrar')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-                abaGestao === 'registrar'
-                  ? 'bg-indigo-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              📝 Novo Registro
-            </button>
-            <button
-              type="button"
-              onClick={() => setAbaGestao('meus_registros')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                abaGestao === 'meus_registros'
-                  ? 'bg-indigo-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <span>📋 Meus Registros</span>
-              <span
-                className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                  abaGestao === 'meus_registros' ? 'bg-white/20 text-white' : 'bg-indigo-100 text-indigo-800'
-                }`}
-              >
-                {meusRegistrosSemMediacao.length}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setAbaGestao('devolutivas')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                abaGestao === 'devolutivas'
-                  ? 'bg-emerald-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <span>📬 Minhas Devolutivas</span>
-              <span
-                className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                  abaGestao === 'devolutivas' ? 'bg-white/20 text-white' : 'bg-emerald-100 text-emerald-800'
-                }`}
-              >
-                {minhasDevolutivasComMediacao.length}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setAbaGestao('tutorados')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-                abaGestao === 'tutorados'
-                  ? 'bg-indigo-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              👨‍🎓 Meus Tutorados
-            </button>
-          </>
-        ) : (
-          <>
-            <button
-              type="button"
-              onClick={() => setAbaProfessor('registrar')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-                abaProfessor === 'registrar'
-                  ? 'bg-indigo-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              📝 Novo Registro
-            </button>
-            <button
-              type="button"
-              onClick={() => setAbaProfessor('meus_registros')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                abaProfessor === 'meus_registros'
-                  ? 'bg-indigo-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <span>📋 Meus Registros</span>
-              <span
-                className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                  abaProfessor === 'meus_registros' ? 'bg-white/20 text-white' : 'bg-indigo-100 text-indigo-800'
-                }`}
-              >
-                {meusRegistrosSemMediacao.length}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setAbaProfessor('devolutivas')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
-                abaProfessor === 'devolutivas'
-                  ? 'bg-emerald-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <span>📬 Minhas Devolutivas</span>
-              <span
-                className={`text-[10px] px-1.5 py-0.2 rounded-full font-bold ${
-                  abaProfessor === 'devolutivas' ? 'bg-white/20 text-white' : 'bg-emerald-100 text-emerald-800'
-                }`}
-              >
-                {minhasDevolutivasComMediacao.length}
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setAbaProfessor('tutorados')}
-              className={`px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-                abaProfessor === 'tutorados'
-                  ? 'bg-indigo-600 text-white shadow-2xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              👨‍🎓 Meus Tutorados
-            </button>
-          </>
-        )}
-      </div>
-
       {/* Conteúdo da Aba */}
       <div>
         {isGestao ? (
@@ -4105,17 +4192,18 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
             {/* ABA 1: PENDENTES (Novas ocorrências com solicitação de suporte) */}
             {abaGestao === 'pendentes' && (
               <div className="space-y-4">
-                <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
-                      <span>🚨 Ocorrências com Solicitação de Suporte</span>
-                      <span className="bg-amber-100 text-amber-900 text-xs px-2.5 py-0.5 rounded-full font-mono font-bold">
-                        {pendentes.length} pendente(s)
-                      </span>
+                <div className="bg-white p-4 rounded-2xl shadow-xs border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-base font-bold text-slate-900">
+                      Pendentes
                     </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Novas ocorrências abertas pelos docentes solicitando intervenção ou convocação da família.
-                    </p>
+                    <InfoTooltip
+                      title="Ocorrências Pendentes"
+                      content="Novas ocorrências abertas pelos docentes solicitando intervenção da gestão escolar ou convocação da família."
+                    />
+                    <span className="bg-amber-100 text-amber-900 text-xs px-2 py-0.5 rounded-md font-mono font-bold tabular-nums">
+                      {pendentes.length}
+                    </span>
                   </div>
 
                   <div className="w-full sm:w-72">
@@ -4123,25 +4211,26 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                       type="text"
                       value={buscaPendentes}
                       onChange={e => setBuscaPendentes(e.target.value)}
-                      placeholder="Filtrar por estudante, turma ou professor..."
+                      placeholder="Buscar estudante, turma ou professor..."
                       className="w-full p-2.5 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-hidden bg-slate-50"
                     />
                   </div>
                 </div>
 
                 {pendentesFiltrados.length === 0 ? (
-                  <div className="bg-white p-12 text-center rounded-2xl shadow-xs border border-slate-200 text-slate-500">
-                    <CheckCircle2 className="w-10 h-10 mx-auto text-emerald-500 mb-2" />
+                  <div className="bg-white p-12 text-center rounded-2xl shadow-xs border border-slate-200 text-slate-500 space-y-3">
+                    <CheckCircle2 className="w-10 h-10 mx-auto text-emerald-500" />
                     <p className="font-bold text-sm text-slate-800">
-                      {buscaPendentes
-                        ? 'Nenhuma ocorrência pendente corresponde à busca.'
-                        : 'Nenhuma ocorrência pendente de suporte no momento!'}
+                      {buscaPendentes ? 'Nenhuma ocorrência encontrada.' : 'Nenhuma ocorrência pendente.'}
                     </p>
-                    <p className="text-xs text-slate-400 mt-1">
-                      {buscaPendentes
-                        ? 'Tente buscar por outro termo ou limpe o campo.'
-                        : 'Todos os pedidos de auxílio foram atendidos ou alocados.'}
-                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setAbaGestao('registrar')}
+                      className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+                    >
+                      <PlusCircle className="w-3.5 h-3.5" />
+                      <span>Novo Registro</span>
+                    </button>
                   </div>
                 ) : (
                   <div className="grid gap-3">
@@ -4162,17 +4251,12 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
             {/* ABA 2: EM ANDAMENTO (Registros iniciados pela gestão sem conclusão) */}
             {abaGestao === 'em_andamento' && (
               <div className="space-y-4">
-                <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
-                      <span>⏳ Ocorrências em Acompanhamento / Em Andamento</span>
-                      <span className="bg-blue-100 text-blue-900 text-xs px-2.5 py-0.5 rounded-full font-mono font-bold">
-                        {emAndamento.length} caso(s)
-                      </span>
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Casos com atendimento iniciado pela gestão escolar aguardando conclusão definitiva ou novas tratativas.
-                    </p>
+                <div className="bg-white p-4 rounded-2xl shadow-xs border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-base font-extrabold text-slate-900">Em Andamento</h2>
+                    <span className="bg-blue-100 text-blue-900 text-xs px-2 py-0.5 rounded-full font-mono font-bold">
+                      {emAndamento.length}
+                    </span>
                   </div>
 
                   <div className="w-full sm:w-72">
@@ -4180,7 +4264,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                       type="text"
                       value={buscaEmAndamento}
                       onChange={e => setBuscaEmAndamento(e.target.value)}
-                      placeholder="Filtrar por estudante, turma ou mediador..."
+                      placeholder="Buscar estudante, turma ou mediador..."
                       className="w-full p-2.5 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-hidden bg-slate-50"
                     />
                   </div>
@@ -4190,14 +4274,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                   <div className="bg-white p-12 text-center rounded-2xl shadow-xs border border-slate-200 text-slate-500">
                     <Clock className="w-10 h-10 mx-auto text-blue-500 mb-2" />
                     <p className="font-bold text-sm text-slate-800">
-                      {buscaEmAndamento
-                        ? 'Nenhum caso em andamento corresponde à busca.'
-                        : 'Nenhuma ocorrência em andamento no momento.'}
-                    </p>
-                    <p className="text-xs text-slate-400 mt-1">
-                      {buscaEmAndamento
-                        ? 'Tente buscar por outro termo.'
-                        : 'Quando a gestão mediar e marcar "Em Andamento", o caso será exibido aqui.'}
+                      Nenhuma ocorrência em andamento.
                     </p>
                   </div>
                 ) : (
@@ -4219,18 +4296,13 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
             {/* ABA 3: CONCLUÍDOS (Casos finalizados pela gestão ou resolvidos) */}
             {abaGestao === 'concluidos' && (
               <div className="space-y-4">
-                <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200 space-y-3">
+                <div className="bg-white p-4 rounded-2xl shadow-xs border border-slate-200 space-y-3">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div>
-                      <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
-                        <span>✅ Ocorrências Concluídas & Finalizadas</span>
-                        <span className="bg-emerald-100 text-emerald-900 text-xs px-2.5 py-0.5 rounded-full font-mono font-bold">
-                          {concluidos.length} concluído(s)
-                        </span>
-                      </h2>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        Histórico completo de ocorrências solucionadas pela equipe gestora ou resolvidas em sala de aula.
-                      </p>
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-base font-extrabold text-slate-900">Concluídos</h2>
+                      <span className="bg-emerald-100 text-emerald-900 text-xs px-2 py-0.5 rounded-full font-mono font-bold">
+                        {concluidos.length}
+                      </span>
                     </div>
 
                     <div className="w-full sm:w-72">
@@ -4238,7 +4310,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                         type="text"
                         value={buscaConcluidos}
                         onChange={e => setBuscaConcluidos(e.target.value)}
-                        placeholder="Filtrar concluídos..."
+                        placeholder="Buscar concluídos..."
                         className="w-full p-2.5 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-hidden bg-slate-50"
                       />
                     </div>
@@ -4255,7 +4327,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                           : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                       }`}
                     >
-                      Todos os Concluídos ({concluidos.length})
+                      Todos ({concluidos.length})
                     </button>
                     <button
                       type="button"
@@ -4266,7 +4338,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                           : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                       }`}
                     >
-                      Concluídos pela Gestão ({concluidosGestao.length})
+                      Gestão ({concluidosGestao.length})
                     </button>
                     <button
                       type="button"
@@ -4277,7 +4349,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                           : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
                       }`}
                     >
-                      Resolvidos em Sala ({resolvidosEmSala.length})
+                      Em Sala ({resolvidosEmSala.length})
                     </button>
                   </div>
                 </div>
@@ -4286,9 +4358,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                   <div className="bg-white p-12 text-center rounded-2xl shadow-xs border border-slate-200 text-slate-500">
                     <CheckCircle2 className="w-10 h-10 mx-auto text-emerald-500 mb-2" />
                     <p className="font-bold text-sm text-slate-800">
-                      {buscaConcluidos
-                        ? 'Nenhum registro concluído corresponde à busca.'
-                        : 'Nenhuma ocorrência concluída nesta categoria.'}
+                      Nenhuma ocorrência concluída.
                     </p>
                   </div>
                 ) : (
@@ -4310,17 +4380,12 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
             {/* ABA 4: RESOLVIDOS EM SALA */}
             {abaGestao === 'sala' && (
               <div className="space-y-4">
-                <div className="bg-white p-5 rounded-2xl shadow-xs border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
-                      <span>📂 Resolvidos em Sala de Aula</span>
-                      <span className="bg-slate-100 text-slate-800 text-xs px-2.5 py-0.5 rounded-full font-mono font-bold">
-                        {resolvidosEmSala.length} registro(s)
-                      </span>
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      Ocorrências administradas autonomamente pelos professores em sala sem solicitação de intervenção da gestão.
-                    </p>
+                <div className="bg-white p-4 rounded-2xl shadow-xs border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-base font-extrabold text-slate-900">Em Sala</h2>
+                    <span className="bg-slate-100 text-slate-800 text-xs px-2 py-0.5 rounded-full font-mono font-bold">
+                      {resolvidosEmSala.length}
+                    </span>
                   </div>
 
                   <div className="w-full sm:w-72">
@@ -4328,7 +4393,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                       type="text"
                       value={buscaSala}
                       onChange={e => setBuscaSala(e.target.value)}
-                      placeholder="Filtrar resolvidos em sala..."
+                      placeholder="Buscar registros em sala..."
                       className="w-full p-2.5 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-hidden bg-slate-50"
                     />
                   </div>
@@ -4336,7 +4401,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
 
                 {salaFiltrados.length === 0 ? (
                   <div className="bg-white p-8 text-center rounded-2xl shadow-xs border border-slate-200 text-slate-500 text-xs">
-                    Nenhum registro resolvido em sala localizado.
+                    Nenhum registro em sala.
                   </div>
                 ) : (
                   <div className="grid gap-3">
@@ -4354,12 +4419,9 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
               </div>
             )}
 
-            {abaGestao === 'consulta' && renderConsultaImpressao()}
-            {abaGestao === 'estatisticas' && renderEstatisticasGlobais()}
             {abaGestao === 'registrar' && renderFormularioRegistro()}
             {abaGestao === 'meus_registros' && renderMeusRegistros()}
             {abaGestao === 'devolutivas' && renderMinhasDevolutivas()}
-            {abaGestao === 'tutorados' && renderMeusTutorados()}
             {abaGestao === 'config_admin' && renderPainelAdminConfig()}
           </>
         ) : (
@@ -4367,7 +4429,6 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
             {abaProfessor === 'registrar' && renderFormularioRegistro()}
             {abaProfessor === 'meus_registros' && renderMeusRegistros()}
             {abaProfessor === 'devolutivas' && renderMinhasDevolutivas()}
-            {abaProfessor === 'tutorados' && renderMeusTutorados()}
           </>
         )}
       </div>
@@ -4535,25 +4596,102 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                   </p>
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                    Novo Parecer / Ação da Gestão
-                  </label>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs font-bold text-slate-700 uppercase">
+                      Novo Parecer / Relato de Mediação da Gestão
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        toggleDictation('modal_mediacao', spoken =>
+                          setFormMediacao(prev => ({
+                            ...prev,
+                            mediacao: appendSpokenOrTemplateText(prev.mediacao, spoken),
+                          }))
+                        )
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                        voiceActiveField === 'modal_mediacao'
+                          ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-600'
+                          : 'bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300'
+                      }`}
+                    >
+                      {voiceActiveField === 'modal_mediacao' ? (
+                        <>
+                          <MicOff className="w-3 h-3" />
+                          <span>Parar Ditado</span>
+                        </>
+                      ) : (
+                        <>
+                          <Mic className="w-3 h-3 text-indigo-600" />
+                          <span>Ditar Relato</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  {voiceActiveField === 'modal_mediacao' && (
+                    <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-900">
+                      Microfone ativo (pt-BR){voiceInterimText ? `: "${voiceInterimText}"` : '...'}
+                    </div>
+                  )}
+                  {voiceError && (
+                    <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-300 text-[11px] text-amber-950 font-medium flex items-start justify-between gap-2">
+                      <span>{voiceError}</span>
+                      <button type="button" onClick={clearVoiceError} className="text-amber-700 hover:text-amber-950 shrink-0 cursor-pointer">
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Frases rápidas de mediação */}
+                  <div className="flex flex-wrap gap-1 mb-1.5">
+                    {MEDIATION_QUICK_PHRASES.map((phrase, idx) => (
+                      <button
+                        key={idx}
+                        type="button"
+                        onClick={() =>
+                          setFormMediacao(prev => ({
+                            ...prev,
+                            mediacao: appendSpokenOrTemplateText(prev.mediacao, phrase),
+                          }))
+                        }
+                        className="text-[10px] px-2 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 font-semibold cursor-pointer"
+                        title={phrase}
+                      >
+                        + {idx === 0 ? 'Escuta restaurativa' : idx === 1 ? 'Contato família + Tutor' : idx === 2 ? 'Compromisso PAAC' : 'Acompanhamento semanal'}
+                      </button>
+                    ))}
+                  </div>
+
                   <textarea
                     required
                     value={formMediacao.mediacao}
                     onChange={e => setFormMediacao({ ...formMediacao, mediacao: e.target.value })}
                     rows={4}
-                    placeholder="Descreva a orientação dada ao aluno/professor, providências com a família..."
+                    placeholder="Descreva ou dite a orientação dada ao aluno/professor, combinados e providências com a família..."
                     className="w-full p-2.5 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:outline-hidden text-slate-800 font-medium"
                   />
                 </div>
-                <div className="flex gap-3 pt-2">
+                <div className="flex flex-wrap gap-2 pt-2">
                   <button
                     type="button"
-                    onClick={() => setModalMediacao(null)}
-                    className="flex-1 py-2.5 px-4 rounded-xl border border-slate-300 text-slate-700 font-semibold text-xs hover:bg-slate-50 cursor-pointer"
+                    onClick={() => {
+                      stopDictation();
+                      setModalMediacao(null);
+                    }}
+                    className="py-2.5 px-3.5 rounded-xl border border-slate-300 text-slate-700 font-semibold text-xs hover:bg-slate-50 cursor-pointer"
                   >
                     Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleGerarAtaPdfDaMediacao}
+                    className="py-2.5 px-3.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                    title="Gerar Ata de Mediação / Termo de Ciência e Compromisso em PDF"
+                  >
+                    <FileSignature className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Ata / Termo (PDF)</span>
                   </button>
                   <button
                     type="submit"
@@ -4790,32 +4928,77 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                 </div>
               </div>
 
-              {/* Descrição e IA */}
+              {/* Descrição, Ditado por Voz e IA */}
               <div>
-                <div className="flex items-center justify-between mb-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                   <label className="block text-xs font-bold text-slate-700 uppercase">
                     Descrição / Relato Detalhado *
                   </label>
-                  <button
-                    type="button"
-                    onClick={handleFormatarEdicaoDescricaoIA}
-                    disabled={formatandoEdicaoIA}
-                    className="inline-flex items-center gap-1.5 px-3 py-1 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white rounded-lg text-xs font-bold shadow-xs transition-all cursor-pointer disabled:opacity-50"
-                    title="Ajusta o texto com IA do Gemini para uma linguagem formal, correta e respeitosa"
-                  >
-                    {formatandoEdicaoIA ? (
-                      <>
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        <span>Formatando com IA...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                        <span>✨ Formatar com IA (Gemini)</span>
-                      </>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        toggleDictation('edicao_descricao', spoken =>
+                          setFormEdicaoOcorrencia(prev => ({
+                            ...prev,
+                            descricao: appendSpokenOrTemplateText(prev.descricao, spoken),
+                          }))
+                        )
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-bold border transition-colors cursor-pointer whitespace-nowrap ${
+                        voiceActiveField === 'edicao_descricao'
+                          ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-600'
+                          : 'bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300'
+                      }`}
+                    >
+                      {voiceActiveField === 'edicao_descricao' ? (
+                        <>
+                          <MicOff className="w-3.5 h-3.5" />
+                          <span>Parar Ditado</span>
+                        </>
+                      ) : (
+                        <>
+                          <Mic className="w-3.5 h-3.5 text-indigo-600" />
+                          <span>Ditar Relato</span>
+                        </>
+                      )}
+                    </button>
+                    {isAiEnabledForSchool(storageService.getActiveSchool()) && (
+                      <button
+                        type="button"
+                        onClick={handleFormatarEdicaoDescricaoIA}
+                        disabled={formatandoEdicaoIA}
+                        className="inline-flex items-center gap-1.5 px-3 py-1 bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 text-white rounded-lg text-xs font-bold shadow-xs transition-all cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                        title="Ajusta o texto com IA do Gemini para uma linguagem formal, correta e respeitosa"
+                      >
+                        {formatandoEdicaoIA ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>Formatando com IA...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                            <span>✨ Formatar com IA (Gemini)</span>
+                          </>
+                        )}
+                      </button>
                     )}
-                  </button>
+                  </div>
                 </div>
+                {voiceActiveField === 'edicao_descricao' && (
+                  <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-900">
+                    Microfone ativo (pt-BR){voiceInterimText ? `: "${voiceInterimText}"` : '...'}
+                  </div>
+                )}
+                {voiceError && (
+                  <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-300 text-[11px] text-amber-950 font-medium flex items-start justify-between gap-2">
+                    <span>{voiceError}</span>
+                    <button type="button" onClick={clearVoiceError} className="text-amber-700 hover:text-amber-950 shrink-0 cursor-pointer">
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
                 <textarea
                   required
                   rows={3}
@@ -4871,51 +5054,195 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
         </div>
       )}
 
-      {/* MODAL 3: REUNIÃO COM A FAMÍLIA (TRATATIVA) */}
+      {/* MODAL 3: REUNIÃO COM A FAMÍLIA (TRATATIVA & ATA DE MEDIAÇÃO PDF) */}
       {modalFamilia && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden border-t-4 border-amber-500 animate-in zoom-in-95">
-            <div className="bg-amber-50 px-6 py-4 flex justify-between items-center border-b border-amber-200">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[92vh] flex flex-col overflow-hidden border border-amber-300 animate-in zoom-in-95">
+            <div className="bg-amber-50 px-6 py-4 flex justify-between items-center border-b border-amber-200 shrink-0">
               <h3 className="text-amber-950 font-bold text-sm flex items-center gap-2">
                 <Users className="w-4 h-4 text-amber-600" />
-                <span>Reunião & Tratativa com a Família</span>
+                <span>Reunião, Mediação Familiar & Ata / Termo de Ciência</span>
               </h3>
               <button
                 type="button"
-                onClick={() => setModalFamilia(null)}
+                onClick={() => {
+                  stopDictation();
+                  setModalFamilia(null);
+                }}
                 className="text-amber-700 hover:text-amber-950 font-bold text-lg cursor-pointer"
               >
                 ✕
               </button>
             </div>
-            <div className="p-6">
-              <div className="mb-4 bg-amber-50/60 p-3 rounded-xl border border-amber-200 text-xs text-amber-900">
-                <p className="font-bold text-sm">{modalFamilia.nome}</p>
-                <p className="text-[11px] mt-0.5">
-                  Registro de Termo de Ciência e Acordo Familiar oficializado na escola.
-                </p>
-              </div>
-              <form onSubmit={handleSalvarFamilia} className="space-y-4">
+            <div className="p-6 overflow-y-auto flex-1">
+              <div className="mb-4 bg-amber-50/60 p-3 rounded-xl border border-amber-200 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                    Acordos firmados com Responsável / Estudante
+                  <p className="font-bold text-sm">{modalFamilia.nome}</p>
+                  <p className="text-[11px] mt-0.5">
+                    {modalFamilia.turma ? `Turma: ${modalFamilia.turma} • ` : ''}Registro oficial de mediação escolar, combinados pedagógicos e emissão de Ata/Termo em PDF.
+                  </p>
+                </div>
+                {(() => {
+                  const recFam = evaluateStudentBimesterRecurrence({
+                    studentName: modalFamilia.nome,
+                    registros: bancoDeDados.registros,
+                    calendar: schoolCalendar,
+                  });
+                  if (!recFam.isRecurrent) return null;
+                  return (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-100 text-rose-800 border border-rose-300 text-[11px] font-bold">
+                      <AlertTriangle className="w-3 h-3 text-rose-600" />
+                      <span>Reincidência no Bimestre ({recFam.countInBimester} registros)</span>
+                    </span>
+                  );
+                })()}
+              </div>
+              <form onSubmit={handleSalvarFamilia} className="space-y-3.5 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1">Data da Reunião</label>
+                    <input
+                      type="date"
+                      required
+                      value={formFamilia.data}
+                      onChange={e => setFormFamilia(prev => ({ ...prev, data: e.target.value }))}
+                      className="w-full p-2 border border-slate-300 rounded-xl font-semibold text-slate-800 bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1">Horário</label>
+                    <input
+                      type="time"
+                      required
+                      value={formFamilia.horario}
+                      onChange={e => setFormFamilia(prev => ({ ...prev, horario: e.target.value }))}
+                      className="w-full p-2 border border-slate-300 rounded-xl font-semibold text-slate-800 bg-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1">Local na Escola</label>
+                    <input
+                      type="text"
+                      value={formFamilia.local}
+                      onChange={e => setFormFamilia(prev => ({ ...prev, local: e.target.value }))}
+                      className="w-full p-2 border border-slate-300 rounded-xl text-slate-800 bg-white"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block font-bold text-slate-700 uppercase mb-1">
+                    Participantes Presentes
                   </label>
+                  <input
+                    type="text"
+                    value={formFamilia.participantes}
+                    onChange={e => setFormFamilia(prev => ({ ...prev, participantes: e.target.value }))}
+                    placeholder="Ex: Maria Silva (Mãe), João Silva (Estudante), Prof. PAAC e Vice-Direção..."
+                    className="w-full p-2.5 border border-slate-300 rounded-xl text-slate-800 bg-white font-medium"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block font-bold text-slate-700 uppercase">
+                      Relato Objetivo dos Fatos (para a Ata)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        toggleDictation('familia_fatos', spoken =>
+                          setFormFamilia(prev => ({
+                            ...prev,
+                            relatoFatos: appendSpokenOrTemplateText(prev.relatoFatos, spoken),
+                          }))
+                        )
+                      }
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer whitespace-nowrap ${
+                        voiceActiveField === 'familia_fatos'
+                          ? 'bg-rose-600 text-white border-rose-600'
+                          : 'bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300'
+                      }`}
+                    >
+                      {voiceActiveField === 'familia_fatos' ? <MicOff className="w-3 h-3" /> : <Mic className="w-3 h-3 text-indigo-600" />}
+                      <span>{voiceActiveField === 'familia_fatos' ? 'Parar Ditado' : 'Ditar Relato'}</span>
+                    </button>
+                  </div>
+                  <textarea
+                    value={formFamilia.relatoFatos}
+                    onChange={e => setFormFamilia(prev => ({ ...prev, relatoFatos: e.target.value }))}
+                    rows={3}
+                    placeholder="Resumo objetivo dos fatos tratados na reunião com a família..."
+                    className="w-full p-2.5 border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:outline-hidden text-slate-800 font-medium"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block font-bold text-slate-700 uppercase">
+                      Combinados e Encaminhamentos Pedagógicos Acordados *
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        toggleDictation('familia_tratativa', spoken =>
+                          setFormFamilia(prev => ({
+                            ...prev,
+                            tratativa: appendSpokenOrTemplateText(prev.tratativa, spoken),
+                          }))
+                        )
+                      }
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer whitespace-nowrap ${
+                        voiceActiveField === 'familia_tratativa'
+                          ? 'bg-rose-600 text-white border-rose-600'
+                          : 'bg-slate-100 hover:bg-slate-200 text-slate-800 border-slate-300'
+                      }`}
+                    >
+                      {voiceActiveField === 'familia_tratativa' ? <MicOff className="w-3 h-3" /> : <Mic className="w-3 h-3 text-indigo-600" />}
+                      <span>{voiceActiveField === 'familia_tratativa' ? 'Parar Ditado' : 'Ditar Relato'}</span>
+                    </button>
+                  </div>
+                  {(voiceActiveField === 'familia_fatos' || voiceActiveField === 'familia_tratativa') && (
+                    <div className="mb-1.5 px-2.5 py-1 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-900">
+                      Microfone ativo (pt-BR){voiceInterimText ? `: "${voiceInterimText}"` : '...'}
+                    </div>
+                  )}
+                  {voiceError && (
+                    <div className="mb-1.5 px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-300 text-[11px] text-amber-950 font-medium flex items-start justify-between gap-2">
+                      <span>{voiceError}</span>
+                      <button type="button" onClick={clearVoiceError} className="text-amber-700 hover:text-amber-950 shrink-0 cursor-pointer">
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
                   <textarea
                     required
                     value={formFamilia.tratativa}
-                    onChange={e => setFormFamilia({ tratativa: e.target.value })}
-                    rows={5}
-                    placeholder="Digite quem compareceu (mãe, pai, avô...), as orientações passadas e os compromissos de melhoria..."
-                    className="w-full p-3 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:outline-hidden text-slate-800 font-medium"
+                    onChange={e => setFormFamilia(prev => ({ ...prev, tratativa: e.target.value }))}
+                    rows={4}
+                    placeholder="Descreva ou dite os combinados firmados com o responsável e estudante, encaminhamentos ao Tutor PEI/PAAC e prazo de acompanhamento..."
+                    className="w-full p-3 border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500 focus:outline-hidden text-slate-800 font-medium"
                   />
                 </div>
-                <div className="flex gap-3 pt-2">
+
+                <div className="flex flex-wrap gap-2.5 pt-2 border-t border-slate-200">
                   <button
                     type="button"
-                    onClick={() => setModalFamilia(null)}
-                    className="flex-1 py-2.5 px-4 rounded-xl border border-slate-300 text-slate-700 font-semibold text-xs hover:bg-slate-50 cursor-pointer"
+                    onClick={() => {
+                      stopDictation();
+                      setModalFamilia(null);
+                    }}
+                    className="py-2.5 px-4 rounded-xl border border-slate-300 text-slate-700 font-semibold text-xs hover:bg-slate-50 cursor-pointer"
                   >
                     Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleGerarAtaPdfDoModalFamilia}
+                    className="py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Gerar Ata de Mediação / Termo de Ciência (PDF)</span>
                   </button>
                   <button
                     type="submit"
@@ -4931,276 +5258,6 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
         </div>
       )}
 
-      {/* MODAL 4: DOSSIÊ E TERMO DE ACORDO FAMILIAR IMPRIMÍVEL */}
-      {dossieAluno && (
-        <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden animate-in zoom-in-95">
-            {/* Top Toolbar */}
-            <div className="bg-slate-900 text-white px-6 py-4 flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-2">
-                <FileText className="w-5 h-5 text-indigo-400" />
-                <h3 className="font-bold text-sm">
-                  Dossiê Oficial e Termo de Acompanhamento — {dossieAluno.nome}
-                </h3>
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => window.print()}
-                  className="bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-xs"
-                >
-                  <Printer className="w-3.5 h-3.5" />
-                  <span>Imprimir / PDF</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDossieAluno(null)}
-                  className="text-slate-400 hover:text-white p-1 text-lg font-bold cursor-pointer"
-                >
-                  ✕
-                </button>
-              </div>
-            </div>
-
-            {/* Document Body (Styled for Print and Preview) */}
-            <div className="p-6 overflow-y-auto flex-1 space-y-6 text-slate-800 text-xs">
-              <div className="text-center border-b border-indigo-200 pb-4">
-                <h2 className="text-lg font-black text-indigo-950 uppercase tracking-tight">
-                  Dossiê e Termo de Acompanhamento Disciplinar
-                </h2>
-                <p className="text-xs text-slate-500 mt-1">
-                  Documento Oficial da Gestão Escolar e Mediação Familiar
-                </p>
-              </div>
-
-              <div className="bg-indigo-50/60 p-4 rounded-xl border border-indigo-100 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
-                <div>
-                  <h3 className="text-base font-extrabold text-indigo-950">{dossieAluno.nome}</h3>
-                  <p className="text-slate-600 text-xs mt-0.5">
-                    Professor(a) Tutor(a): <strong>{dossieAluno.tutor || 'Não informado'}</strong>
-                  </p>
-                  {dossieAluno.estudanteObj?.guardianName && (
-                    <p className="text-slate-600 text-xs mt-0.5">
-                      Responsável: <strong>{dossieAluno.estudanteObj.guardianName}</strong> ({dossieAluno.estudanteObj.guardianRelationship || 'Família'})
-                    </p>
-                  )}
-                </div>
-                <div className="flex flex-col items-end gap-1">
-                  <span className="font-bold text-indigo-700 bg-white px-3 py-1 rounded-lg border border-indigo-200">
-                    Turma: {dossieAluno.turma}
-                  </span>
-                  {dossieAluno.estudanteObj && (
-                    <span className="text-[11px] font-medium text-slate-500">
-                      RA: {dossieAluno.estudanteObj.id}
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* Seção 1: Relatório de Frequência Escolar */}
-              <div>
-                <div className="flex justify-between items-center border-b border-slate-300 pb-1 mb-2">
-                  <h4 className="font-bold text-slate-900 text-xs uppercase tracking-wide flex items-center gap-1.5">
-                    <Calendar className="w-3.5 h-3.5 text-indigo-600" />
-                    <span>1. Relatório de Frequência Escolar & Assiduidade</span>
-                  </h4>
-                  {dossieAluno.estudanteObj && (
-                    <div className="flex items-center gap-2">
-                      <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${
-                        dossieAluno.estudanteObj.attendanceRate >= 75
-                          ? 'bg-emerald-100 text-emerald-800'
-                          : 'bg-rose-100 text-rose-800'
-                      }`}>
-                        Frequência Geral: {dossieAluno.estudanteObj.attendanceRate.toFixed(1)}%
-                      </span>
-                      <span className="text-[11px] text-slate-500 font-medium">
-                        (Faltas: {dossieAluno.estudanteObj.consecutiveAbsences} consec. / {dossieAluno.estudanteObj.totalAbsences} total)
-                      </span>
-                    </div>
-                  )}
-                </div>
-
-                {!dossieAluno.historicoFrequencia || dossieAluno.historicoFrequencia.length === 0 ? (
-                  <p className="text-slate-500 italic p-3 bg-slate-50 rounded-xl border border-slate-200">
-                    Nenhum registro detalhado de frequência localizado no banco escolar até o momento.
-                  </p>
-                ) : (
-                  <div className="border border-slate-300 rounded-xl overflow-hidden">
-                    <table className="w-full border-collapse text-xs">
-                      <thead>
-                        <tr className="bg-slate-100 text-slate-700">
-                          <th className="p-2 border-b border-r border-slate-300 text-left w-24">Data</th>
-                          <th className="p-2 border-b border-r border-slate-300 text-center w-28">Status</th>
-                          <th className="p-2 border-b border-r border-slate-300 text-left w-36">Lançado Por</th>
-                          <th className="p-2 border-b border-slate-300 text-left">Justificativa / Motivo</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {dossieAluno.historicoFrequencia.slice(0, 10).map((att, i) => (
-                          <tr key={att.id || i} className="border-b border-slate-200">
-                            <td className="p-2 border-r border-slate-300 font-semibold">{formatarDataBR(att.date)}</td>
-                            <td className="p-2 border-r border-slate-300 text-center">
-                              <span
-                                className={`px-2 py-0.5 rounded font-bold text-[10px] uppercase ${
-                                  att.status === 'presente'
-                                    ? 'bg-emerald-100 text-emerald-800'
-                                    : att.status === 'atestado_medico'
-                                    ? 'bg-cyan-100 text-cyan-800'
-                                    : att.status === 'falta_justificada'
-                                    ? 'bg-amber-100 text-amber-800'
-                                    : 'bg-rose-100 text-rose-800'
-                                }`}
-                              >
-                                {att.status === 'presente' ? 'Presente' : att.status === 'atestado_medico' ? 'Atestado' : att.status === 'falta_justificada' ? 'Justificada' : 'Ausente'}
-                              </span>
-                            </td>
-                            <td className="p-2 border-r border-slate-300 text-slate-600">{att.recordedBy || 'Docente'}</td>
-                            <td className="p-2 text-slate-700 italic">
-                              {att.status === 'atestado_medico' ? (
-                                <span className="font-semibold text-cyan-900 not-italic">
-                                  {att.medicalCertificate || att.justification || 'Atestado médico homologado'}
-                                </span>
-                              ) : (
-                                att.justification || '—'
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-
-              {/* Seção 2 */}
-              <div>
-                <h4 className="font-bold text-slate-900 border-b border-slate-300 pb-1 mb-2 text-xs uppercase tracking-wide">
-                  2. Resumo de Ocorrências Registradas ({dossieAluno.ocorrencias.length})
-                </h4>
-                {dossieAluno.ocorrencias.length === 0 ? (
-                  <p className="text-slate-500 italic p-3 bg-slate-50 rounded-xl border border-slate-200">
-                    O estudante não possui ocorrências disciplinares na base de dados.
-                  </p>
-                ) : (
-                  <table className="w-full border-collapse border border-slate-300 text-xs">
-                    <thead>
-                      <tr className="bg-slate-100 text-slate-700">
-                        <th className="border border-slate-300 p-2 text-left w-20">Data / Aula</th>
-                        <th className="border border-slate-300 p-2 text-left w-28">Professor</th>
-                        <th className="border border-slate-300 p-2 text-left">
-                          Infração, Medida e Relato
-                        </th>
-                        <th className="border border-slate-300 p-2 text-center w-20">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {dossieAluno.ocorrencias.map(o => (
-                        <tr key={o.id} className="border-b border-slate-200">
-                          <td className="border border-slate-300 p-2 align-top">
-                            {formatarDataBR(o.data)}
-                            <br />
-                            <small className="text-slate-500">{o.aula}</small>
-                          </td>
-                          <td className="border border-slate-300 p-2 align-top font-semibold">
-                            {o.professor}
-                          </td>
-                          <td className="border border-slate-300 p-2 align-top">
-                            <strong>{o.ocorrencia}</strong>
-                            <br />
-                            <small className="text-slate-600">Medida: {o.medida}</small>
-                            {o.descricao && (
-                              <div className="mt-1 p-1.5 bg-slate-50 border-l-2 border-slate-400 italic text-[11px]">
-                                Relato: {o.descricao}
-                              </div>
-                            )}
-                            {o.mediacao && (
-                              <div className="mt-1 p-1.5 bg-indigo-50 border-l-2 border-indigo-500 text-indigo-950 text-[11px]">
-                                <strong>Parecer Gestão:</strong> {o.mediacao}
-                              </div>
-                            )}
-                            {isGestao && (() => {
-                              const info = obterInfoPreenchimento(o);
-                              return (
-                                <div className="mt-1 p-1 bg-slate-100 rounded border border-slate-200 text-[10px] text-slate-700 flex items-center justify-between gap-1">
-                                  <span>
-                                    <strong>🕒 Preenchimento pelo Prof:</strong> {info.dataHoraFormatada}
-                                  </span>
-                                  <span className="font-semibold text-indigo-800 bg-white px-1.5 py-0.2 rounded border border-slate-200">
-                                    {info.tagBadge}
-                                  </span>
-                                </div>
-                              );
-                            })()}
-                          </td>
-                          <td className="border border-slate-300 p-2 align-top text-center font-bold text-[11px]">
-                            {o.status}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-              </div>
-
-              {/* Seção 3: Tratativas Realizadas em Reunião com a Família */}
-              <div>
-                <h4 className="font-bold text-slate-900 border-b border-slate-300 pb-1 mb-2 text-xs uppercase tracking-wide">
-                  3. Tratativas e Acordos Firmados em Reunião com a Família ({dossieAluno.tratativas.length})
-                </h4>
-                {dossieAluno.tratativas.length === 0 ? (
-                  <p className="text-slate-500 italic p-3 bg-slate-50 rounded-xl border border-slate-200">
-                    Nenhuma reunião ou acordo oficializado no sistema até o momento.
-                  </p>
-                ) : (
-                  <div className="space-y-2">
-                    {dossieAluno.tratativas.map((t, i) => (
-                      <div
-                        key={i}
-                        className="p-3 bg-slate-50 border-l-4 border-indigo-500 text-xs rounded-r-lg"
-                      >
-                        <strong>
-                          {t.data} — Mediador(a): {t.mediador}:
-                        </strong>
-                        <p className="mt-1 whitespace-pre-line text-slate-700">{t.tratativa}</p>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Termo de Ciência */}
-              <div className="p-3 bg-amber-50 border border-dashed border-amber-300 rounded-xl text-[11px] text-justify leading-relaxed text-amber-950">
-                <strong>TERMO DE CIÊNCIA E COMPROMISSO:</strong> Pelo presente termo, nós,
-                responsáveis legais e o(a) estudante acima identificado, declaramos total ciência do
-                histórico escolar de frequência e disciplina, bem como concordamos expressamente com
-                as diretrizes e acordos firmados com a equipe gestora da escola em reunião. Assumimos
-                o compromisso mútuo de cooperar ativamente para a melhoria contínua da assiduidade e convivência.
-              </div>
-
-              {/* Linhas de Assinatura */}
-              <div className="pt-6 grid grid-cols-2 gap-8 text-center text-xs">
-                <div>
-                  <div className="border-b border-slate-600 mb-1 h-8" />
-                  <p className="font-bold text-slate-800">Gestão Escolar / Mediação</p>
-                  <span className="text-[10px] text-slate-500">Carimbo e Assinatura</span>
-                </div>
-                <div>
-                  <div className="border-b border-slate-600 mb-1 h-8" />
-                  <p className="font-bold text-slate-800">Responsável Legal</p>
-                  <span className="text-[10px] text-slate-500">
-                    Assinatura (Parentesco: __________)
-                  </span>
-                </div>
-                <div className="col-span-2 max-w-xs mx-auto w-full pt-4">
-                  <div className="border-b border-slate-600 mb-1 h-8" />
-                  <p className="font-bold text-slate-800">Estudante</p>
-                  <span className="text-[10px] text-slate-500">Assinatura do(a) Aluno(a)</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
 
       {/* MODAL 5: ENVIO DE OCORRÊNCIA AOS RESPONSÁVEIS VIA WHATSAPP (EXCLUSIVO GESTÃO) */}
       {modalWhatsApp && (
@@ -5283,25 +5340,27 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                     Mensagem Pronta para Envio
                   </label>
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleFormatarWhatsAppIA}
-                      disabled={formatandoWhatsAppIA}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-lg text-xs font-bold shadow-xs transition-all cursor-pointer disabled:opacity-50"
-                      title="Usa o Gemini para reescrever a mensagem aos pais em tom compreensível, acolhedor e formal"
-                    >
-                      {formatandoWhatsAppIA ? (
-                        <>
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          <span>Otimizando com IA...</span>
-                        </>
-                      ) : (
-                        <>
-                          <Sparkles className="w-3.5 h-3.5 text-amber-200" />
-                          <span>✨ Reformular com IA (Gemini)</span>
-                        </>
-                      )}
-                    </button>
+                    {isAiEnabledForSchool(storageService.getActiveSchool()) && (
+                      <button
+                        type="button"
+                        onClick={handleFormatarWhatsAppIA}
+                        disabled={formatandoWhatsAppIA}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-lg text-xs font-bold shadow-xs transition-all cursor-pointer disabled:opacity-50"
+                        title="Usa o Gemini para reescrever a mensagem aos pais em tom compreensível, acolhedor e formal"
+                      >
+                        {formatandoWhatsAppIA ? (
+                          <>
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            <span>Otimizando com IA...</span>
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="w-3.5 h-3.5 text-amber-200" />
+                            <span>✨ Reformular com IA (Gemini)</span>
+                          </>
+                        )}
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -5545,6 +5604,132 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 9: ACOLHIMENTO / MEDIAÇÃO CONJUNTA DE TUTORIA */}
+      {modalAcolhimentoTutoria && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden border border-slate-200 animate-in zoom-in-95">
+            <div className="bg-purple-700 px-6 py-4 flex justify-between items-center text-white">
+              <h3 className="font-bold text-sm flex items-center gap-2">
+                <HeartHandshake className="w-4 h-4" />
+                <span>Registrar acolhimento / mediação conjunta</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setModalAcolhimentoTutoria(null)}
+                disabled={salvandoAcolhimento}
+                className="font-bold text-lg cursor-pointer hover:text-purple-200 disabled:opacity-50"
+              >
+                ✕
+              </button>
+            </div>
+            <form onSubmit={handleSalvarAcolhimentoTutoria} className="p-6 space-y-4">
+              <div className="bg-purple-50/70 border border-purple-200 rounded-xl p-3 text-xs">
+                <p className="font-bold text-purple-950">
+                  {modalAcolhimentoTutoria.studentName}{' '}
+                  <span className="font-semibold text-purple-700">({modalAcolhimentoTutoria.className})</span>
+                </p>
+                {modalAcolhimentoTutoria.reg && (
+                  <p className="text-purple-800 mt-1">
+                    Vinculado à ocorrência <strong>{modalAcolhimentoTutoria.reg.id}</strong>: {modalAcolhimentoTutoria.reg.ocorrencia}
+                  </p>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Data</label>
+                  <input
+                    type="date"
+                    required
+                    value={formAcolhimento.data}
+                    onChange={e => setFormAcolhimento(p => ({ ...p, data: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Dimensão</label>
+                  <select
+                    value={formAcolhimento.dimensao}
+                    onChange={e =>
+                      setFormAcolhimento(p => ({ ...p, dimensao: e.target.value as TutoriaDimensao }))
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  >
+                    <option value="pessoal">Pessoal</option>
+                    <option value="academica">Acadêmica</option>
+                    <option value="profissional">Profissional</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Próximo retorno</label>
+                  <input
+                    type="date"
+                    value={formAcolhimento.proximoRetorno}
+                    onChange={e => setFormAcolhimento(p => ({ ...p, proximoRetorno: e.target.value }))}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Resumo do acolhimento / escuta *
+                </label>
+                <textarea
+                  rows={3}
+                  required
+                  value={formAcolhimento.resumo}
+                  onChange={e => setFormAcolhimento(p => ({ ...p, resumo: e.target.value }))}
+                  placeholder="Descreva o acolhimento realizado com o estudante e os pontos trabalhados..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:border-purple-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Combinados</label>
+                <textarea
+                  rows={2}
+                  value={formAcolhimento.combinados}
+                  onChange={e => setFormAcolhimento(p => ({ ...p, combinados: e.target.value }))}
+                  placeholder="Compromissos assumidos pelo estudante e encaminhamentos..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs focus:outline-none focus:border-purple-500"
+                />
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={formAcolhimento.sigiloso}
+                  onChange={e => setFormAcolhimento(p => ({ ...p, sigiloso: e.target.checked }))}
+                  className="rounded border-slate-300 text-purple-600"
+                />
+                <Lock className="w-3.5 h-3.5 text-amber-600" />
+                <span>Registro sigiloso (visível apenas ao Tutor, Gestão/PAAC e Admin)</span>
+              </label>
+
+              <div className="flex gap-3 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setModalAcolhimentoTutoria(null)}
+                  disabled={salvandoAcolhimento}
+                  className="flex-1 py-2.5 px-4 rounded-xl border border-slate-300 text-slate-700 font-semibold text-xs hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={salvandoAcolhimento || !formAcolhimento.resumo.trim()}
+                  className="flex-1 py-2.5 px-4 rounded-xl bg-purple-600 hover:bg-purple-700 disabled:opacity-50 text-white font-bold text-xs cursor-pointer flex items-center justify-center gap-1.5 shadow-xs"
+                >
+                  <HeartHandshake className="w-3.5 h-3.5" />
+                  <span>{salvandoAcolhimento ? 'Salvando...' : 'Salvar acolhimento'}</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

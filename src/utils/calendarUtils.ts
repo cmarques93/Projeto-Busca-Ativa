@@ -1,9 +1,22 @@
 import {
+  DEFAULT_ACADEMIC_YEAR,
   SchoolBimester,
   SchoolCalendarConfig,
   SchoolCalendarEvent,
   SchoolCalendarEventType,
 } from '../types';
+import { getActiveAcademicYear, normalizeAcademicYear } from '../lib/academicYearState';
+import { getDemoStore, isDemoModeActive } from '../lib/demoSimulationStore';
+import { getLocalTodayISO } from './dateUtils';
+
+type CalendarReaderFn = (schoolId?: string, academicYear?: number) => SchoolCalendarConfig;
+let registeredCalendarReader: CalendarReaderFn | null = null;
+
+export function registerCalendarReader(reader: CalendarReaderFn): void {
+  registeredCalendarReader = reader;
+}
+
+export { getLocalTodayISO };
 
 export function normalizeCalendarDate(dateStr?: string): string {
   if (!dateStr) return '';
@@ -18,13 +31,7 @@ export function normalizeCalendarDate(dateStr?: string): string {
   return trimmed;
 }
 
-export function getLocalTodayISO(): string {
-  const d = new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
+// getLocalTodayISO re-exportada de ./dateUtils no topo.
 
 export function createDefaultSchoolCalendar(
   year: number = new Date().getFullYear() || 2026,
@@ -57,22 +64,52 @@ export function createDefaultSchoolCalendar(
   };
 }
 
-export function readCalendarFromLocalStorage(schoolId?: string): SchoolCalendarConfig {
+export function readCalendarFromLocalStorage(
+  schoolId?: string,
+  academicYear?: number
+): SchoolCalendarConfig {
+  if (isDemoModeActive()) {
+    return getDemoStore().calendar;
+  }
+  const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+  if (registeredCalendarReader) {
+    try {
+      const fromStorage = registeredCalendarReader(schoolId, year);
+      if (fromStorage && Array.isArray(fromStorage.bimesters)) {
+        return fromStorage;
+      }
+    } catch {
+      // fallback direto ao localStorage
+    }
+  }
   try {
     if (typeof window !== 'undefined') {
       const sId = schoolId || localStorage.getItem('sigaescola_active_school_id') || 'ee-arlindo-silvestre';
-      const raw = localStorage.getItem(`sigaescola_${sId}_calendar`);
+      const scopedKey =
+        year === DEFAULT_ACADEMIC_YEAR
+          ? `sigaescola_${sId}_calendar`
+          : `sigaescola_${sId}_y${year}_calendar`;
+      const raw = localStorage.getItem(scopedKey);
       if (raw) {
         const parsed = JSON.parse(raw);
         if (parsed && Array.isArray(parsed.bimesters)) {
-          return parsed;
+          return { ...parsed, schoolId: sId, year: parsed.year || year };
+        }
+      }
+      if (year === DEFAULT_ACADEMIC_YEAR && sId === 'ee-arlindo-silvestre') {
+        const legacyRaw = localStorage.getItem('school_calendar');
+        if (legacyRaw) {
+          const parsed = JSON.parse(legacyRaw);
+          if (parsed && Array.isArray(parsed.bimesters)) {
+            return { ...parsed, schoolId: sId, year: parsed.year || year };
+          }
         }
       }
     }
   } catch {
     // fallback silencioso
   }
-  return createDefaultSchoolCalendar(2026, schoolId);
+  return createDefaultSchoolCalendar(year, schoolId);
 }
 
 export function eventCoversDate(event: SchoolCalendarEvent, dateStr: string): boolean {
@@ -94,6 +131,122 @@ export function getBimesterForDate(
     const end = normalizeCalendarDate(b.endDate);
     return start && end && d >= start && d <= end;
   });
+}
+
+export const WEEKDAY_NAMES_PT: Record<number, string> = {
+  1: 'Segunda-feira',
+  2: 'Terça-feira',
+  3: 'Quarta-feira',
+  4: 'Quinta-feira',
+  5: 'Sexta-feira',
+  6: 'Sábado',
+};
+
+export function detectEquivalentWeekdayFromText(text?: string): number | null {
+  const norm = (text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (!norm) return null;
+  if (/\b(segunda|seg-feira|2a feira|2ª feira)\b/.test(norm)) return 1;
+  if (/\b(terca|ter-feira|3a feira|3ª feira)\b/.test(norm)) return 2;
+  if (/\b(quarta|qua-feira|4a feira|4ª feira)\b/.test(norm)) return 3;
+  if (/\b(quinta|qui-feira|5a feira|5ª feira)\b/.test(norm)) return 4;
+  if (/\b(sexta|sex-feira|6a feira|6ª feira)\b/.test(norm)) return 5;
+  return null;
+}
+
+export interface EffectiveWeekdayInfo {
+  dayOfWeek: number;
+  rawDayOfWeek: number;
+  isSaturdayLetivo: boolean;
+  equivalentWeekday: number | null;
+  equivalentWeekdayLabel: string | null;
+  eventTitle?: string;
+  event?: SchoolCalendarEvent;
+}
+
+/**
+ * Resolve o dia da semana efetivo da Grade Horária aplicável a uma data (YYYY-MM-DD),
+ * respeitando o dia equivalente configurado em Sábados Letivos e Reposições do Calendário Letivo.
+ */
+export function resolveEffectiveWeekdayForDate(
+  dateStr: string,
+  calendar?: SchoolCalendarConfig | null,
+  eventsOverride?: SchoolCalendarEvent[] | null
+): EffectiveWeekdayInfo {
+  const clean = normalizeCalendarDate(dateStr);
+  const m = clean.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) {
+    return {
+      dayOfWeek: 0,
+      rawDayOfWeek: 0,
+      isSaturdayLetivo: false,
+      equivalentWeekday: null,
+      equivalentWeekdayLabel: null,
+    };
+  }
+
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0);
+  const rawDow = d.getDay(); // 0=Dom, 1=Seg..5=Sex, 6=Sáb
+  const events =
+    Array.isArray(eventsOverride) && eventsOverride.length > 0
+      ? eventsOverride
+      : calendar?.events ?? readCalendarFromLocalStorage(undefined, getActiveAcademicYear())?.events ?? [];
+
+  if (rawDow === 6) {
+    const match = events.find(
+      ev =>
+        eventCoversDate(ev, clean) &&
+        (ev.type === 'sabado_letivo' || ev.type === 'reposicao' || ev.countsAsSchoolDay === true)
+    );
+    if (match) {
+      const eqDay =
+        typeof match.equivalentWeekday === 'number' &&
+        match.equivalentWeekday >= 1 &&
+        match.equivalentWeekday <= 5
+          ? match.equivalentWeekday
+          : detectEquivalentWeekdayFromText(`${match.title || ''} ${match.notes || ''}`);
+      return {
+        dayOfWeek: eqDay || 6,
+        rawDayOfWeek: 6,
+        isSaturdayLetivo: true,
+        equivalentWeekday: eqDay,
+        equivalentWeekdayLabel: eqDay ? WEEKDAY_NAMES_PT[eqDay] : null,
+        eventTitle: match.title,
+        event: match,
+      };
+    }
+  }
+
+  // Permite também eventos de reposição em dias úteis com dia equivalente explícito
+  const matchingRep = events.find(
+    ev =>
+      eventCoversDate(ev, clean) &&
+      ev.type === 'reposicao' &&
+      typeof ev.equivalentWeekday === 'number' &&
+      ev.equivalentWeekday >= 1 &&
+      ev.equivalentWeekday <= 5
+  );
+  if (matchingRep?.equivalentWeekday) {
+    return {
+      dayOfWeek: matchingRep.equivalentWeekday,
+      rawDayOfWeek: rawDow,
+      isSaturdayLetivo: false,
+      equivalentWeekday: matchingRep.equivalentWeekday,
+      equivalentWeekdayLabel: WEEKDAY_NAMES_PT[matchingRep.equivalentWeekday] || null,
+      eventTitle: matchingRep.title,
+      event: matchingRep,
+    };
+  }
+
+  return {
+    dayOfWeek: rawDow,
+    rawDayOfWeek: rawDow,
+    isSaturdayLetivo: false,
+    equivalentWeekday: null,
+    equivalentWeekdayLabel: null,
+  };
 }
 
 export interface CalendarDayStatus {

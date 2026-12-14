@@ -1,28 +1,52 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef, lazy, Suspense } from 'react';
 import { Header, MainTabType, MainModuleType } from './components/Header';
-import { RealTimeAttendance } from './components/RealTimeAttendance';
-import { AlertsManager } from './components/AlertsManager';
-import { InterventionsManager } from './components/InterventionsManager';
-import { MonthlyReport } from './components/MonthlyReport';
-import { StudentDetailModal } from './components/StudentDetailModal';
-import { NewAlertModal } from './components/NewAlertModal';
-import { AutomatedAlertTriggerModal } from './components/AutomatedAlertTriggerModal';
-import { StudentRegistrationModal } from './components/StudentRegistrationModal';
-import { WhatsAppIntegrationModal } from './components/WhatsAppIntegrationModal';
-import { LoginModal } from './components/LoginModal';
-import { GatePassManager } from './components/GatePassManager';
-import { TeacherAbsenceView } from './components/TeacherAbsenceView';
-import { SeducContingencyReportModal } from './components/SeducContingencyReportModal';
-import { SystemConfigManager } from './components/SystemConfigManager';
-import { ClassesManager } from './components/ClassesManager';
+import { SimulationControlBar } from './components/SimulationControlBar';
 import { LoginScreen } from './components/LoginScreen';
-import { OcorrenciasManager } from './components/OcorrenciasManager';
-import { TabletsManager } from './components/TabletsManager';
-import { FirebaseStatusModal } from './components/FirebaseStatusModal';
 import { DashboardHome } from './components/DashboardHome';
-import { SchoolSelectorModal } from './components/SchoolSelectorModal';
-import { CurriculumCalendarModule } from './components/CurriculumCalendarModule';
-import { UserManualModal } from './components/UserManualModal';
+import { canUserSelectAcademicYear } from './components/AcademicYearSelector';
+import { AcademicYearProvider } from './contexts/AcademicYearContext';
+import { ModuleHeaderShell, ModuleTabItem } from './components/ModuleLayout';
+import { modulePrefetch } from './utils/modulePrefetch';
+
+// Carregamento sob demanda (Code Splitting) para módulos pesados e modais
+const RealTimeAttendance = lazy(() => import('./components/RealTimeAttendance').then(m => ({ default: m.RealTimeAttendance })));
+const AlertsManager = lazy(() => import('./components/AlertsManager').then(m => ({ default: m.AlertsManager })));
+const InterventionsManager = lazy(() => import('./components/InterventionsManager').then(m => ({ default: m.InterventionsManager })));
+const MonthlyReport = lazy(() => import('./components/MonthlyReport').then(m => ({ default: m.MonthlyReport })));
+const GatePassManager = lazy(() => import('./components/GatePassManager').then(m => ({ default: m.GatePassManager })));
+const TeacherAbsenceView = lazy(() => import('./components/TeacherAbsenceView').then(m => ({ default: m.TeacherAbsenceView })));
+const SystemConfigManager = lazy(() => import('./components/SystemConfigManager').then(m => ({ default: m.SystemConfigManager })));
+import type { SystemConfigSubTab } from './components/SystemConfigManager';
+const OcorrenciasManager = lazy(() => import('./components/OcorrenciasManager').then(m => ({ default: m.OcorrenciasManager })));
+const TabletsManager = lazy(() => import('./components/TabletsManager').then(m => ({ default: m.TabletsManager })));
+const CurriculumCalendarModule = lazy(() => import('./components/CurriculumCalendarModule').then(m => ({ default: m.CurriculumCalendarModule })));
+import type { ActiveTimetableTab } from './components/CurriculumCalendarModule';
+const PlanningModule = lazy(() => import('./components/PlanningModule').then(m => ({ default: m.PlanningModule })));
+const TeacherAgendaModule = lazy(() => import('./components/TeacherAgendaModule').then(m => ({ default: m.TeacherAgendaModule })));
+const BimesterSynthesisModule = lazy(() => import('./components/BimesterSynthesisModule').then(m => ({ default: m.BimesterSynthesisModule })));
+const TutoriaModule = lazy(() => import('./components/TutoriaModule').then(m => ({ default: m.TutoriaModule })));
+const EducacaoEspecialModule = lazy(() =>
+  import('./components/EducacaoEspecialModule').then(m => ({ default: m.EducacaoEspecialModule }))
+);
+import type { PlanningTabId } from './components/PlanningModule';
+
+const StudentDetailModal = lazy(() => import('./components/StudentDetailModal').then(m => ({ default: m.StudentDetailModal })));
+const NewAlertModal = lazy(() => import('./components/NewAlertModal').then(m => ({ default: m.NewAlertModal })));
+const AutomatedAlertTriggerModal = lazy(() => import('./components/AutomatedAlertTriggerModal').then(m => ({ default: m.AutomatedAlertTriggerModal })));
+const StudentRegistrationModal = lazy(() => import('./components/StudentRegistrationModal').then(m => ({ default: m.StudentRegistrationModal })));
+const WhatsAppIntegrationModal = lazy(() => import('./components/WhatsAppIntegrationModal').then(m => ({ default: m.WhatsAppIntegrationModal })));
+const SeducContingencyReportModal = lazy(() => import('./components/SeducContingencyReportModal').then(m => ({ default: m.SeducContingencyReportModal })));
+const FirebaseStatusModal = lazy(() => import('./components/FirebaseStatusModal').then(m => ({ default: m.FirebaseStatusModal })));
+const SchoolSelectorModal = lazy(() => import('./components/SchoolSelectorModal').then(m => ({ default: m.SchoolSelectorModal })));
+const UserManualModal = lazy(() => import('./components/UserManualModal').then(m => ({ default: m.UserManualModal })));
+import type { SubstitutionModalTab } from './components/SubstitutionNotificationModal';
+
+const ModuleLoadingFallback: React.FC = () => (
+  <div className="flex flex-col items-center justify-center py-20 gap-3 text-slate-500">
+    <div className="w-8 h-8 rounded-full border-[3px] border-indigo-200 border-t-indigo-600 animate-spin" />
+    <span className="text-xs font-semibold tracking-wide">Carregando módulo...</span>
+  </div>
+);
 import {
   RotateCcw,
   ShieldCheck,
@@ -36,19 +60,32 @@ import {
   UserCheck,
   DoorOpen,
   FileText,
-  Users,
   AlertOctagon,
   Smartphone,
   ShieldAlert,
   ArrowRight,
   Edit3,
   Inbox,
-  Upload
+  Upload,
+  Bell,
+  Calendar,
+  Clock,
+  BookOpen
 } from 'lucide-react';
 import type { User as FirebaseUser } from 'firebase/auth';
-import { storageService } from './data/storageService';
+import { storageService, getRoleLabel } from './data/storageService';
 import { firestoreService, deduplicateAttendanceRecords } from './lib/firestoreService';
-import { subscribeToAuthChanges, validateFirestoreStartupConnection } from './lib/firebase';
+import {
+  subscribeToAuthChanges,
+  validateFirestoreStartupConnection,
+  subscribeFirestoreSyncStatus,
+  getFirestoreSyncState,
+  setManualSyncInProgress,
+  signInWithGoogle,
+  signOutFirebase,
+  FirestoreSyncState,
+} from './lib/firebase';
+import { registrarAuditoria, setAuditSessionContext } from './lib/auditService';
 import {
   salvarCacheOcorrencias,
   salvarCacheTablets,
@@ -56,6 +93,40 @@ import {
   lerCacheTablets
 } from './lib/sheetsSyncService';
 import { getLocalTodayStr } from './utils/reportCalculator';
+import {
+  acknowledgeSubstitutionsInWorkspace,
+  formatBrDateWithWeekday,
+  getPeriodTimeRange,
+  getRelativeDateBadge,
+  getSubstitutionsForSubstitute,
+  getUnreadUpcomingSubstitutions,
+  resolveEffectiveActivityForSubstitution,
+} from './utils/substitutionNotifications';
+import { planningFirestoreService } from './lib/planningFirestoreService';
+import { sinteseFirestoreService } from './lib/sinteseFirestoreService';
+import { tutoriaFirestoreService } from './lib/tutoriaFirestoreService';
+import { educacaoEspecialFirestoreService } from './lib/educacaoEspecialFirestoreService';
+import {
+  getActiveAcademicYear,
+  matchesAcademicYear,
+  resetDemoAcademicYear,
+  setActiveSchoolIdForYearGuard,
+  syncSchoolArchivedYears,
+} from './lib/academicYearState';
+import {
+  GESTAO_ADMIN_ROLES,
+  isNotificationForUser,
+  isNotificationReadByUser,
+  markNotificationAsRead,
+  playNotificationChime,
+  publishSchoolNotification,
+  subscribeSchoolNotifications,
+  triggerDesktopBrowserNotification,
+} from './lib/notificationService';
+import { computeSmartReminders } from './utils/smartReminders';
+import { NotificationCenterDrawer } from './components/NotificationCenterDrawer';
+import { NotificationToastStack } from './components/NotificationToastStack';
+import { computePlanningCompliance, extractTeacherAssignments } from './utils/planningUtils';
 import {
   Student,
   SchoolClass,
@@ -68,8 +139,34 @@ import {
   InterventionStage,
   UserRole,
   UserSession,
-  School as SchoolType
+  MasterOperationalRole,
+  DemoViewRole,
+  School as SchoolType,
+  PlanningDeadline,
+  PlanningDocument,
+  BimesterSynthesisSheet,
+  SchoolNotification,
+  DEFAULT_ACADEMIC_YEAR,
+  getSchoolAcademicCycle,
+  isAcademicYearArchived,
+  canUserAccessYear2027,
+  isAiEnabledForSchool,
+  canManageEducacaoEspecial
 } from './types';
+import {
+  DEMO_ACADEMIC_YEAR,
+  DEMO_SCHOOL_ID,
+  DEMO_SCHOOL_NAME,
+  activateDemoMode,
+  deactivateDemoMode,
+  getDemoSimulatedTeacherId,
+  getDemoSimulatedTeachers,
+  getDemoStore,
+  getDemoViewRole,
+  isDemoModeActive,
+  setDemoSimulatedTeacherId as persistDemoSimulatedTeacherId,
+  setDemoViewRole as persistDemoViewRole,
+} from './lib/demoSimulationStore';
 
 export default function App() {
   // Sessão institucional Google (Firebase Auth)
@@ -81,18 +178,37 @@ export default function App() {
     [firebaseUser]
   );
 
-  // Current logged in user session (Inicia nulo para exibir a tela de Login como página inicial)
-  const [currentUser, setCurrentUser] = useState<UserSession | null>(null);
+  // Sessão bruta autenticada via Google + papel operacional selecionado quando o usuário é Master Global
+  const [rawUser, setRawUser] = useState<UserSession | null>(null);
+  const [masterActingRole, setMasterActingRole] = useState<MasterOperationalRole>('super_admin');
+  const [isDemoMode, setIsDemoMode] = useState<boolean>(false);
+  const [demoViewRole, setDemoViewRoleState] = useState<DemoViewRole>(() => getDemoViewRole());
+  const [demoSimulatedTeacherId, setDemoSimulatedTeacherIdState] = useState<string | null>(() =>
+    isDemoModeActive() && getDemoViewRole() === 'professor' ? getDemoSimulatedTeacherId() : null
+  );
+  const preDemoSnapshotRef = useRef<{ schoolId: string; academicYear: number } | null>(null);
 
   // Módulos Consolidados de Navegação (Inicia na Tela Inicial)
   const [activeModule, setActiveModule] = useState<MainModuleType>('inicio');
-  const [subTabDiario, setSubTabDiario] = useState<'hub' | 'chamada' | 'portaria' | 'ausencias' | 'turmas'>('hub');
+  const [subTabDiario, setSubTabDiario] = useState<'hub' | 'chamada' | 'portaria' | 'ausencias'>('hub');
   const [subTabBuscaAtiva, setSubTabBuscaAtiva] = useState<'hub' | 'alertas' | 'casos'>('hub');
   const [ocorrenciasSubTab, setOcorrenciasSubTab] = useState<string>('hub');
+  const [planningInitialTab, setPlanningInitialTab] = useState<PlanningTabId>('hub');
+  const [relatoriosInitialTab, setRelatoriosInitialTab] = useState<string>('hub');
+  const [tutoriaInitialStudentId, setTutoriaInitialStudentId] = useState<string | null>(null);
+  const [planningDeadlines, setPlanningDeadlines] = useState<PlanningDeadline[]>([]);
+  const [planningDocuments, setPlanningDocuments] = useState<PlanningDocument[]>([]);
+  const [synthesisSheetsForReminders, setSynthesisSheetsForReminders] = useState<BimesterSynthesisSheet[]>([]);
+  const [rawNotifications, setRawNotifications] = useState<SchoolNotification[]>([]);
+  const [isNotificationDrawerOpen, setIsNotificationDrawerOpen] = useState(false);
+  const [liveToasts, setLiveToasts] = useState<SchoolNotification[]>([]);
+  const [remindersVersion, setRemindersVersion] = useState(0);
+  const seenNotificationIdsRef = useRef<Set<string>>(new Set());
+  const notificationFeedInitializedRef = useRef<boolean>(false);
   const [navHistory, setNavHistory] = useState<
     Array<{
       activeModule: MainModuleType;
-      subTabDiario: 'hub' | 'chamada' | 'portaria' | 'ausencias' | 'turmas';
+      subTabDiario: 'hub' | 'chamada' | 'portaria' | 'ausencias';
       subTabBuscaAtiva: 'hub' | 'alertas' | 'casos';
       ocorrenciasSubTab: string;
     }>
@@ -106,6 +222,9 @@ export default function App() {
   const lastAutoSyncRef = useRef<number>(0);
   const lastSyncStartRef = useRef<number>(0);
   const [isFirebaseStatusModalOpen, setIsFirebaseStatusModalOpen] = useState(false);
+  const [connectionSyncState, setConnectionSyncState] = useState<FirestoreSyncState>(() =>
+    getFirestoreSyncState()
+  );
   const [isUserManualModalOpen, setIsUserManualModalOpen] = useState(false);
   const [firebaseLoginSyncing, setFirebaseLoginSyncing] = useState(false);
   const [syncNotification, setSyncNotification] = useState<{
@@ -114,10 +233,118 @@ export default function App() {
     details?: string;
   } | null>(null);
 
-  // Escolas cadastradas e escola ativa (Multi-Tenant SaaS)
+  // Escolas cadastradas, escola ativa e ano letivo selecionado (2026 vigente por padrão)
   const [schools, setSchools] = useState<SchoolType[]>(() => storageService.getSchools());
   const [currentSchool, setCurrentSchool] = useState<SchoolType>(() => storageService.getActiveSchool());
+  const [activeAcademicYear, setActiveAcademicYear] = useState<number>(() => {
+    const initialSchool = storageService.getActiveSchool();
+    const cycle = getSchoolAcademicCycle(initialSchool);
+    storageService.setActiveAcademicYear(cycle.anoVigente);
+    return cycle.anoVigente;
+  });
   const [isSchoolSelectorOpen, setIsSchoolSelectorOpen] = useState(false);
+
+  // Lista de professores disponíveis exclusivamente na escola de simulação ativa (Demo 2027)
+  const demoSimulatedTeachers = useMemo(() => {
+    if (!isDemoMode || !isDemoModeActive()) return [];
+    return getDemoSimulatedTeachers();
+  }, [isDemoMode, syncVersion]);
+
+  const activeDemoSimulatedTeacher = useMemo(() => {
+    if (!isDemoMode || !isDemoModeActive() || demoViewRole !== 'professor') return null;
+    if (demoSimulatedTeachers.length === 0) return null;
+    if (demoSimulatedTeacherId) {
+      const matched = demoSimulatedTeachers.find(t => t.id === demoSimulatedTeacherId);
+      if (matched) return matched;
+    }
+    return demoSimulatedTeachers[0];
+  }, [isDemoMode, demoViewRole, demoSimulatedTeacherId, demoSimulatedTeachers]);
+
+  const resolveEffectiveSession = useCallback(
+    (baseUser: UserSession | null): UserSession | null => {
+      if (!baseUser) return null;
+      const isMaster =
+        baseUser.isMasterAccount === true ||
+        baseUser.baseRole === 'super_admin' ||
+        baseUser.role === 'super_admin' ||
+        baseUser.isUniversal === true;
+      if (!isMaster) {
+        return {
+          ...baseUser,
+          schoolId: currentSchool.id,
+          schoolName: currentSchool.name,
+        };
+      }
+      if (isDemoMode) {
+        if (demoViewRole === 'professor' && activeDemoSimulatedTeacher) {
+          return {
+            ...baseUser,
+            id: activeDemoSimulatedTeacher.id,
+            uid: activeDemoSimulatedTeacher.id,
+            username: activeDemoSimulatedTeacher.username,
+            name: activeDemoSimulatedTeacher.name,
+            email: activeDemoSimulatedTeacher.email,
+            baseRole: 'super_admin',
+            isMasterAccount: true,
+            role: 'professor',
+            roleLabel: activeDemoSimulatedTeacher.roleLabel,
+            isUniversal: false,
+            isAeeSpecialist: activeDemoSimulatedTeacher.isAeeSpecialist,
+            area: activeDemoSimulatedTeacher.area,
+            disciplines: activeDemoSimulatedTeacher.disciplines,
+            linkedClassIds: activeDemoSimulatedTeacher.linkedClassIds,
+            simulatedMasterName: baseUser.name,
+            schoolId: DEMO_SCHOOL_ID,
+            schoolName: DEMO_SCHOOL_NAME,
+          };
+        }
+        return {
+          ...baseUser,
+          baseRole: 'super_admin',
+          isMasterAccount: true,
+          role: demoViewRole,
+          roleLabel: getRoleLabel(demoViewRole),
+          isUniversal: false,
+          isAeeSpecialist: false,
+          area: undefined,
+          disciplines: undefined,
+          linkedClassIds: undefined,
+          simulatedMasterName: baseUser.name,
+          schoolId: DEMO_SCHOOL_ID,
+          schoolName: DEMO_SCHOOL_NAME,
+        };
+      }
+      const activeRole: MasterOperationalRole = masterActingRole || 'super_admin';
+      const actingAsMaster = activeRole === 'super_admin';
+      return {
+        ...baseUser,
+        baseRole: 'super_admin',
+        isMasterAccount: true,
+        actingAsRole: activeRole,
+        role: activeRole,
+        roleLabel: getRoleLabel(activeRole),
+        isUniversal: actingAsMaster ? true : undefined,
+        schoolId: currentSchool.id,
+        schoolName: currentSchool.name,
+      };
+    },
+    [
+      masterActingRole,
+      isDemoMode,
+      demoViewRole,
+      activeDemoSimulatedTeacher,
+      currentSchool.id,
+      currentSchool.name,
+    ]
+  );
+
+  // Sessão efetiva utilizada em toda a interface, permissões, menus e registros:
+  // Quando o Master Global seleciona "PAAC", "Direção/Admin" ou "Professor", a interface e os
+  // registros assumem integralmente o perfil escolhido na unidade ativa, mantendo isMasterAccount=true.
+  const currentUser = useMemo<UserSession | null>(
+    () => resolveEffectiveSession(rawUser),
+    [rawUser, resolveEffectiveSession]
+  );
 
   // Core data states
   const [schoolInfo, setSchoolInfo] = useState(() => {
@@ -137,19 +364,68 @@ export default function App() {
   const [students, setStudents] = useState<Student[]>([]);
   const [alerts, setAlerts] = useState<ParentAlert[]>([]);
   const [interventions, setInterventions] = useState<InterventionCase[]>([]);
+  const [buscaAtivaRondaFilter, setBuscaAtivaRondaFilter] = useState<{
+    studentIds: string[];
+    date: string;
+  } | null>(null);
   const [monthlyReport, setMonthlyReport] = useState<MonthlyPedagogicalReport | null>(null);
   const [selectedMonthIndex, setSelectedMonthIndex] = useState<number>(9);
 
-  // Carregamento direto, completo e em tempo real da base de dados do Firebase Firestore
-  const loadAllFromFirebaseDirectly = useCallback(async (isExplicitLogin = false, targetSchoolId?: string, forceRefresh = false): Promise<boolean> => {
+  // Carregamento direto, completo e em tempo real da base de dados do Firebase Firestore (isolado por escola + ano letivo)
+  const loadAllFromFirebaseDirectly = useCallback(async (
+    isExplicitLogin = false,
+    targetSchoolId?: string,
+    forceRefresh = false,
+    targetAcademicYear?: number
+  ): Promise<boolean> => {
     setIsRefreshing(true);
+    setManualSyncInProgress(true);
     if (isExplicitLogin) {
       setFirebaseLoginSyncing(true);
     }
+    const startedInDemo = isDemoModeActive();
+    if (startedInDemo) {
+      const store = getDemoStore();
+      const demoSchool = store.schools[0];
+      const demoYear = targetAcademicYear ?? getActiveAcademicYear();
+      storageService.setActiveAcademicYear(demoYear);
+      syncSchoolArchivedYears(demoSchool);
+      const demoClasses = storageService.getClasses(DEMO_SCHOOL_ID, demoYear);
+      const demoStudents = storageService.getStudents(undefined, DEMO_SCHOOL_ID, demoYear);
+      const demoAlerts = storageService.getAlerts(DEMO_SCHOOL_ID, demoYear);
+      const demoInterventions = storageService.getInterventions(DEMO_SCHOOL_ID, demoYear);
+      setSchools([...store.schools]);
+      setCurrentSchool(demoSchool);
+      setActiveAcademicYear(demoYear);
+      setClasses(demoClasses);
+      setStudents(demoStudents);
+      setAlerts(demoAlerts);
+      setInterventions(demoInterventions);
+      setSelectedClassId(prev =>
+        !prev || !demoClasses.some(c => c.id === prev) ? (demoClasses[0]?.id || '') : prev
+      );
+      setSchoolInfo({
+        schoolName: demoSchool?.name || DEMO_SCHOOL_NAME,
+        lastUpdated: new Date().toISOString(),
+        totalStudents: demoStudents.length,
+        totalClasses: demoClasses.length,
+        activeAlertsCount: demoAlerts.length,
+        activeCasesCount: demoInterventions.length,
+      });
+      setSyncVersion(v => v + 1);
+      setIsRefreshing(false);
+      setManualSyncInProgress(false);
+      setFirebaseLoginSyncing(false);
+      return true;
+    }
+
     const sId = targetSchoolId || storageService.getActiveSchoolId();
+    const year = targetAcademicYear ?? storageService.getActiveAcademicYear();
+    storageService.setActiveAcademicYear(year);
     lastSyncStartRef.current = Date.now();
     try {
       const res = await firestoreService.getAllDataDirectly(sId, forceRefresh, (priority) => {
+        if (isDemoModeActive()) return;
         if (priority.schools && priority.schools.length > 0) {
           setSchools(priority.schools);
           storageService.setSchools(priority.schools);
@@ -159,21 +435,30 @@ export default function App() {
             setSchoolInfo(prev => ({ ...prev, schoolName: found.name }));
           }
         }
-        if (priority.classes && priority.classes.length > 0) {
-          setClasses(priority.classes);
-          storageService.setClasses(priority.classes, sId);
-          setSelectedClassId(prev => (!prev || !priority.classes.some((c: any) => c.id === prev) ? priority.classes[0].id : prev));
+        if (Array.isArray(priority.classes) && (year >= 2027 || priority.classes.length > 0)) {
+          const strictPriorityClasses = priority.classes.filter((c: any) =>
+            matchesAcademicYear(c?.anoLetivo, year)
+          );
+          setClasses(strictPriorityClasses);
+          storageService.setClasses(strictPriorityClasses, sId, year);
+          setSelectedClassId(prev =>
+            strictPriorityClasses.length === 0
+              ? ''
+              : !prev || !strictPriorityClasses.some((c: any) => c.id === prev)
+              ? strictPriorityClasses[0].id
+              : prev
+          );
         }
         if (priority.users && priority.users.length > 0) {
           storageService.setUsers(priority.users);
         }
         if (priority.alerts && priority.alerts.length > 0) {
           setAlerts(priority.alerts);
-          storageService.setAlerts(priority.alerts, sId);
+          storageService.setAlerts(priority.alerts, sId, year);
         }
         if (priority.interventions && priority.interventions.length > 0) {
           setInterventions(priority.interventions);
-          storageService.setInterventions(priority.interventions, sId);
+          storageService.setInterventions(priority.interventions, sId, year);
         }
         if (priority.ocorrencias) {
           salvarCacheOcorrencias(priority.ocorrencias, sId);
@@ -181,9 +466,12 @@ export default function App() {
         if (priority.tablets) {
           salvarCacheTablets(priority.tablets, sId);
         }
-        setSyncVersion(v => v + 1);
-        window.dispatchEvent(new CustomEvent('sigaescola-data-synced'));
-      });
+        if (isExplicitLogin) {
+          setSyncVersion(v => v + 1);
+          window.dispatchEvent(new CustomEvent('sigaescola-data-synced', { detail: { scope: 'full', academicYear: year } }));
+        }
+      }, year);
+      if (isDemoModeActive()) return false;
       if (res.success) {
         if (res.schools && res.schools.length > 0) {
           setSchools(res.schools);
@@ -194,23 +482,41 @@ export default function App() {
             setSchoolInfo(prev => ({ ...prev, schoolName: found.name }));
           }
         }
-        if (res.classes && res.classes.length > 0) {
-          setClasses(res.classes);
-          storageService.setClasses(res.classes, sId);
-          setSelectedClassId(prev => (!prev || !res.classes.some((c: any) => c.id === prev) ? res.classes[0].id : prev));
-        } else {
-          const localClasses = storageService.getClasses(sId);
-          setClasses(localClasses);
-          setSelectedClassId(prev => {
-            if (localClasses.length === 0) return '';
-            return !prev || !localClasses.some((c: any) => c.id === prev) ? localClasses[0].id : prev;
-          });
+        if (Array.isArray(res.classes)) {
+          const strictYearClasses = res.classes.filter(c => matchesAcademicYear(c.anoLetivo, year));
+          if (year >= 2027 || strictYearClasses.length > 0) {
+            setClasses(strictYearClasses);
+            storageService.setClasses(strictYearClasses, sId, year);
+            setSelectedClassId(prev => {
+              if (strictYearClasses.length === 0) return '';
+              return !prev || !strictYearClasses.some((c: any) => c.id === prev)
+                ? strictYearClasses[0].id
+                : prev;
+            });
+          } else {
+            const localClasses = storageService.getClasses(sId, year);
+            setClasses(localClasses);
+            setSelectedClassId(prev => {
+              if (localClasses.length === 0) return '';
+              return !prev || !localClasses.some((c: any) => c.id === prev) ? localClasses[0].id : prev;
+            });
+          }
         }
-        if (res.students) {
-          const stList = res.students.length > 0 ? res.students : storageService.getStudents(undefined, sId);
-          setStudents(stList);
-          if (res.students.length > 0) {
-            storageService.setStudents(res.students, sId);
+        if (Array.isArray(res.students)) {
+          const strictYearStudents = res.students.filter(s => matchesAcademicYear(s.anoLetivo, year));
+          if (year >= 2027) {
+            // Para 2027+, a nuvem é fonte única de verdade (inclusive 0 alunos) — nunca herda cache antigo ou de 2026
+            setStudents(strictYearStudents);
+            storageService.setStudents(strictYearStudents, sId, year);
+          } else {
+            const stList =
+              strictYearStudents.length > 0
+                ? strictYearStudents
+                : storageService.getStudents(undefined, sId, year);
+            setStudents(stList);
+            if (strictYearStudents.length > 0) {
+              storageService.setStudents(strictYearStudents, sId, year);
+            }
           }
         }
         if (res.users && res.users.length > 0) {
@@ -218,24 +524,24 @@ export default function App() {
         }
         if (res.alerts && res.alerts.length > 0) {
           setAlerts(res.alerts);
-          storageService.setAlerts(res.alerts, sId);
+          storageService.setAlerts(res.alerts, sId, year);
         } else {
-          setAlerts(storageService.getAlerts(sId));
+          setAlerts(year >= 2027 ? [] : storageService.getAlerts(sId, year));
         }
         if (Array.isArray(res.attendance)) {
-          storageService.setAttendanceRecords(deduplicateAttendanceRecords(res.attendance), sId);
+          storageService.setAttendanceRecords(deduplicateAttendanceRecords(res.attendance), sId, year);
         }
         if (res.interventions && res.interventions.length > 0) {
           setInterventions(res.interventions);
-          storageService.setInterventions(res.interventions, sId);
+          storageService.setInterventions(res.interventions, sId, year);
         } else {
-          setInterventions(storageService.getInterventions(sId));
+          setInterventions(year >= 2027 ? [] : storageService.getInterventions(sId, year));
         }
         if (res.gate && res.gate.length > 0) {
-          const localGate = storageService.getGateRecords(undefined, undefined, sId);
+          const localGate = storageService.getGateRecords(undefined, undefined, sId, year);
           const cloudIds = new Set(res.gate.map(g => g.id));
           const mergedGate = [...res.gate, ...localGate.filter(g => !cloudIds.has(g.id))];
-          storageService.setGateRecords(mergedGate, sId);
+          storageService.setGateRecords(mergedGate, sId, year);
         }
         if (res.ocorrencias) {
           salvarCacheOcorrencias(res.ocorrencias, sId);
@@ -244,25 +550,29 @@ export default function App() {
           salvarCacheTablets(res.tablets, sId);
         }
         if (res.calendar) {
-          storageService.setSchoolCalendar(res.calendar, sId);
+          storageService.setSchoolCalendar(res.calendar, sId, year);
         }
         if (res.teacherSchedules && res.teacherSchedules.length > 0) {
-          storageService.setTeacherSchedules(res.teacherSchedules, sId);
+          storageService.setTeacherSchedules(res.teacherSchedules, sId, year);
         }
         if (res.timetableWorkspace) {
-          storageService.setTimetableWorkspace(res.timetableWorkspace, sId);
+          storageService.setTimetableWorkspace(res.timetableWorkspace, sId, year);
         }
 
         setSchoolInfo(prev => ({
           ...prev,
-          totalStudents: res.students?.length || prev.totalStudents,
-          totalClasses: res.classes?.length || prev.totalClasses,
+          totalStudents: Array.isArray(res.students) ? res.students.filter(s => matchesAcademicYear(s.anoLetivo, year)).length : prev.totalStudents,
+          totalClasses: Array.isArray(res.classes) ? res.classes.filter(c => matchesAcademicYear(c.anoLetivo, year)).length : prev.totalClasses,
           lastUpdated: new Date().toISOString()
         }));
 
         lastAutoSyncRef.current = Date.now();
         setSyncVersion(v => v + 1);
-        window.dispatchEvent(new CustomEvent('sigaescola-data-synced'));
+        window.dispatchEvent(
+          new CustomEvent('sigaescola-data-synced', {
+            detail: { scope: 'full', forceServer: forceRefresh },
+          })
+        );
 
         if (isExplicitLogin) {
           setSyncNotification({
@@ -301,6 +611,7 @@ export default function App() {
       }
     } finally {
       setIsRefreshing(false);
+      setManualSyncInProgress(false);
       setFirebaseLoginSyncing(false);
     }
     return false;
@@ -346,18 +657,79 @@ export default function App() {
       const sId = currentSchool?.id || storageService.getActiveSchoolId();
       const schoolsData = storageService.getSchools();
       const activeSchoolData = storageService.getActiveSchool(sId);
-      const classesData = storageService.getClasses(sId);
-      const studentsData = storageService.getStudents(undefined, sId);
-      const usersData = storageService.getUsers(sId);
-      const attendanceData = storageService.getAttendanceRecords(undefined, undefined, sId);
-      const alertsData = storageService.getAlerts(sId);
-      const interventionsData = storageService.getInterventions(sId);
-      const gateData = storageService.getGateRecords(undefined, undefined, sId);
-      const calendarData = storageService.getSchoolCalendar(sId);
-      const teacherSchedulesData = storageService.getTeacherSchedules(sId);
-      const timetableData = storageService.getTimetableWorkspace(sId);
-      const ocorrenciasData = lerCacheOcorrencias(sId);
-      const tabletsData = lerCacheTablets(sId);
+      const classesData = storageService.getClasses(sId, activeAcademicYear);
+      const studentsData = storageService.getStudents(undefined, sId, activeAcademicYear);
+      const usersData = storageService.getUsers(sId, activeAcademicYear);
+      const attendanceData = storageService.getAttendanceRecords(undefined, undefined, sId, activeAcademicYear);
+      const alertsData = storageService.getAlerts(sId, activeAcademicYear);
+      const interventionsData = storageService.getInterventions(sId, activeAcademicYear);
+      const gateData = storageService.getGateRecords(undefined, undefined, sId, activeAcademicYear);
+      const calendarData = storageService.getSchoolCalendar(sId, activeAcademicYear);
+      const teacherSchedulesData = storageService.getTeacherSchedules(sId, activeAcademicYear);
+      const timetableData = storageService.getTimetableWorkspace(sId, activeAcademicYear);
+      const rawOcorrenciasData = lerCacheOcorrencias(sId);
+      const ocorrenciasData = rawOcorrenciasData
+        ? {
+            ...rawOcorrenciasData,
+            registros: Array.isArray(rawOcorrenciasData.registros)
+              ? rawOcorrenciasData.registros.filter((r: any) =>
+                  matchesAcademicYear(r?.anoLetivo, activeAcademicYear)
+                )
+              : [],
+          }
+        : rawOcorrenciasData;
+      const rawTabletsData = lerCacheTablets(sId);
+      const tabletsData = rawTabletsData
+        ? {
+            ...rawTabletsData,
+            agendamentos: Array.isArray(rawTabletsData.agendamentos)
+              ? rawTabletsData.agendamentos.filter((a: any) =>
+                  matchesAcademicYear(
+                    a?.anoLetivo ??
+                      (typeof a?.data === 'string' && /^\d{4}/.test(a.data)
+                        ? Number(a.data.slice(0, 4))
+                        : undefined),
+                    activeAcademicYear
+                  )
+                )
+              : [],
+          }
+        : rawTabletsData;
+
+      // Módulos recentes isolados por schoolId e anoLetivo ativo (respeitando LGPD em PAEE)
+      const tutoriaRegistros = tutoriaFirestoreService.getCachedRegistros(sId, activeAcademicYear);
+      const tutoriaVagas = tutoriaFirestoreService.getCachedVagas(sId, activeAcademicYear);
+      const tutoriaEscolhas = tutoriaFirestoreService.getCachedEscolhas(sId, activeAcademicYear);
+      const tutoriaCiclo = tutoriaFirestoreService.getCachedCiclo(sId, activeAcademicYear);
+
+      const allowConfidentialPaee = canManageEducacaoEspecial(currentUser);
+      const educacaoEspecialPlanos = educacaoEspecialFirestoreService.getCachedPlanos(
+        sId,
+        activeAcademicYear,
+        allowConfidentialPaee
+      );
+      const educacaoEspecialAtendimentos = educacaoEspecialFirestoreService.getCachedAtendimentos(
+        sId,
+        activeAcademicYear
+      );
+
+      const planejamentoPrazos = planningFirestoreService
+        .getCachedDeadlines(sId)
+        .filter(item => matchesAcademicYear(item.anoLetivo, activeAcademicYear));
+      const planejamentoDocumentos = planningFirestoreService
+        .getCachedDocuments(sId)
+        .filter(item => matchesAcademicYear(item.anoLetivo, activeAcademicYear));
+      const curriculoPriorizado = planningFirestoreService
+        .getCachedCurricula(sId)
+        .filter(item => matchesAcademicYear(item.anoLetivo, activeAcademicYear));
+
+      const agendaDocente = planningFirestoreService
+        .getCachedAgenda(sId)
+        .filter(item => matchesAcademicYear(item.anoLetivo, activeAcademicYear));
+
+      const sinteseBimestral = sinteseFirestoreService
+        .getCachedSheets(sId)
+        .filter(item => matchesAcademicYear(item.anoLetivo, activeAcademicYear));
 
       const ocorrenciasCount = Array.isArray(ocorrenciasData?.registros) ? ocorrenciasData.registros.length : 0;
       const tabletsCount = Array.isArray(tabletsData?.agendamentos) ? tabletsData.agendamentos.length : 0;
@@ -368,7 +740,7 @@ export default function App() {
       const timeStamp = `${String(now.getHours()).padStart(2, '0')}h${String(now.getMinutes()).padStart(2, '0')}`;
 
       const backupPayload = {
-        backupVersion: '1.0',
+        backupVersion: '2.0',
         app: 'EduScope 360',
         exportedAt: now.toISOString(),
         exportedAtLocal: now.toLocaleString('pt-BR'),
@@ -380,6 +752,7 @@ export default function App() {
         },
         schoolId: sId,
         schoolName: activeSchoolData?.name || currentSchool?.name || sId,
+        anoLetivo: activeAcademicYear,
         summary: {
           classes: classesData.length,
           students: studentsData.length,
@@ -392,6 +765,16 @@ export default function App() {
           agendamentosEquipamentos: tabletsCount,
           equipamentosCadastrados: equipamentosCount,
           teacherSchedules: teacherSchedulesData.length,
+          tutoriaRegistros: tutoriaRegistros.length,
+          tutoriaVagas: tutoriaVagas.length,
+          tutoriaEscolhas: tutoriaEscolhas.length,
+          educacaoEspecialPlanos: educacaoEspecialPlanos.length,
+          educacaoEspecialAtendimentos: educacaoEspecialAtendimentos.length,
+          planejamentoPrazos: planejamentoPrazos.length,
+          planejamentoDocumentos: planejamentoDocumentos.length,
+          curriculoPriorizado: curriculoPriorizado.length,
+          agendaDocente: agendaDocente.length,
+          sinteseBimestral: sinteseBimestral.length,
         },
         data: {
           schools: schoolsData,
@@ -408,13 +791,30 @@ export default function App() {
           timetableWorkspace: timetableData,
           ocorrencias: ocorrenciasData,
           tablets: tabletsData,
+          tutoria: {
+            ciclo: tutoriaCiclo,
+            vagas: tutoriaVagas,
+            escolhas: tutoriaEscolhas,
+            registros: tutoriaRegistros,
+          },
+          educacaoEspecial: {
+            planos: educacaoEspecialPlanos,
+            atendimentos: educacaoEspecialAtendimentos,
+          },
+          planejamentoPedagogico: {
+            prazos: planejamentoPrazos,
+            documentos: planejamentoDocumentos,
+            curriculoPriorizado,
+          },
+          agendaDocente,
+          sinteseBimestral,
         },
       };
 
       const safeSchoolSlug = (activeSchoolData?.id || sId || 'escola')
         .toLowerCase()
         .replace(/[^a-z0-9-_]+/g, '-');
-      const fileName = `backup-eduscope360-${safeSchoolSlug}-${dateStamp}_${timeStamp}.json`;
+      const fileName = `backup-eduscope360-${safeSchoolSlug}-${activeAcademicYear}-${dateStamp}_${timeStamp}.json`;
 
       const jsonStr = JSON.stringify(backupPayload, null, 2);
       const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
@@ -430,7 +830,7 @@ export default function App() {
       setSyncNotification({
         type: 'success',
         message: 'Backup de Segurança Offline baixado com sucesso!',
-        details: `Arquivo ${fileName} salvo no seu computador com ${classesData.length} turmas, ${studentsData.length} estudantes, ${interventionsData.length} intervenções, ${ocorrenciasCount} ocorrências, ${tabletsCount} agendamentos de equipamentos e ${attendanceData.length} chamadas.`
+        details: `Arquivo ${fileName} salvo com ${classesData.length} turmas, ${studentsData.length} estudantes, ${interventionsData.length} intervenções, ${ocorrenciasCount} ocorrências, ${tutoriaRegistros.length} registros de tutoria, ${educacaoEspecialPlanos.length} planos PAEE, ${planejamentoDocumentos.length} planejamentos, ${agendaDocente.length} registros de agenda e ${sinteseBimestral.length} sínteses bimestrais.`
       });
       setTimeout(() => setSyncNotification(null), 9000);
     } catch (error: any) {
@@ -442,7 +842,7 @@ export default function App() {
       });
       setTimeout(() => setSyncNotification(null), 7000);
     }
-  }, [currentUser, currentSchool]);
+  }, [currentUser, currentSchool, activeAcademicYear]);
 
   // Usuários com perfil de Professor jamais têm acesso a telefones de responsáveis (LGPD escolar)
   // Podem apenas visualizar o status de frequência, turma, ausências e justificativas
@@ -456,15 +856,20 @@ export default function App() {
     return students;
   }, [students, currentUser?.role]);
 
-  // Apenas estudantes com matrícula ativa (exclui estudantes transferidos das chamadas e métricas ativas)
+  // Apenas estudantes com matrícula ativa (exclui transferidos e concluintes das chamadas e métricas ativas)
   const activeStudents = useMemo(
-    () => students.filter(s => s.status !== 'transferido'),
+    () => students.filter(s => s.status !== 'transferido' && s.status !== 'concluinte'),
     [students]
   );
 
   const visibleActiveStudents = useMemo(
-    () => visibleStudents.filter(s => s.status !== 'transferido'),
+    () => visibleStudents.filter(s => s.status !== 'transferido' && s.status !== 'concluinte'),
     [visibleStudents]
+  );
+
+  const criticalStudentsTotal = useMemo(
+    () => activeStudents.filter(s => s.riskLevel === 'critico').length,
+    [activeStudents]
   );
 
   // Modals state
@@ -472,7 +877,6 @@ export default function App() {
   const [isNewAlertModalOpen, setIsNewAlertModalOpen] = useState(false);
   const [isRegistrationModalOpen, setIsRegistrationModalOpen] = useState(false);
   const [isWhatsAppModalOpen, setIsWhatsAppModalOpen] = useState(false);
-  const [isLoginModalOpen, setIsLoginModalOpen] = useState(false);
   const [isSeducReportModalOpen, setIsSeducReportModalOpen] = useState(false);
   const [isResetConfirmOpen, setIsResetConfirmOpen] = useState(false);
   const [isWipeAllConfirmOpen, setIsWipeAllConfirmOpen] = useState(false);
@@ -481,9 +885,16 @@ export default function App() {
   const [roleRestrictionNotice, setRoleRestrictionNotice] = useState<string | null>(null);
   const [preSelectedStudentForAlert, setPreSelectedStudentForAlert] = useState<Student | null>(null);
   const [automatedAlertsTriggered, setAutomatedAlertsTriggered] = useState<ParentAlert[]>([]);
+  const [gradeCalendarioInitialTab, setGradeCalendarioInitialTab] = useState<ActiveTimetableTab | undefined>(undefined);
+  const [systemManagerInitialTab, setSystemManagerInitialTab] = useState<SystemConfigSubTab | undefined>(undefined);
+  const [timetableSyncVersion, setTimetableSyncVersion] = useState(0);
+  const [dismissedSubBannerSig, setDismissedSubBannerSig] = useState('');
+  const [isAcknowledgingBannerSub, setIsAcknowledgingBannerSub] = useState(false);
+  const [moduleHubResetTick, setModuleHubResetTick] = useState(0);
 
   // Modal de Restauração de Backup JSON para o Firebase Cloud
   const [isRestoreBackupModalOpen, setIsRestoreBackupModalOpen] = useState(false);
+  const [restoreExplicitConfirmed, setRestoreExplicitConfirmed] = useState(false);
   const [restoreDraft, setRestoreDraft] = useState<{
     ocorrencias: any | null;
     tablets: any | null;
@@ -622,6 +1033,7 @@ export default function App() {
       return;
     }
     setRestoreError(null);
+    setRestoreExplicitConfirmed(false);
     setIsRestoreBackupModalOpen(true);
   };
 
@@ -643,10 +1055,11 @@ export default function App() {
       if (restoreDraft.ocorrencias) {
         const payloadOc = {
           ...restoreDraft.ocorrencias,
+          anoLetivo: activeAcademicYear,
           registros: Array.isArray(restoreDraft.ocorrencias.registros) ? restoreDraft.ocorrencias.registros : [],
         };
-        await firestoreService.saveOcorrencias(payloadOc, sId);
-        salvarCacheOcorrencias(payloadOc, sId);
+        await firestoreService.saveOcorrencias(payloadOc, sId, activeAcademicYear);
+        salvarCacheOcorrencias(payloadOc, sId, activeAcademicYear);
         const latestOc = extractLatestDateLabel(payloadOc.registros, ['data', 'criadoEm', 'updatedAt', 'timestamp']);
         restoredParts.push(`${payloadOc.registros.length} ocorrências (até ${latestOc})`);
       }
@@ -654,26 +1067,36 @@ export default function App() {
       if (restoreDraft.tablets) {
         const payloadTab = {
           ...restoreDraft.tablets,
+          anoLetivo: activeAcademicYear,
           agendamentos: Array.isArray(restoreDraft.tablets.agendamentos) ? restoreDraft.tablets.agendamentos : [],
           equipamentos: Array.isArray(restoreDraft.tablets.equipamentos) ? restoreDraft.tablets.equipamentos : [],
         };
-        await firestoreService.saveTablets(payloadTab, sId);
-        salvarCacheTablets(payloadTab, sId);
+        await firestoreService.saveTablets(payloadTab, sId, activeAcademicYear);
+        salvarCacheTablets(payloadTab, sId, activeAcademicYear);
         const latestTab = extractLatestDateLabel(payloadTab.agendamentos, ['data', 'criadoEm', 'updatedAt']);
         restoredParts.push(`${payloadTab.agendamentos.length} agendamentos de equipamentos (até ${latestTab})`);
       }
 
+      void registrarAuditoria(
+        'RESTAUROU_BACKUP_JSON',
+        'painel_master',
+        `${sId}_${activeAcademicYear}`,
+        `Restauração de backup legado confirmada por ${currentUser?.name || 'Operador'} para escola ${sId} (Ano ${activeAcademicYear}): ${restoredParts.join(' e ')}.`,
+        { schoolId: sId, userRole: currentUser?.role, operatorName: currentUser?.name }
+      );
+
       await fetchData();
       setSyncVersion(v => v + 1);
-      window.dispatchEvent(new CustomEvent('sigaescola-data-synced'));
+      window.dispatchEvent(new CustomEvent('sigaescola-data-synced', { detail: { scope: 'full' } }));
 
       setIsRestoreBackupModalOpen(false);
+      setRestoreExplicitConfirmed(false);
       setRestoreDraft({ ocorrencias: null, tablets: null });
       setRestorePasteText('');
       setSyncNotification({
         type: 'success',
         message: 'Backup restaurado com sucesso no Firebase Cloud!',
-        details: `Dados gravados definitivamente na nuvem e sincronizados localmente: ${restoredParts.join(' e ')}. Todos os computadores da escola já podem acessar os registros restaurados.`
+        details: `Dados gravados definitivamente na nuvem (Ano ${activeAcademicYear}) e sincronizados localmente: ${restoredParts.join(' e ')}. Todos os computadores da escola já podem acessar os registros restaurados.`
       });
       setTimeout(() => setSyncNotification(null), 12000);
     } catch (error: any) {
@@ -741,21 +1164,24 @@ export default function App() {
       setFirebaseUser(fbUser);
       setAuthReady(true);
       if (!fbUser) {
-        setCurrentUser(null);
+        setRawUser(null);
+        setMasterActingRole('super_admin');
       }
     });
     return () => unsubscribe();
   }, []);
 
-  // Carrega cache local imediato e sincroniza integralmente com o Firebase assim que o usuário Google estiver verificado
+  // Carrega cache local imediato (limpando eventuais alunos clonados de 2027) e sincroniza integralmente com o Firebase
   useEffect(() => {
+    storageService.purgeAutoClonedStudents2027FromLocalCache();
     const sId = storageService.getActiveSchoolId();
-    const localClasses = storageService.getClasses(sId);
-    const localStudents = storageService.getStudents(undefined, sId);
+    const currentYear = storageService.getActiveAcademicYear();
+    const localClasses = storageService.getClasses(sId, currentYear);
+    const localStudents = storageService.getStudents(undefined, sId, currentYear);
     setClasses(localClasses);
     setStudents(localStudents);
-    setAlerts(storageService.getAlerts(sId));
-    setInterventions(storageService.getInterventions(sId));
+    setAlerts(storageService.getAlerts(sId, currentYear));
+    setInterventions(storageService.getInterventions(sId, currentYear));
     setSchoolInfo(storageService.getSchoolInfo(sId));
     setMonthlyReport(storageService.getMonthlyReport(selectedMonthIndex));
     setSelectedClassId(prev => {
@@ -763,7 +1189,7 @@ export default function App() {
       return !prev || !localClasses.some(c => c.id === prev) ? localClasses[0].id : prev;
     });
 
-    if (!isFirebaseVerified) return;
+    if (!isFirebaseVerified || isDemoMode || isDemoModeActive()) return;
 
     validateFirestoreStartupConnection();
     loadAllFromFirebaseDirectly(false, undefined, true).then((loaded) => {
@@ -771,15 +1197,16 @@ export default function App() {
         fetchQuotaStatus();
       }
     });
-  }, [isFirebaseVerified, loadAllFromFirebaseDirectly, fetchQuotaStatus]);
+  }, [isFirebaseVerified, isDemoMode, loadAllFromFirebaseDirectly, fetchQuotaStatus]);
 
-  // Sincronização automática entre múltiplos computadores (ao voltar à aba, reconectar e periodicamente a cada 2 min)
+  // Sincronização automática entre múltiplos computadores (ao voltar à aba, reconectar e periodicamente a cada 5 min)
   useEffect(() => {
-    if (!isFirebaseVerified) return;
-    const AUTO_SYNC_MIN_INTERVAL_MS = 30 * 1000;
-    const PERIODIC_SYNC_INTERVAL_MS = 120 * 1000;
+    if (!isFirebaseVerified || isDemoMode || isDemoModeActive()) return;
+    const AUTO_SYNC_MIN_INTERVAL_MS = 180 * 1000;
+    const PERIODIC_SYNC_INTERVAL_MS = 300 * 1000;
 
     const triggerBackgroundSyncIfStale = () => {
+      if (isDemoModeActive()) return;
       if (document.visibilityState && document.visibilityState !== 'visible') return;
       const elapsed = Date.now() - lastAutoSyncRef.current;
       if (elapsed < AUTO_SYNC_MIN_INTERVAL_MS) return;
@@ -821,10 +1248,15 @@ export default function App() {
       window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('online', handleOnline);
     };
-  }, [isFirebaseVerified, loadAllFromFirebaseDirectly]);
+  }, [isFirebaseVerified, isDemoMode, loadAllFromFirebaseDirectly]);
 
-  // Escuta em tempo real (onSnapshot) dos lançamentos de frequência da escola ativa
-  // Garante que qualquer chamada lançada pela secretaria/AOE apareça imediatamente em todos os computadores
+  // Monitora o estado de conexão (Online / Modo Offline / Sincronizando pendências) do Firestore
+  useEffect(() => {
+    return subscribeFirestoreSyncStatus(setConnectionSyncState);
+  }, []);
+
+  // Escuta em tempo real (onSnapshot) EXCLUSIVA do Controle de Portaria do dia atual
+  // Mantém a portaria instantânea entre dispositivos com custo mínimo (somente registros de hoje)
   useEffect(() => {
     if (!isFirebaseVerified || !currentUser || currentUser.isUniversal || currentUser.role === 'super_admin') {
       return;
@@ -832,55 +1264,633 @@ export default function App() {
     const targetSchoolId = currentSchool?.id || storageService.getActiveSchoolId();
     if (!targetSchoolId) return;
 
-    const unsubscribe = firestoreService.subscribeAttendanceRecords(targetSchoolId, (cloudRecords) => {
-      storageService.setAttendanceRecords(cloudRecords, targetSchoolId);
-      setSyncVersion(v => v + 1);
-      window.dispatchEvent(new CustomEvent('sigaescola-data-synced'));
-    });
+    const todayStr = getLocalTodayStr();
+    let gateTimer: number | null = null;
+    let lastGateSignature = '';
+
+    const unsubscribe = firestoreService.subscribeTodayGateRecords(targetSchoolId, todayStr, (todayCloudRecords) => {
+      const nextSig = todayCloudRecords
+        .map(r => `${r.id}|${r.date}|${r.time}|${r.type}|${r.reason || ''}`)
+        .join(';;');
+      if (nextSig === lastGateSignature) return;
+      lastGateSignature = nextSig;
+
+      if (gateTimer !== null) {
+        window.clearTimeout(gateTimer);
+      }
+      gateTimer = window.setTimeout(() => {
+        gateTimer = null;
+        if (isDemoModeActive() && targetSchoolId !== DEMO_SCHOOL_ID) return;
+        const localAll = storageService.getGateRecords(undefined, undefined, targetSchoolId);
+        // Preserva registros históricos de outros dias e substitui os do dia atual pela fotografia em tempo real
+        const otherDays = localAll.filter(r => r.date !== todayStr);
+        const merged = [...todayCloudRecords, ...otherDays];
+        storageService.setGateRecords(merged, targetSchoolId);
+        setSyncVersion(v => v + 1);
+        window.dispatchEvent(new CustomEvent('sigaescola-data-synced', { detail: { scope: 'gate', academicYear: activeAcademicYear } }));
+      }, 200);
+    }, activeAcademicYear);
 
     return () => {
+      if (gateTimer !== null) {
+        window.clearTimeout(gateTimer);
+      }
       unsubscribe();
     };
-  }, [isFirebaseVerified, currentUser?.id, currentUser?.isUniversal, currentUser?.role, currentSchool?.id]);
+  }, [isFirebaseVerified, isDemoMode, currentUser?.id, currentUser?.isUniversal, currentUser?.role, currentSchool?.id, activeAcademicYear]);
+
+  // Escuta em tempo real (onSnapshot) da Grade Horária / Substituições da escola ativa
+  // Garante que professores escalados recebam notificações instantâneas e roteiros de atividade
+  useEffect(() => {
+    if (!isFirebaseVerified || !currentUser || currentUser.isUniversal || currentUser.role === 'super_admin') {
+      return;
+    }
+    const targetSchoolId = isDemoMode ? DEMO_SCHOOL_ID : (currentSchool?.id || storageService.getActiveSchoolId());
+    if (!targetSchoolId) return;
+
+    let timetableTimer: number | null = null;
+    let isDispatchingLocal = false;
+    let lastUpdatedAt = storageService.getTimetableWorkspace(targetSchoolId).updatedAt || '';
+    const unsubscribe = firestoreService.subscribeTimetableWorkspace(targetSchoolId, (cloudWs) => {
+      if (!cloudWs) return;
+      if (isDemoModeActive() && targetSchoolId !== DEMO_SCHOOL_ID) return;
+      const incomingStamp = `${cloudWs.updatedAt || ''}:${(cloudWs.substitutions || []).length}:${(cloudWs.substitutionPlans || []).length}`;
+      if (incomingStamp === lastUpdatedAt) return;
+      lastUpdatedAt = incomingStamp;
+
+      if (timetableTimer !== null) {
+        window.clearTimeout(timetableTimer);
+      }
+      timetableTimer = window.setTimeout(() => {
+        timetableTimer = null;
+        if (isDemoModeActive() && targetSchoolId !== DEMO_SCHOOL_ID) return;
+        storageService.setTimetableWorkspace(cloudWs, targetSchoolId);
+        setTimetableSyncVersion(v => v + 1);
+        isDispatchingLocal = true;
+        try {
+          window.dispatchEvent(new CustomEvent('sigaescola-data-synced', { detail: { scope: 'timetable', academicYear: activeAcademicYear } }));
+        } finally {
+          isDispatchingLocal = false;
+        }
+      }, 250);
+    }, activeAcademicYear);
+
+    const handleLocalTimetableEvent = (ev: Event) => {
+      if (isDispatchingLocal) return;
+      const scope = (ev as CustomEvent)?.detail?.scope;
+      if (scope === 'timetable' || scope === 'full') {
+        setTimetableSyncVersion(v => v + 1);
+      }
+    };
+    window.addEventListener('sigaescola-data-synced', handleLocalTimetableEvent);
+
+    return () => {
+      if (timetableTimer !== null) {
+        window.clearTimeout(timetableTimer);
+      }
+      unsubscribe();
+      window.removeEventListener('sigaescola-data-synced', handleLocalTimetableEvent);
+    };
+  }, [isFirebaseVerified, isDemoMode, currentUser?.id, currentUser?.isUniversal, currentUser?.role, currentSchool?.id, activeAcademicYear]);
 
   // Recalcula o relatório mensal localmente quando o mês selecionado muda
   useEffect(() => {
     setMonthlyReport(storageService.getMonthlyReport(selectedMonthIndex));
-  }, [selectedMonthIndex]);
+  }, [selectedMonthIndex, activeAcademicYear]);
 
-  // Troca de Escola Ativa no Sistema (Multi-Tenant)
+  // Troca de Escola Ativa no Sistema (Multi-Tenant) — sempre inicia no Ano Vigente da unidade (2026 por padrão)
   const handleSwitchSchool = async (schoolId: string) => {
-    storageService.setActiveSchoolId(schoolId);
-    const active = storageService.getActiveSchool();
-    setCurrentSchool(active);
-    setSchoolInfo(prev => ({
-      ...prev,
-      schoolName: active.name,
-    }));
-    if (currentUser) {
-      setCurrentUser(prev => prev ? { ...prev, schoolId: active.id, schoolName: active.name } : null);
-    }
-    await loadAllFromFirebaseDirectly(false, schoolId, true);
-  };
-
-  // Role selection & Login success handlers (direciona Painel Master para Central Global e usuários escolares para Tela Inicial)
-  const handleLoginSuccess = (session: UserSession) => {
-    setCurrentUser(session);
-    if (session.schoolId) {
-      storageService.setActiveSchoolId(session.schoolId);
+    try {
+      storageService.setActiveSchoolId(schoolId);
       const active = storageService.getActiveSchool();
+      const cycle = getSchoolAcademicCycle(active);
+      storageService.setActiveAcademicYear(cycle.anoVigente);
+      setActiveAcademicYear(cycle.anoVigente);
       setCurrentSchool(active);
       setSchoolInfo(prev => ({
         ...prev,
         schoolName: active.name,
       }));
+      if (rawUser) {
+        setRawUser(prev => prev ? { ...prev, schoolId: active.id, schoolName: active.name } : null);
+      }
+      firestoreService.clearReadCache();
+      await loadAllFromFirebaseDirectly(false, schoolId, true, cycle.anoVigente);
+    } catch (err: any) {
+      console.error('Erro ao alternar unidade escolar:', err);
+      setSyncNotification({
+        type: 'warning',
+        message: 'Não foi possível sincronizar completamente a unidade selecionada.',
+        details: err?.message || 'Verifique sua conexão com a internet e tente sincronizar novamente.',
+      });
+      setTimeout(() => setSyncNotification(null), 8000);
+    }
+  };
+
+  // Alternância rápida de Papel Operacional para o Master Global (Master Global | PAAC | Direção/Admin | Professor)
+  const handleChangeMasterActingRole = (nextRole: MasterOperationalRole) => {
+    if (!rawUser) return;
+    const isMaster =
+      rawUser.isMasterAccount === true ||
+      rawUser.baseRole === 'super_admin' ||
+      rawUser.role === 'super_admin' ||
+      rawUser.isUniversal === true;
+    if (!isMaster || nextRole === masterActingRole) return;
+
+    setMasterActingRole(nextRole);
+    setDismissedSubBannerSig('');
+    setActiveTab(nextRole === 'professor' ? 'teacher_absence' : 'attendance');
+
+    if (nextRole === 'super_admin') {
+      setActiveModule('system_manager');
+      setSubTabDiario('hub');
+      setSubTabBuscaAtiva('hub');
+      setOcorrenciasSubTab('hub');
+      setNavHistory([]);
+    } else {
+      const restrictedForProfessor =
+        nextRole === 'professor' &&
+        (activeModule === 'busca_ativa' || activeModule === 'relatorios' || activeModule === 'system_manager');
+      const restrictedForGestao = nextRole === 'gestao_paac' && activeModule === 'system_manager';
+      const comingFromMasterPanel = masterActingRole === 'super_admin' || activeModule === 'system_manager';
+
+      if (comingFromMasterPanel || restrictedForProfessor || restrictedForGestao) {
+        setActiveModule('inicio');
+        setSubTabDiario('hub');
+        setSubTabBuscaAtiva('hub');
+        setOcorrenciasSubTab('hub');
+        setNavHistory([]);
+      }
     }
 
+    void registrarAuditoria(
+      'ALTERNOU_PAPEL_MASTER',
+      'sessao',
+      rawUser.uid || rawUser.id || 'master',
+      `Master Global alternou o papel operacional para "${getRoleLabel(nextRole)}" (${nextRole}) na unidade ${currentSchool.name}.`,
+      { schoolId: currentSchool.id, userRole: nextRole, operatorName: rawUser.name }
+    );
+  };
+
+  // =========================================================================
+  // MODO SIMULAÇÃO (DEMONSTRAÇÃO 2027) — EXCLUSIVO MASTER GLOBAL (ZERO FIREBASE)
+  // =========================================================================
+  const applyDemoStoreToUiState = useCallback(
+    (explicitYear?: number) => {
+      const store = getDemoStore();
+      const demoSchool = store.schools[0];
+      const cycle = getSchoolAcademicCycle(demoSchool);
+      const targetYear =
+        explicitYear === 2026 || explicitYear === 2027
+          ? explicitYear
+          : getActiveAcademicYear() === 2027
+          ? 2027
+          : cycle.anoVigente;
+
+      storageService.setActiveAcademicYear(targetYear);
+      syncSchoolArchivedYears(demoSchool);
+      setActiveSchoolIdForYearGuard(demoSchool.id);
+
+      const demoClasses = storageService.getClasses(DEMO_SCHOOL_ID, targetYear);
+      const demoStudents = storageService.getStudents(undefined, DEMO_SCHOOL_ID, targetYear);
+      const demoAlerts = storageService.getAlerts(DEMO_SCHOOL_ID, targetYear);
+      const demoInterventions = storageService.getInterventions(DEMO_SCHOOL_ID, targetYear);
+
+      setSchools([...store.schools]);
+      setCurrentSchool(demoSchool);
+      setActiveAcademicYear(targetYear);
+      setClasses(demoClasses);
+      setStudents(demoStudents);
+      setAlerts(demoAlerts);
+      setInterventions(demoInterventions);
+      setSelectedClassId(demoClasses[0]?.id || '');
+      setSchoolInfo({
+        schoolName: demoSchool.name,
+        lastUpdated: new Date().toISOString(),
+        totalStudents: demoStudents.length,
+        totalClasses: demoClasses.length,
+        activeAlertsCount: demoAlerts.length,
+        activeCasesCount: demoInterventions.length,
+      });
+      setMonthlyReport(storageService.getMonthlyReport(selectedMonthIndex));
+      setSyncVersion(v => v + 1);
+      window.dispatchEvent(
+        new CustomEvent('sigaescola-data-synced', {
+          detail: { scope: 'full', academicYear: targetYear, demoMode: true },
+        })
+      );
+    },
+    [selectedMonthIndex]
+  );
+
+  const handleStartDemoSimulation = useCallback(() => {
+    if (!rawUser) return;
+    const isMaster =
+      rawUser.isMasterAccount === true ||
+      rawUser.baseRole === 'super_admin' ||
+      rawUser.role === 'super_admin' ||
+      rawUser.isUniversal === true;
+    if (!isMaster) return;
+
+    preDemoSnapshotRef.current = {
+      schoolId: currentSchool?.id || storageService.getActiveSchoolId(),
+      academicYear: activeAcademicYear || DEFAULT_ACADEMIC_YEAR,
+    };
+
+    firestoreService.clearReadCache();
+    storageService.clearDemoCaches();
+    resetDemoAcademicYear(2026);
+    activateDemoMode(rawUser.name);
+    setRawNotifications([]);
+    setLiveToasts([]);
+    setPlanningDeadlines([]);
+    setPlanningDocuments([]);
+    setSynthesisSheetsForReminders([]);
+    setSelectedStudentDetailId(null);
+    setAutomatedAlertsTriggered([]);
+    setIsDemoMode(true);
+    setDemoViewRoleState('admin_escola');
+    setDemoSimulatedTeacherIdState(null);
+    persistDemoSimulatedTeacherId(null);
+    setDismissedSubBannerSig('');
+    setActiveTab('attendance');
+    setActiveModule('inicio');
+    setSubTabDiario('hub');
+    setSubTabBuscaAtiva('hub');
+    setOcorrenciasSubTab('hub');
+    setNavHistory([]);
+    applyDemoStoreToUiState(2026);
+
+    setSyncNotification({
+      type: 'info',
+      message: 'Modo Simulação ativado com sucesso!',
+      details:
+        'Ambiente 100% local carregado com a escola fictícia EE Prof. Antônio Carlos — PEI (2026 vigente + 2027 liberado para testes de arquivamento e equipe). Nenhuma operação será gravada no Firebase real.',
+    });
+    setTimeout(() => setSyncNotification(null), 7000);
+  }, [rawUser, currentSchool?.id, activeAcademicYear, applyDemoStoreToUiState]);
+
+  const handleChangeDemoViewRole = useCallback(
+    (nextRole: DemoViewRole) => {
+      if (!isDemoMode || nextRole === demoViewRole) return;
+      persistDemoViewRole(nextRole);
+      setDemoViewRoleState(nextRole);
+      setDismissedSubBannerSig('');
+      setSelectedStudentDetailId(null);
+      setTutoriaInitialStudentId(null);
+      setLiveToasts([]);
+      setActiveTab(nextRole === 'professor' ? 'teacher_absence' : 'attendance');
+
+      if (nextRole === 'professor') {
+        const teachers = getDemoSimulatedTeachers();
+        const firstTeacher = teachers[0] || null;
+        const firstId = firstTeacher?.id || null;
+        persistDemoSimulatedTeacherId(firstId);
+        setDemoSimulatedTeacherIdState(firstId);
+        if (firstTeacher) {
+          void registrarAuditoria(
+            'ALTERNOU_PROFESSOR_SIMULADO',
+            'sessao',
+            firstTeacher.id,
+            `Master simulando professor: ${firstTeacher.name}${firstTeacher.isAeeSpecialist ? ' [AEE]' : ''} (${firstTeacher.email}).`,
+            {
+              schoolId: DEMO_SCHOOL_ID,
+              userRole: 'professor',
+              operatorName: `Master simulando professor: ${firstTeacher.name}`,
+            }
+          );
+        }
+      } else {
+        persistDemoSimulatedTeacherId(null);
+        setDemoSimulatedTeacherIdState(null);
+      }
+
+      setTimetableSyncVersion(v => v + 1);
+      setRemindersVersion(v => v + 1);
+
+      const restrictedForProfessor =
+        nextRole === 'professor' &&
+        (activeModule === 'busca_ativa' || activeModule === 'relatorios' || activeModule === 'system_manager');
+      const restrictedForAoe =
+        nextRole === 'aoe' &&
+        (activeModule === 'ocorrencias' ||
+          activeModule === 'tablets' ||
+          activeModule === 'planejamento' ||
+          activeModule === 'agenda_docente' ||
+          activeModule === 'sintese_bimestral' ||
+          activeModule === 'tutoria' ||
+          activeModule === 'educacao_especial' ||
+          activeModule === 'relatorios' ||
+          activeModule === 'system_manager');
+      const restrictedForPaac = nextRole === 'gestao_paac' && activeModule === 'system_manager';
+
+      if (restrictedForProfessor || restrictedForAoe || restrictedForPaac) {
+        setActiveModule('inicio');
+        setSubTabDiario('hub');
+        setSubTabBuscaAtiva('hub');
+        setOcorrenciasSubTab('hub');
+        setNavHistory([]);
+      }
+    },
+    [isDemoMode, demoViewRole, activeModule]
+  );
+
+  const handleChangeDemoSimulatedTeacher = useCallback(
+    (nextTeacherId: string) => {
+      if (!isDemoMode || !isDemoModeActive() || demoViewRole !== 'professor') return;
+      const cleanId = nextTeacherId.trim();
+      if (!cleanId || cleanId === activeDemoSimulatedTeacher?.id) return;
+
+      const teachers = getDemoSimulatedTeachers();
+      const targetTeacher = teachers.find(t => t.id === cleanId);
+      if (!targetTeacher) return;
+
+      persistDemoSimulatedTeacherId(targetTeacher.id);
+      setDemoSimulatedTeacherIdState(targetTeacher.id);
+      setSelectedStudentDetailId(null);
+      setTutoriaInitialStudentId(null);
+      setDismissedSubBannerSig('');
+      setLiveToasts([]);
+      setTimetableSyncVersion(v => v + 1);
+      setRemindersVersion(v => v + 1);
+
+      void registrarAuditoria(
+        'ALTERNOU_PROFESSOR_SIMULADO',
+        'sessao',
+        targetTeacher.id,
+        `Master simulando professor: ${targetTeacher.name}${targetTeacher.isAeeSpecialist ? ' [AEE]' : ''} (${targetTeacher.email}).`,
+        {
+          schoolId: DEMO_SCHOOL_ID,
+          userRole: 'professor',
+          operatorName: `Master simulando professor: ${targetTeacher.name}`,
+        }
+      );
+    },
+    [isDemoMode, demoViewRole, activeDemoSimulatedTeacher?.id]
+  );
+
+  const handleExitDemoSimulation = useCallback(async () => {
+    const snap = preDemoSnapshotRef.current;
+    deactivateDemoMode();
+    storageService.clearDemoCaches();
+    firestoreService.clearReadCache();
+
+    setIsDemoMode(false);
+    setDemoViewRoleState('admin_escola');
+    setDemoSimulatedTeacherIdState(null);
+    setMasterActingRole('super_admin');
+    setDismissedSubBannerSig('');
+    setNavHistory([]);
+    setActiveModule('system_manager');
+    setSubTabDiario('hub');
+    setSubTabBuscaAtiva('hub');
+    setOcorrenciasSubTab('hub');
+
+    const restoredSchools = storageService.getSchools();
+    const targetSchoolId =
+      (snap?.schoolId && snap.schoolId !== DEMO_SCHOOL_ID ? snap.schoolId : null) ||
+      storageService.getActiveSchoolId();
+    storageService.setActiveSchoolId(targetSchoolId);
+    const restoredSchool = storageService.getActiveSchool(targetSchoolId);
+    const cycle = getSchoolAcademicCycle(restoredSchool);
+    const targetYear = snap?.academicYear || cycle.anoVigente;
+
+    storageService.setActiveAcademicYear(targetYear);
+    setSchools(restoredSchools);
+    setCurrentSchool(restoredSchool);
+    setActiveAcademicYear(targetYear);
+    setSchoolInfo(prev => ({ ...prev, schoolName: restoredSchool.name }));
+
+    const localClasses = storageService.getClasses(restoredSchool.id);
+    setClasses(localClasses);
+    setStudents(storageService.getStudents(undefined, restoredSchool.id));
+    setAlerts(storageService.getAlerts(restoredSchool.id));
+    setInterventions(storageService.getInterventions(restoredSchool.id));
+    setSelectedClassId(localClasses[0]?.id || '');
+    setMonthlyReport(storageService.getMonthlyReport(selectedMonthIndex));
+
+    await loadAllFromFirebaseDirectly(false, restoredSchool.id, true, targetYear);
+
+    setSyncNotification({
+      type: 'success',
+      message: 'Simulação encerrada com segurança.',
+      details: 'A memória temporária foi limpa e você retornou ao Painel Master real sem nenhuma alteração no banco Firebase.',
+    });
+    setTimeout(() => setSyncNotification(null), 6000);
+  }, [loadAllFromFirebaseDirectly, selectedMonthIndex]);
+
+  // Vincula ou remove a escola padrão ao entrar para o usuário Master Global
+  const handleSetMasterDefaultSchool = async (schoolId: string | null) => {
+    if (isDemoMode) return;
+    const targetUid = rawUser?.uid || firebaseUser?.uid || rawUser?.id;
+    if (!targetUid) return;
+    await firestoreService.saveMasterDefaultSchool(targetUid, schoolId);
+    setRawUser(prev => (prev ? { ...prev, defaultSchoolId: schoolId || undefined } : null));
+    const chosenSchool = schoolId ? schools.find(s => s.id === schoolId) : null;
+    setSyncNotification({
+      type: 'success',
+      message: chosenSchool
+        ? `Escola padrão ao entrar definida: ${chosenSchool.name}`
+        : 'Vínculo de escola padrão removido (abrirá na última escola acessada).',
+      details: chosenSchool
+        ? 'Nos próximos logins com sua conta Google Master, o sistema abrirá automaticamente nesta unidade (você continua podendo trocar de escola pelo seletor superior).'
+        : undefined,
+    });
+    setTimeout(() => setSyncNotification(null), 6000);
+  };
+
+  // Alternância unificada de Ano Letivo (2026 | 2027 | 2028) com isolamento total de dados
+  const handleChangeAcademicYear = async (nextYear: number) => {
+    try {
+      if (isDemoMode && isDemoModeActive()) {
+        if (nextYear === activeAcademicYear) return;
+        storageService.setActiveAcademicYear(nextYear);
+        setActiveAcademicYear(nextYear);
+        const demoClasses = storageService.getClasses(DEMO_SCHOOL_ID, nextYear);
+        const demoStudents = storageService.getStudents(undefined, DEMO_SCHOOL_ID, nextYear);
+        setClasses(demoClasses);
+        setStudents(demoStudents);
+        setAlerts(storageService.getAlerts(DEMO_SCHOOL_ID));
+        setInterventions(storageService.getInterventions(DEMO_SCHOOL_ID));
+        setSelectedClassId(demoClasses.length > 0 ? demoClasses[0].id : '');
+        setMonthlyReport(storageService.getMonthlyReport(selectedMonthIndex));
+        setTimetableSyncVersion(v => v + 1);
+        setSyncVersion(v => v + 1);
+        window.dispatchEvent(
+          new CustomEvent('sigaescola-data-synced', {
+            detail: { scope: 'full', academicYear: nextYear, demoMode: true },
+          })
+        );
+        return;
+      }
+
+      const allowed = canUserSelectAcademicYear(nextYear, currentSchool, currentUser);
+      if (!allowed || nextYear === activeAcademicYear) return;
+
+      const sId = currentSchool.id || storageService.getActiveSchoolId();
+      storageService.setActiveAcademicYear(nextYear);
+      setActiveAcademicYear(nextYear);
+      firestoreService.clearReadCache();
+
+      // Carrega imediatamente o cache isolado do ano selecionado
+      const localClasses = storageService.getClasses(sId, nextYear);
+      const localStudents = storageService.getStudents(undefined, sId, nextYear);
+      setClasses(localClasses);
+      setStudents(localStudents);
+      setAlerts(storageService.getAlerts(sId));
+      setInterventions(storageService.getInterventions(sId));
+      setSelectedClassId(localClasses.length > 0 ? localClasses[0].id : '');
+      setSchoolInfo(storageService.getSchoolInfo(sId));
+      setMonthlyReport(storageService.getMonthlyReport(selectedMonthIndex));
+      setTimetableSyncVersion(v => v + 1);
+      setSyncVersion(v => v + 1);
+      window.dispatchEvent(
+        new CustomEvent('sigaescola-data-synced', {
+          detail: { scope: 'full', academicYear: nextYear },
+        })
+      );
+
+      await loadAllFromFirebaseDirectly(false, sId, true, nextYear);
+    } catch (err: any) {
+      console.error('Erro ao alternar ano letivo:', err);
+      setSyncNotification({
+        type: 'warning',
+        message: `Não foi possível carregar todos os dados do ano letivo ${nextYear}.`,
+        details: err?.message || 'Os dados em cache local continuam disponíveis. Tente sincronizar novamente.',
+      });
+      setTimeout(() => setSyncNotification(null), 8000);
+    }
+  };
+
+  // Sincroniza o contexto centralizado de auditoria LGPD e a trava de anos arquivados
+  useEffect(() => {
+    const sId = currentSchool?.id || '';
+    setAuditSessionContext(currentUser, sId);
+    setActiveSchoolIdForYearGuard(sId);
+    syncSchoolArchivedYears(currentSchool);
+  }, [currentUser, currentSchool]);
+
+  // Exibe aviso claro sempre que uma tentativa de gravação for bloqueada por ano arquivado
+  useEffect(() => {
+    const handleArchivedWriteBlocked = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ year?: number; message?: string }>).detail;
+      const blockedYear = detail?.year || activeAcademicYear;
+      setSyncNotification({
+        type: 'warning',
+        message: `Ano ${blockedYear} Arquivado • Somente Consulta`,
+        details:
+          detail?.message ||
+          `O ano letivo ${blockedYear} está arquivado para preservação histórica. Consultas e exportações permanecem liberadas, mas alterações operacionais estão bloqueadas.`,
+      });
+      setTimeout(() => setSyncNotification(null), 6500);
+    };
+    window.addEventListener('sigaescola-archived-write-blocked', handleArchivedWriteBlocked);
+    return () => {
+      window.removeEventListener('sigaescola-archived-write-blocked', handleArchivedWriteBlocked);
+    };
+  }, [activeAcademicYear]);
+
+  // Confirmação sob demanda da sessão Google individual para desbloqueio de dados sigilosos (LGPD)
+  const handleVerifyGoogleSessionForSensitiveData = useCallback(async (): Promise<boolean> => {
+    try {
+      const googleUser = await signInWithGoogle();
+      if (!googleUser?.email || !googleUser.emailVerified) {
+        return false;
+      }
+      setRawUser(prev => {
+        if (!prev) return prev;
+        const upgraded: UserSession = {
+          ...prev,
+          authMethod: 'google_individual',
+          googleVerifiedForSensitiveData: true,
+          googleAccountEmail: googleUser.email || undefined,
+        };
+        setAuditSessionContext(resolveEffectiveSession(upgraded), currentSchool.id);
+        return upgraded;
+      });
+      void registrarAuditoria(
+        'CONFIRMACAO_SESSAO_GOOGLE',
+        'autenticacao',
+        currentUser?.id || googleUser.uid,
+        `Sessão Google individual (${googleUser.email}) confirmada para visualização de dados sigilosos (LGPD).`,
+        { schoolId: currentSchool.id, userRole: currentUser?.role, operatorName: currentUser?.name }
+      );
+      return true;
+    } catch (err) {
+      console.warn('[LGPD] Confirmação de sessão Google individual cancelada ou indisponível:', err);
+      return false;
+    }
+  }, [currentSchool.id, currentUser?.id, currentUser?.name, currentUser?.role, resolveEffectiveSession]);
+
+  // Login success handler: sempre inicia no Ano Vigente da escola (2026 por padrão),
+  // ou restaura o Modo Simulação (sessionStorage) caso o usuário seja Master Global e já estivesse simulando na aba atual
+  const handleLoginSuccess = (session: UserSession) => {
+    const isMasterSession =
+      session.role === 'super_admin' ||
+      session.baseRole === 'super_admin' ||
+      session.isMasterAccount === true ||
+      session.isUniversal === true;
+
+    if (!isMasterSession && isDemoModeActive()) {
+      deactivateDemoMode();
+      storageService.clearDemoCaches();
+      setIsDemoMode(false);
+      setDemoSimulatedTeacherIdState(null);
+    }
+
+    setRawUser(session);
+    setMasterActingRole('super_admin');
+
+    if (isMasterSession && isDemoModeActive()) {
+      setIsDemoMode(true);
+      const savedDemoRole = getDemoViewRole();
+      setDemoViewRoleState(savedDemoRole);
+      if (savedDemoRole === 'professor') {
+        const teachers = getDemoSimulatedTeachers();
+        const savedTeacherId = getDemoSimulatedTeacherId();
+        const matched =
+          (savedTeacherId && teachers.find(t => t.id === savedTeacherId)) || teachers[0] || null;
+        const resolvedId = matched?.id || null;
+        persistDemoSimulatedTeacherId(resolvedId);
+        setDemoSimulatedTeacherIdState(resolvedId);
+      } else {
+        persistDemoSimulatedTeacherId(null);
+        setDemoSimulatedTeacherIdState(null);
+      }
+      setAuditSessionContext({ ...session, role: savedDemoRole, schoolId: DEMO_SCHOOL_ID }, DEMO_SCHOOL_ID);
+      applyDemoStoreToUiState();
+      setActiveModule('inicio');
+      setSubTabDiario('hub');
+      setSubTabBuscaAtiva('hub');
+      setOcorrenciasSubTab('hub');
+      setNavHistory([]);
+      setActiveTab(savedDemoRole === 'professor' ? 'teacher_absence' : 'attendance');
+      return;
+    }
+
+    setIsDemoMode(false);
+    setDemoSimulatedTeacherIdState(null);
+    setAuditSessionContext(session, session.schoolId || currentSchool.id);
+    let targetSchool = currentSchool;
+    if (session.schoolId) {
+      storageService.setActiveSchoolId(session.schoolId);
+      targetSchool = storageService.getActiveSchool();
+      setCurrentSchool(targetSchool);
+      setSchoolInfo(prev => ({
+        ...prev,
+        schoolName: targetSchool.name,
+      }));
+    }
+
+    const cycle = getSchoolAcademicCycle(targetSchool);
+    storageService.setActiveAcademicYear(cycle.anoVigente);
+    setActiveAcademicYear(cycle.anoVigente);
+
     // Sempre força recarga limpa do Firebase ao entrar (garante sincronia imediata entre computadores)
-    loadAllFromFirebaseDirectly(true, session.schoolId, true);
+    loadAllFromFirebaseDirectly(true, session.schoolId || targetSchool.id, true, cycle.anoVigente);
 
     // Se for o Painel Master Global, abre diretamente a Central Global de Unidades Escolares
-    if (session.role === 'super_admin' || session.isUniversal) {
+    if (isMasterSession) {
       setActiveModule('system_manager');
     } else {
       // Redireciona os operadores escolares para a Tela Inicial da sua escola
@@ -890,7 +1900,7 @@ export default function App() {
     // Prepara sub-abas ideais caso o usuário navegue para os módulos e limpa histórico da sessão anterior
     setSubTabDiario('hub');
     setSubTabBuscaAtiva('hub');
-    setOcorrenciasSubTab(session.role === 'professor' ? 'hub' : 'pendentes');
+    setOcorrenciasSubTab('hub');
     setNavHistory([]);
     setActiveTab(session.role === 'professor' ? 'teacher_absence' : 'attendance');
   };
@@ -899,13 +1909,16 @@ export default function App() {
   const navigateTo = (
     next: {
       activeModule?: MainModuleType;
-      subTabDiario?: 'hub' | 'chamada' | 'portaria' | 'ausencias' | 'turmas';
+      subTabDiario?: 'hub' | 'chamada' | 'portaria' | 'ausencias';
       subTabBuscaAtiva?: 'hub' | 'alertas' | 'casos';
       ocorrenciasSubTab?: string;
     },
     options?: { replace?: boolean }
   ) => {
     const targetModule = next.activeModule ?? activeModule;
+    if (currentUser?.role === 'aoe' && targetModule === 'tablets') {
+      return;
+    }
     const isSwitchingModule = targetModule !== activeModule;
     const targetDiario =
       next.subTabDiario ?? (isSwitchingModule ? 'hub' : subTabDiario);
@@ -914,9 +1927,7 @@ export default function App() {
     const targetOcorr =
       next.ocorrenciasSubTab ??
       (targetModule === 'ocorrencias' && isSwitchingModule
-        ? currentUser?.role === 'professor'
-          ? 'hub'
-          : 'pendentes'
+        ? 'hub'
         : ocorrenciasSubTab);
 
     const isSameState =
@@ -941,29 +1952,74 @@ export default function App() {
     setSubTabDiario(targetDiario);
     setSubTabBuscaAtiva(targetBuscaAtiva);
     setOcorrenciasSubTab(targetOcorr);
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    if (window.scrollY > 40) {
+      window.scrollTo(0, 0);
+    }
   };
 
   // Navegação direta acionada pelos cards ou pela barra superior de módulos
   const handleNavigateFromHome = (
     module: MainModuleType,
-    subDiario?: 'hub' | 'chamada' | 'portaria' | 'ausencias' | 'turmas',
+    subDiario?: 'hub' | 'chamada' | 'portaria' | 'ausencias',
     subBuscaAtiva?: 'hub' | 'alertas' | 'casos',
     ocorrTab?: string
   ) => {
+    if (currentUser?.role === 'aoe' && module === 'tablets') {
+      return;
+    }
+    if (
+      (module === 'ocorrencias' && (!ocorrTab || ocorrTab === 'hub')) ||
+      module === 'tablets' ||
+      module === 'grade_calendario' ||
+      module === 'planejamento' ||
+      module === 'agenda_docente' ||
+      module === 'sintese_bimestral' ||
+      module === 'tutoria' ||
+      module === 'educacao_especial' ||
+      module === 'relatorios' ||
+      module === 'system_manager'
+    ) {
+      if (module === 'grade_calendario') {
+        setGradeCalendarioInitialTab('hub');
+      }
+      if (module === 'planejamento') {
+        setPlanningInitialTab('hub');
+      }
+      if (module === 'tutoria') {
+        setTutoriaInitialStudentId(null);
+      }
+      setModuleHubResetTick(t => t + 1);
+    }
     navigateTo({
       activeModule: module,
       subTabDiario: subDiario || 'hub',
       subTabBuscaAtiva: subBuscaAtiva || 'hub',
       ocorrenciasSubTab:
-        ocorrTab ??
-        (module === 'ocorrencias'
-          ? currentUser?.role === 'professor'
-            ? 'hub'
-            : 'pendentes'
-          : ocorrenciasSubTab),
+        ocorrTab ?? (module === 'ocorrencias' ? 'hub' : ocorrenciasSubTab),
     });
   };
+
+  const openSubstitutionModal = useCallback(
+    (tab: SubstitutionModalTab = 'notificacoes') => {
+      const targetTab: ActiveTimetableTab =
+        tab === 'deixar_atividade'
+          ? 'roteiro_substituicoes'
+          : currentUser?.role === 'professor'
+          ? 'minhas_substituicoes'
+          : 'substituicoes';
+      setGradeCalendarioInitialTab(targetTab);
+      navigateTo({ activeModule: 'grade_calendario' });
+    },
+    [currentUser?.role, navigateTo]
+  );
+
+  // Guarda defensiva: garante que o perfil AOE jamais permaneça no módulo de Equipamentos/Tablets
+  useEffect(() => {
+    if (currentUser?.role === 'aoe' && activeModule === 'tablets') {
+      setActiveModule('inicio');
+      setSubTabDiario('hub');
+    }
+  }, [currentUser?.role, activeModule]);
 
   // Botão "Voltar": retorna exatamente à seção anterior que o usuário estava visitando
   const handleGoBack = () => {
@@ -974,7 +2030,9 @@ export default function App() {
       setSubTabDiario(previous.subTabDiario);
       setSubTabBuscaAtiva(previous.subTabBuscaAtiva);
       setOcorrenciasSubTab(previous.ocorrenciasSubTab);
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      if (window.scrollY > 40) {
+        window.scrollTo(0, 0);
+      }
       return;
     }
 
@@ -982,8 +2040,10 @@ export default function App() {
       setActiveModule('inicio');
       setSubTabDiario('hub');
       setSubTabBuscaAtiva('hub');
-      setOcorrenciasSubTab(currentUser?.role === 'professor' ? 'hub' : 'pendentes');
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      setOcorrenciasSubTab('hub');
+      if (window.scrollY > 40) {
+        window.scrollTo(0, 0);
+      }
     }
   };
 
@@ -993,44 +2053,47 @@ export default function App() {
       activeModule: 'inicio',
       subTabDiario: 'hub',
       subTabBuscaAtiva: 'hub',
-      ocorrenciasSubTab: currentUser?.role === 'professor' ? 'hub' : 'pendentes',
+      ocorrenciasSubTab: 'hub',
     });
   };
 
   // Rótulo legível de qualquer estado de navegação (usado no breadcrumb e no tooltip do botão Voltar)
   const getSectionLabel = (state: {
     activeModule: MainModuleType;
-    subTabDiario: 'hub' | 'chamada' | 'portaria' | 'ausencias' | 'turmas';
+    subTabDiario: 'hub' | 'chamada' | 'portaria' | 'ausencias';
     subTabBuscaAtiva: 'hub' | 'alertas' | 'casos';
     ocorrenciasSubTab: string;
   }): string => {
     if (state.activeModule === 'inicio') return 'Início';
     if (state.activeModule === 'diario') {
-      if (state.subTabDiario === 'hub') return 'Diário & Portaria';
-      if (state.subTabDiario === 'chamada') return 'Diário & Portaria / Chamada por Turma';
-      if (state.subTabDiario === 'portaria') return 'Diário & Portaria / Controle de Portaria';
-      if (state.subTabDiario === 'ausencias') return 'Diário & Portaria / Diário do Professor';
-      if (state.subTabDiario === 'turmas') return 'Diário & Portaria / Relação de Turmas';
+      if (state.subTabDiario === 'hub') return 'Frequência Diária & Entradas/Saídas';
+      if (state.subTabDiario === 'chamada') return 'Frequência Diária';
+      if (state.subTabDiario === 'portaria') return 'Entradas & Saídas';
+      if (state.subTabDiario === 'ausencias') return 'Frequência Diária / Ausências do Dia';
     }
     if (state.activeModule === 'busca_ativa') {
       if (state.subTabBuscaAtiva === 'hub') return 'Busca Ativa Escolar';
-      if (state.subTabBuscaAtiva === 'alertas') return 'Busca Ativa / Ausências & WhatsApp';
+      if (state.subTabBuscaAtiva === 'alertas') return 'Busca Ativa / Ausências & Comunicados';
       if (state.subTabBuscaAtiva === 'casos') return 'Busca Ativa / Casos de Busca Ativa';
     }
     if (state.activeModule === 'ocorrencias') {
       if (currentUser?.role === 'professor') {
-        if (state.ocorrenciasSubTab === 'hub') return 'Ocorrências Escolares';
-        if (state.ocorrenciasSubTab === 'registrar') return 'Ocorrências Escolares / Nova Ocorrência';
-        if (state.ocorrenciasSubTab === 'meus_registros') return 'Ocorrências Escolares / Meus Registros';
-        if (state.ocorrenciasSubTab === 'devolutivas') return 'Ocorrências Escolares / Minhas Devolutivas';
-        if (state.ocorrenciasSubTab === 'tutorados') return 'Ocorrências Escolares / Meus Tutorados';
+        if (state.ocorrenciasSubTab === 'hub') return 'Ocorrências';
+        if (state.ocorrenciasSubTab === 'registrar') return 'Ocorrências / Nova';
+        if (state.ocorrenciasSubTab === 'meus_registros') return 'Ocorrências / Meus Registros';
+        if (state.ocorrenciasSubTab === 'devolutivas') return 'Ocorrências / Devolutivas';
       }
-      return 'Ocorrências & Mediação';
+      return 'Ocorrências';
     }
-    if (state.activeModule === 'tablets') return 'Agendamento de Equipamentos';
-    if (state.activeModule === 'grade_calendario') return 'Grade Curricular & Calendário Letivo';
-    if (state.activeModule === 'relatorios') return 'Relatórios Pedagógicos';
-    if (state.activeModule === 'system_manager') return 'Gerenciador Central do Sistema';
+    if (state.activeModule === 'tablets') return 'Equipamentos';
+    if (state.activeModule === 'grade_calendario') return 'Grade & Calendário';
+    if (state.activeModule === 'planejamento') return 'Planejamento';
+    if (state.activeModule === 'agenda_docente') return 'Agenda Docente';
+    if (state.activeModule === 'sintese_bimestral') return 'Síntese Bimestral';
+    if (state.activeModule === 'tutoria') return 'Tutoria';
+    if (state.activeModule === 'educacao_especial') return 'Educação Especial';
+    if (state.activeModule === 'relatorios') return 'Relatórios';
+    if (state.activeModule === 'system_manager') return 'Gerenciador';
     return '';
   };
 
@@ -1040,42 +2103,28 @@ export default function App() {
   const previousSectionLabel =
     navHistory.length > 0 ? getSectionLabel(navHistory[navHistory.length - 1]) : undefined;
 
-  const handleSelectRole = (role: UserRole, customName?: string) => {
-    const roleLabels: Record<UserRole, string> = {
-      super_admin: 'Proprietário / Admin Universal (SaaS)',
-      admin_escola: 'Administrador da Unidade Escolar',
-      admin: 'Administrador da Unidade Escolar',
-      gestao_paac: 'Gestão / PAAC',
-      aoe: 'AOE - Secretaria & Portaria',
-      professor: 'Professor Regente',
-    };
-
-    const defaultNames: Record<UserRole, string> = {
-      super_admin: 'Proprietário (Acesso Universal)',
-      admin_escola: 'Admin da Escola',
-      admin: 'Administrador Geral',
-      gestao_paac: 'Profª. Silvana Rocha',
-      aoe: 'Carlos Eduardo Mendes',
-      professor: 'Prof. Rogério Silva',
-    };
-
-    const activeSc = storageService.getActiveSchool();
-    const session: UserSession = {
-      username: role,
-      name: customName || defaultNames[role],
-      role,
-      roleLabel: roleLabels[role],
-      schoolId: activeSc.id,
-      schoolName: activeSc.name,
-    };
-
-    handleLoginSuccess(session);
-  };
-
-  // Logout handler returning to the login page
-  const handleLogout = () => {
-    setNavHistory([]);
-    setCurrentUser(null);
+  // Logout handler encerrando também a sessão Google (Firebase Auth) e qualquer Modo Simulação ativo
+  const handleLogout = async () => {
+    try {
+      deactivateDemoMode();
+      storageService.clearDemoCaches();
+      setIsDemoMode(false);
+      setDemoViewRoleState('admin_escola');
+      setDemoSimulatedTeacherIdState(null);
+      setNavHistory([]);
+      setRawUser(null);
+      setMasterActingRole('super_admin');
+      await signOutFirebase();
+    } catch (err: any) {
+      console.error('Erro ao encerrar sessão Firebase:', err);
+      setRawUser(null);
+      setSyncNotification({
+        type: 'warning',
+        message: 'Sessão encerrada localmente com aviso na desconexão da nuvem.',
+        details: err?.message || 'Recarregue a página se desejar entrar com outra conta.',
+      });
+      setTimeout(() => setSyncNotification(null), 6000);
+    }
   };
 
   // Handle class selection change (preserva a lista global de estudantes da unidade escolar)
@@ -1099,32 +2148,85 @@ export default function App() {
     teacherName: string,
     date?: string
   ) => {
-    // Gravação resiliente definitiva no Firestore e sincronização no storageService
-    let newAlerts: ParentAlert[] = [];
-    const localRes = await storageService.recordAttendance(items, classId, teacherName, date);
-    if (localRes?.newAlerts && localRes.newAlerts.length > 0) {
-      newAlerts = localRes.newAlerts;
-    }
-
-    if (newAlerts.length > 0) {
-      const sId = storageService.getActiveSchoolId();
-      setAutomatedAlertsTriggered(newAlerts);
-      for (const alert of newAlerts) {
-        try {
-          await firestoreService.saveAlert({ ...alert, schoolId: alert.schoolId || sId }, sId);
-        } catch (alertErr) {
-          console.warn('Erro ao salvar alerta gerado no Firestore:', alertErr);
-        }
+    try {
+      // Gravação resiliente definitiva no Firestore e sincronização no storageService
+      let newAlerts: ParentAlert[] = [];
+      const localRes = await storageService.recordAttendance(items, classId, teacherName, date);
+      if (localRes?.newAlerts && localRes.newAlerts.length > 0) {
+        newAlerts = localRes.newAlerts;
       }
-    }
 
-    await fetchData();
-    window.dispatchEvent(new CustomEvent('sigaescola-data-synced'));
-    return {
-      newAlerts,
-      cloudSynced: localRes?.cloudSynced !== false,
-      cloudError: localRes?.cloudError,
-    };
+      // Gatilho de auditoria LGPD não bloqueante para lançamento/edição de atestados médicos
+      const medicalItems = items.filter(
+        it => it.status === 'atestado_medico' || Boolean(it.medicalCertificate && it.medicalCertificate.trim())
+      );
+      if (medicalItems.length > 0) {
+        const sId = storageService.getActiveSchoolId();
+        medicalItems.forEach(item => {
+          void registrarAuditoria(
+            'EDITOU_ATESTADO_MEDICO',
+            'chamada_frequencia',
+            item.studentId,
+            `Atestado médico registrado na chamada (${date || getLocalTodayStr()}) para ${item.studentName || item.studentId} (${item.className || classId})${item.medicalDays ? ` • ${item.medicalDays} dia(s)` : ''}.`,
+            { schoolId: sId, userRole: currentUser?.role, operatorName: teacherName }
+          );
+        });
+      }
+
+      if (newAlerts.length > 0) {
+        const sId = storageService.getActiveSchoolId();
+        setAutomatedAlertsTriggered(newAlerts);
+        for (const alert of newAlerts) {
+          try {
+            await firestoreService.saveAlert({ ...alert, schoolId: alert.schoolId || sId }, sId);
+          } catch (alertErr) {
+            console.warn('Erro ao salvar alerta gerado no Firestore:', alertErr);
+          }
+        }
+        const namesPreview = newAlerts
+          .slice(0, 3)
+          .map(a => `${a.studentName} (${a.className})`)
+          .join(', ');
+        publishSchoolNotification({
+          schoolId: sId,
+          category: 'busca_ativa',
+          priority: 'alta',
+          title:
+            newAlerts.length === 1
+              ? `Alerta automático de infrequência: ${newAlerts[0].studentName}`
+              : `${newAlerts.length} alertas automáticos de infrequência gerados`,
+          message: `Chamada registrada por ${teacherName}: ${namesPreview}${newAlerts.length > 3 ? '...' : ''}.`,
+          createdBy: teacherName,
+          targetRoles: GESTAO_ADMIN_ROLES,
+          excludeActorName: teacherName,
+          actionModule: 'busca_ativa',
+          actionSubTab: 'alertas',
+          actionLabel: 'Abrir Busca Ativa',
+        });
+      }
+
+      await fetchData();
+      window.dispatchEvent(new CustomEvent('sigaescola-data-synced'));
+      return {
+        newAlerts,
+        cloudSynced: localRes?.cloudSynced !== false,
+        cloudError: localRes?.cloudError,
+      };
+    } catch (err: any) {
+      console.error('Erro ao salvar chamada de frequência:', err);
+      const errMsg = err?.message || 'Falha inesperada ao gravar a chamada.';
+      setSyncNotification({
+        type: 'warning',
+        message: 'Erro ao registrar a chamada de frequência.',
+        details: errMsg,
+      });
+      setTimeout(() => setSyncNotification(null), 8000);
+      return {
+        newAlerts: [],
+        cloudSynced: false,
+        cloudError: errMsg,
+      };
+    }
   };
 
   // Send Manual Alert
@@ -1135,33 +2237,53 @@ export default function App() {
     triggerReason?: AlertTrigger;
     triggerLabel?: string;
   }) => {
-    const st = students.find(s => s.id === alertData.studentId);
-    if (st) {
-      storageService.addAlert({
-        id: `alt-${Date.now()}`,
-        studentId: st.id,
-        studentName: st.name,
-        classId: st.classId,
-        className: st.className,
-        guardianPhone: st.guardianPhone,
-        guardianName: st.guardianName,
-        channel: alertData.channel,
-        triggerReason: alertData.triggerReason || '3_faltas_consecutivas',
-        triggerLabel: alertData.triggerLabel || 'Alerta Manual',
-        status: 'enviado',
-        sentAt: new Date().toISOString(),
-        messageContent: alertData.messageContent,
-        autoGenerated: false,
-      });
-    }
+    try {
+      const st = students.find(s => s.id === alertData.studentId);
+      if (st) {
+        storageService.addAlert({
+          id: `alt-${Date.now()}`,
+          studentId: st.id,
+          studentName: st.name,
+          classId: st.classId,
+          className: st.className,
+          guardianPhone: st.guardianPhone,
+          guardianName: st.guardianName,
+          channel: alertData.channel,
+          triggerReason: alertData.triggerReason || '3_faltas_consecutivas',
+          triggerLabel: alertData.triggerLabel || 'Alerta Manual',
+          status: 'enviado',
+          sentAt: new Date().toISOString(),
+          messageContent: alertData.messageContent,
+          autoGenerated: false,
+        });
+      }
 
-    await fetchData();
+      await fetchData();
+    } catch (err: any) {
+      console.error('Erro ao emitir alerta manual:', err);
+      setSyncNotification({
+        type: 'warning',
+        message: 'Não foi possível concluir o registro do alerta manual.',
+        details: err?.message || 'Verifique sua conexão e tente novamente.',
+      });
+      setTimeout(() => setSyncNotification(null), 7000);
+    }
   };
 
   // Update alert status
   const handleUpdateAlertStatus = async (alertId: string, status: string, notes?: string) => {
-    storageService.updateAlertStatus(alertId, status, notes);
-    await fetchData();
+    try {
+      storageService.updateAlertStatus(alertId, status, notes);
+      await fetchData();
+    } catch (err: any) {
+      console.error('Erro ao atualizar status do alerta:', err);
+      setSyncNotification({
+        type: 'warning',
+        message: 'Não foi possível atualizar o status do alerta.',
+        details: err?.message || 'Tente novamente em alguns instantes.',
+      });
+      setTimeout(() => setSyncNotification(null), 7000);
+    }
   };
 
   // Add action to intervention case
@@ -1182,6 +2304,103 @@ export default function App() {
   ) => {
     const sId = storageService.getActiveSchoolId();
     storageService.addInterventionAction(caseId, action, sId);
+    const targetCase = interventions.find(c => c.id === caseId);
+    const nextStage = action.advanceStageTo || action.newStage;
+    if (targetCase) {
+      const targetStudent = students.find(st => st.id === targetCase.studentId);
+      const rawTutor = (targetStudent?.tutor || '').trim();
+      const validTutorName =
+        rawTutor &&
+        rawTutor.toLowerCase() !== 'não informado' &&
+        rawTutor.toLowerCase() !== 'sem tutor'
+          ? rawTutor
+          : '';
+      const actorName = action.author || currentUser?.name || 'Equipe';
+
+      if (nextStage === 'reintegrado') {
+        // Atualiza status do estudante para 'reintegrado' preservando todo histórico
+        if (targetStudent && targetStudent.status !== 'transferido') {
+          storageService.updateStudent(targetStudent.id, { status: 'reintegrado' }, sId);
+        }
+
+        // Notifica automaticamente a Gestão (Busca Ativa) e o Professor Tutor PEI (módulo Tutoria)
+        publishSchoolNotification({
+          schoolId: sId,
+          category: 'busca_ativa',
+          priority: 'alta',
+          title: `Acolhimento de Retorno (PEI): ${targetCase.studentName}`,
+          message: validTutorName
+            ? `O(a) estudante ${targetCase.studentName} (${targetCase.className}) foi marcado(a) como REINTEGRADO(A) na Busca Ativa por ${actorName}. Prof. Tutor(a) ${validTutorName} foi notificado(a) para conversa de acolhimento no retorno às aulas.`
+            : `O(a) estudante ${targetCase.studentName} (${targetCase.className}) foi marcado(a) como REINTEGRADO(A) na Busca Ativa por ${actorName}. Solicita-se acompanhamento de acolhimento no retorno às aulas.`,
+          createdBy: actorName,
+          createdByRole: currentUser?.role,
+          targetRoles: ['gestao_paac'],
+          actionModule: 'busca_ativa',
+          actionSubTab: 'casos',
+          actionLabel: 'Ver Acolhimento',
+          referenceId: caseId,
+        });
+
+        publishSchoolNotification({
+          schoolId: sId,
+          category: 'tutoria',
+          priority: 'alta',
+          title: `Acolhimento de Retorno (PEI): ${targetCase.studentName}`,
+          message: validTutorName
+            ? `O(a) estudante ${targetCase.studentName} (${targetCase.className}) foi marcado(a) como REINTEGRADO(A) na Busca Ativa por ${actorName}. Prof. Tutor(a) ${validTutorName}, realize e registre uma breve conversa de acolhimento no retorno às aulas.`
+            : `O(a) estudante ${targetCase.studentName} (${targetCase.className}) foi marcado(a) como REINTEGRADO(A) na Busca Ativa por ${actorName}. Solicita-se ao Professor Tutor PEI realizar e registrar uma breve conversa de acolhimento no retorno às aulas.`,
+          createdBy: actorName,
+          createdByRole: currentUser?.role,
+          targetRoles: validTutorName ? undefined : ['professor'],
+          targetUserNames: validTutorName ? [validTutorName] : undefined,
+          actionModule: 'tutoria',
+          actionSubTab: targetCase.studentId,
+          actionLabel: 'Abrir Tutoria',
+          referenceId: targetCase.studentId,
+        });
+
+        void registrarAuditoria(
+          'NOTIFICOU_TUTOR_REINTEGRACAO',
+          'busca_ativa',
+          caseId,
+          `Caso de ${targetCase.studentName} (${targetCase.className}) marcado como Reintegrado. Notificação automática de acolhimento enviada ao Tutor PEI${validTutorName ? ` (${validTutorName})` : ' da turma'}.`
+        );
+      } else {
+        publishSchoolNotification({
+          schoolId: sId,
+          category: 'busca_ativa',
+          priority: 'media',
+          title: `Atualização em Busca Ativa: ${targetCase.studentName}`,
+          message: `${actorName} registrou: ${action.action || action.description || 'nova ação de acompanhamento'}.`,
+          createdBy: actorName,
+          createdByRole: currentUser?.role,
+          targetRoles: GESTAO_ADMIN_ROLES,
+          excludeActorName: currentUser?.name,
+          actionModule: 'busca_ativa',
+          actionSubTab: 'casos',
+          actionLabel: 'Abrir Caso',
+          referenceId: caseId,
+        });
+
+        if (validTutorName) {
+          publishSchoolNotification({
+            schoolId: sId,
+            category: 'tutoria',
+            priority: 'media',
+            title: `Atualização em Busca Ativa: ${targetCase.studentName}`,
+            message: `${actorName} registrou: ${action.action || action.description || 'nova ação de acompanhamento'}.`,
+            createdBy: actorName,
+            createdByRole: currentUser?.role,
+            targetUserNames: [validTutorName],
+            excludeActorName: currentUser?.name,
+            actionModule: 'tutoria',
+            actionSubTab: targetCase.studentId,
+            actionLabel: 'Abrir Tutoria',
+            referenceId: targetCase.studentId,
+          });
+        }
+      }
+    }
     await fetchData();
   };
 
@@ -1200,6 +2419,27 @@ export default function App() {
       const rate = student ? student.attendanceRate : 65;
       const factors = student ? student.vulnerabilityFactors : [];
       const guardian = student ? student.guardianName : '';
+
+      // Modo 100% local (padrão sem custo de IA): só chama a API de IA se a escola tiver o Plano IA liberado pelo Master
+      if (!isAiEnabledForSchool(currentSchool)) {
+        const factorsText =
+          Array.isArray(factors) && factors.length > 0
+            ? ` Fatores de atenção sinalizados: ${factors.join(', ')}.`
+            : '';
+        setAiPlanResult({
+          caseId,
+          plan: {
+            diagnosticoCausaRaiz: `Estudante ${studentName}${studentClass ? ` (${studentClass})` : ''} apresenta ${consecutive} falta(s) consecutiva(s) e frequência estimada em ${rate}%.${factorsText} Recomenda-se contato acolhedor imediato com a família para mapear causas de afastamento conforme a Resolução SEDUC 39/2023.`,
+            acoesImediatas: [
+              `Realizar contato telefônico ou via WhatsApp com o responsável${guardian ? ` (${guardian})` : ''} ainda hoje para escuta ativa e verificação do motivo das ausências.`,
+              'Agendar reunião presencial de acolhimento com a Coordenação/Gestão e construir combinado de retorno com plano de reposição pedagógica.',
+              'Registrar todas as tentativas de contato no histórico do caso e, caso não haja retorno após 3 tentativas, avaliar visita domiciliar ou encaminhamento à rede de proteção.',
+            ],
+            roteiroAcolhimento: `Olá${guardian ? `, ${guardian}` : ''}! Aqui é da equipe da ${currentSchool.name}. Sentimos falta de ${studentName} nas aulas recentes e gostaríamos de saber se está tudo bem com a família. Nosso objetivo é acolher e apoiar o retorno às atividades escolares da melhor forma possível. Podemos conversar rapidamente hoje?`,
+          },
+        });
+        return;
+      }
 
       const res = await fetch('/api/ai/intervention-plan', {
         method: 'POST',
@@ -1328,6 +2568,44 @@ export default function App() {
     } catch (err) {
       console.warn('Erro ao salvar caso no Firestore:', err);
     }
+    const targetStudent = students.find(st => st.id === newCase.studentId);
+    const tutorName = (targetStudent?.tutor || '').trim();
+    const validTutorNameForNewCase =
+      tutorName && tutorName.toLowerCase() !== 'não informado' && tutorName.toLowerCase() !== 'sem tutor'
+        ? tutorName
+        : '';
+    publishSchoolNotification({
+      schoolId: sId,
+      category: 'busca_ativa',
+      priority: newCase.priority === 'urgente_conselho' ? 'alta' : 'media',
+      title: `Novo caso de Busca Ativa: ${newCase.studentName} (${newCase.className})`,
+      message: `${newCase.reason.slice(0, 180)}`,
+      createdBy: currentUser?.name || 'Gestão',
+      createdByRole: currentUser?.role,
+      targetRoles: GESTAO_ADMIN_ROLES,
+      excludeActorName: currentUser?.name,
+      actionModule: 'busca_ativa',
+      actionSubTab: 'casos',
+      actionLabel: 'Abrir Busca Ativa',
+      referenceId: newCase.id,
+    });
+    if (validTutorNameForNewCase) {
+      publishSchoolNotification({
+        schoolId: sId,
+        category: 'tutoria',
+        priority: newCase.priority === 'urgente_conselho' ? 'alta' : 'media',
+        title: `Novo caso de Busca Ativa (Tutorado): ${newCase.studentName} (${newCase.className})`,
+        message: `${newCase.reason.slice(0, 180)}`,
+        createdBy: currentUser?.name || 'Gestão',
+        createdByRole: currentUser?.role,
+        targetUserNames: [validTutorNameForNewCase],
+        excludeActorName: currentUser?.name,
+        actionModule: 'tutoria',
+        actionSubTab: newCase.studentId,
+        actionLabel: 'Abrir Tutoria',
+        referenceId: newCase.studentId,
+      });
+    }
     await fetchData();
   };
 
@@ -1428,6 +2706,395 @@ export default function App() {
     setIsNewAlertModalOpen(true);
   };
 
+  // Resumo em tempo real das substituições escaladas para o usuário logado (professor/equipe)
+  const mySubstitutionSummary = useMemo(() => {
+    if (!currentUser || currentUser.isUniversal || currentUser.role === 'super_admin') {
+      return {
+        workspace: null as ReturnType<typeof storageService.getTimetableWorkspace> | null,
+        unread: [] as ReturnType<typeof getUnreadUpcomingSubstitutions>,
+        nextUpcoming: null as ReturnType<typeof getUnreadUpcomingSubstitutions>[number] | null,
+        bannerSignature: '',
+      };
+    }
+    const ws = storageService.getTimetableWorkspace(currentSchool.id);
+    const unread = getUnreadUpcomingSubstitutions(ws, currentUser);
+    const todayStr = getLocalTodayStr();
+    const allUpcoming = getSubstitutionsForSubstitute(ws, currentUser).filter(s => s.date >= todayStr);
+    const nextUpcoming = unread[0] || allUpcoming[0] || null;
+    const bannerSignature = unread
+      .map(u => `${u.id}:${u.notifiedAt || u.recordedAt || ''}:${u.activityUpdatedAt || ''}`)
+      .join('|');
+    return {
+      workspace: ws,
+      unread,
+      nextUpcoming,
+      bannerSignature,
+    };
+  }, [currentUser, currentSchool.id, timetableSyncVersion]);
+
+  // Assinatura em tempo real de prazos, documentos de planejamento, síntese bimestral e Central de Alertas
+  useEffect(() => {
+    if (!currentUser || !isFirebaseVerified || currentUser.isUniversal || currentUser.role === 'super_admin') {
+      setPlanningDeadlines([]);
+      setPlanningDocuments([]);
+      setSynthesisSheetsForReminders([]);
+      setRawNotifications([]);
+      setLiveToasts([]);
+      notificationFeedInitializedRef.current = false;
+      seenNotificationIdsRef.current = new Set();
+      return;
+    }
+
+    notificationFeedInitializedRef.current = false;
+    seenNotificationIdsRef.current = new Set();
+    const activeCalYear =
+      storageService.getSchoolCalendar(currentSchool.id)?.year || new Date().getFullYear();
+
+    const u1 = planningFirestoreService.subscribeDeadlines(currentSchool.id, setPlanningDeadlines);
+    const u2 = planningFirestoreService.subscribeDocuments(currentSchool.id, setPlanningDocuments);
+    const u3 = sinteseFirestoreService.subscribeSheets(
+      currentSchool.id,
+      setSynthesisSheetsForReminders
+    );
+    const u4 = subscribeSchoolNotifications(currentSchool.id, items => {
+      setRawNotifications(items);
+
+      if (!notificationFeedInitializedRef.current) {
+        items.forEach(n => seenNotificationIdsRef.current.add(n.id));
+        notificationFeedInitializedRef.current = true;
+        return;
+      }
+
+      const newlyArrived = items.filter(
+        n =>
+          !seenNotificationIdsRef.current.has(n.id) &&
+          matchesAcademicYear(n.anoLetivo, activeAcademicYear) &&
+          isNotificationForUser(n, currentUser) &&
+          !isNotificationReadByUser(n, currentUser)
+      );
+
+      items.forEach(n => seenNotificationIdsRef.current.add(n.id));
+
+      if (newlyArrived.length > 0) {
+        const newest = newlyArrived[0];
+        playNotificationChime(newest.priority);
+        triggerDesktopBrowserNotification(newest.title, newest.message);
+        setLiveToasts(prev => {
+          const existingIds = new Set(prev.map(p => p.id));
+          const merged = [...newlyArrived.filter(n => !existingIds.has(n.id)), ...prev];
+          return merged.slice(0, 3);
+        });
+        newlyArrived.forEach(item => {
+          window.setTimeout(() => {
+            setLiveToasts(prev => prev.filter(t => t.id !== item.id));
+          }, 8500);
+        });
+      }
+    });
+
+    return () => {
+      u1();
+      u2();
+      u3();
+      u4();
+    };
+  }, [currentUser, isFirebaseVerified, isDemoMode, currentSchool.id]);
+
+  // Notificações filtradas para o perfil/usuário logado e ano letivo ativo
+  const userNotifications = useMemo(() => {
+    if (!currentUser) return [];
+    return rawNotifications.filter(
+      n => matchesAcademicYear(n.anoLetivo, activeAcademicYear) && isNotificationForUser(n, currentUser)
+    );
+  }, [rawNotifications, currentUser, activeAcademicYear]);
+
+  const unreadUserNotifications = useMemo(
+    () => userNotifications.filter(n => !isNotificationReadByUser(n, currentUser)),
+    [userNotifications, currentUser]
+  );
+
+  // Lembretes inteligentes calculados em tempo real (materiais, mediações, substituições, síntese, calendário)
+  const smartReminders = useMemo(() => {
+    if (!currentUser || currentUser.isUniversal || currentUser.role === 'super_admin') return [];
+    const ws = storageService.getTimetableWorkspace(currentSchool.id, activeAcademicYear);
+    const cal = storageService.getSchoolCalendar(currentSchool.id, activeAcademicYear);
+    const cachedOc = lerCacheOcorrencias(currentSchool.id);
+    const pendingMediationsCount =
+      cachedOc && Array.isArray(cachedOc.registros)
+        ? cachedOc.registros.filter(
+            (r: any) =>
+              matchesAcademicYear(r?.anoLetivo, activeAcademicYear) &&
+              (!r.mediacao || !String(r.mediacao).trim())
+          ).length
+        : 0;
+    const yearDeadlines = planningDeadlines.filter(d =>
+      matchesAcademicYear(d.anoLetivo, activeAcademicYear)
+    );
+    const yearDocuments = planningDocuments.filter(d =>
+      matchesAcademicYear(d.anoLetivo, activeAcademicYear)
+    );
+    const yearSynthesis = synthesisSheetsForReminders.filter(s =>
+      matchesAcademicYear(s.anoLetivo, activeAcademicYear)
+    );
+    return computeSmartReminders({
+      user: currentUser,
+      school: currentSchool,
+      classes,
+      workspace: ws,
+      calendar: cal,
+      planningDeadlines: yearDeadlines,
+      planningDocuments: yearDocuments,
+      pendingMediationsCount,
+      synthesisSheets: yearSynthesis,
+    });
+  }, [
+    currentUser,
+    currentSchool,
+    activeAcademicYear,
+    classes,
+    planningDeadlines,
+    planningDocuments,
+    synthesisSheetsForReminders,
+    timetableSyncVersion,
+    syncVersion,
+    remindersVersion,
+  ]);
+
+  const totalAlertCenterCount = unreadUserNotifications.length + smartReminders.length;
+  const urgentAlertCenterCount =
+    unreadUserNotifications.filter(n => n.priority === 'alta').length +
+    smartReminders.filter(r => r.priority === 'alta').length;
+
+  const latestAlertPreview = useMemo(() => {
+    const firstNotif = unreadUserNotifications[0];
+    if (firstNotif) return firstNotif.title;
+    const firstRem = smartReminders[0];
+    if (firstRem) return firstRem.title;
+    return undefined;
+  }, [unreadUserNotifications, smartReminders]);
+
+  const schoolTeacherNamesForAlerts = useMemo(() => {
+    const names = new Set<string>();
+    const ws = storageService.getTimetableWorkspace(currentSchool.id, activeAcademicYear);
+    (ws.teachers || []).forEach(t => {
+      if (t.name?.trim()) names.add(t.name.trim());
+    });
+    storageService.getUsers(currentSchool.id, activeAcademicYear).forEach(u => {
+      if (u.active && u.name?.trim() && u.role === 'professor') {
+        names.add(u.name.trim());
+      }
+    });
+    return Array.from(names).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [currentSchool.id, activeAcademicYear, timetableSyncVersion, syncVersion]);
+
+  const handleNotificationAction = useCallback(
+    (module: string, subTab?: string, referenceId?: string) => {
+      const resolveTutoriaStudentId = (): string | null => {
+        if (subTab && students.some(s => s.id === subTab)) return subTab;
+        if (referenceId && students.some(s => s.id === referenceId)) return referenceId;
+        if (referenceId) {
+          const matchedCase = interventions.find(c => c.id === referenceId);
+          if (matchedCase?.studentId) return matchedCase.studentId;
+        }
+        return null;
+      };
+
+      if (module === 'substituicoes') {
+        openSubstitutionModal(subTab === 'deixar_atividade' ? 'deixar_atividade' : 'notificacoes');
+        return;
+      }
+      if (module === 'multiplica') {
+        setGradeCalendarioInitialTab('horario_multiplica');
+        navigateTo({ activeModule: 'grade_calendario' });
+        return;
+      }
+      if (module === 'planejamento') {
+        const targetTab: PlanningTabId =
+          subTab === 'coordenacao' || subTab === 'meu_guia'
+            ? subTab
+            : currentUser?.role === 'professor'
+            ? 'meu_guia'
+            : 'coordenacao';
+        setPlanningInitialTab(targetTab);
+        navigateTo({ activeModule: 'planejamento' });
+        return;
+      }
+      if (module === 'ocorrencias') {
+        if (subTab === 'tutorados') {
+          setTutoriaInitialStudentId(resolveTutoriaStudentId());
+          navigateTo({ activeModule: 'tutoria' });
+          return;
+        }
+        const isProf = currentUser?.role === 'professor';
+        if (!isProf && (subTab === 'consulta' || subTab === 'estatisticas')) {
+          setRelatoriosInitialTab(subTab === 'consulta' ? 'dossies' : 'ocorrencias');
+          navigateTo({ activeModule: 'relatorios' });
+          return;
+        }
+        const targetSub = isProf
+          ? subTab === 'devolutivas' || subTab === 'meus_registros' || subTab === 'registrar'
+            ? subTab
+            : 'devolutivas'
+          : subTab || 'pendentes';
+        navigateTo({ activeModule: 'ocorrencias', ocorrenciasSubTab: targetSub });
+        return;
+      }
+      if (module === 'busca_ativa') {
+        // Perfil professor não tem acesso às abas de Busca Ativa; redireciona para Tutoria (ficha do tutorado)
+        if (currentUser?.role === 'professor') {
+          setTutoriaInitialStudentId(resolveTutoriaStudentId());
+          navigateTo({ activeModule: 'tutoria' });
+          return;
+        }
+        navigateTo({
+          activeModule: 'busca_ativa',
+          subTabBuscaAtiva: subTab === 'casos' ? 'casos' : 'alertas',
+        });
+        return;
+      }
+      if (module === 'tutoria') {
+        setTutoriaInitialStudentId(resolveTutoriaStudentId());
+        navigateTo({ activeModule: 'tutoria' });
+        return;
+      }
+      if (module === 'diario') {
+        if (subTab === 'turmas') {
+          const isAdminUser =
+            currentUser?.role === 'admin' ||
+            currentUser?.role === 'admin_escola' ||
+            currentUser?.role === 'super_admin' ||
+            Boolean(currentUser?.isUniversal);
+          navigateTo(
+            isAdminUser
+              ? { activeModule: 'system_manager' }
+              : { activeModule: 'diario', subTabDiario: 'hub' }
+          );
+          return;
+        }
+        navigateTo({
+          activeModule: 'diario',
+          subTabDiario:
+            subTab === 'portaria' || subTab === 'chamada' || subTab === 'ausencias'
+              ? subTab
+              : 'hub',
+        });
+        return;
+      }
+      if (module === 'tablets') {
+        // Perfil AOE não tem acesso ao módulo de Equipamentos/Tablets
+        if (currentUser?.role === 'aoe') {
+          navigateTo({ activeModule: 'inicio' });
+          return;
+        }
+        navigateTo({ activeModule: 'tablets' });
+        return;
+      }
+      if (module === 'grade_calendario') {
+        if (subTab === 'calendario') {
+          const canAccessSystemManager =
+            currentUser?.role === 'admin' ||
+            currentUser?.role === 'admin_escola' ||
+            currentUser?.role === 'super_admin' ||
+            currentUser?.isUniversal;
+          if (canAccessSystemManager) {
+            setSystemManagerInitialTab('calendario_letivo');
+            navigateTo({ activeModule: 'system_manager' });
+            return;
+          }
+        }
+        const knownGradeTabs: ReadonlySet<string> = new Set([
+          'hub',
+          'matriz',
+          'equipe',
+          'atribuicao',
+          'criterios',
+          'distribuicao',
+          'auditoria',
+          'horarios_aoe',
+          'grade',
+          'por_turma',
+          'por_professor',
+          'paineis',
+          'substituicoes',
+          'horario_multiplica',
+          'minhas_substituicoes',
+          'roteiro_substituicoes',
+        ]);
+        setGradeCalendarioInitialTab(
+          subTab && knownGradeTabs.has(subTab) ? (subTab as ActiveTimetableTab) : 'hub'
+        );
+        navigateTo({ activeModule: 'grade_calendario' });
+        return;
+      }
+      if (module === 'relatorios') {
+        setRelatoriosInitialTab(subTab || 'hub');
+        navigateTo({ activeModule: 'relatorios' });
+        return;
+      }
+      if (
+        module === 'agenda_docente' ||
+        module === 'sintese_bimestral' ||
+        module === 'educacao_especial'
+      ) {
+        navigateTo({ activeModule: module });
+      }
+    },
+    [currentUser?.role, navigateTo, openSubstitutionModal, students, interventions]
+  );
+
+  const planningAlertCount = useMemo(() => {
+    if (!currentUser || currentUser.isUniversal || currentUser.role === 'super_admin') return 0;
+    if (currentUser.role === 'aoe') return 0;
+    const yearDeadlines = planningDeadlines.filter(
+      d => matchesAcademicYear(d.anoLetivo, activeAcademicYear) && (d.tipoDocumento as string) !== 'guia_aprendizagem'
+    );
+    const yearDocuments = planningDocuments.filter(
+      d => matchesAcademicYear(d.anoLetivo, activeAcademicYear) && (d.tipo as string) !== 'guia_aprendizagem'
+    );
+    if (yearDeadlines.length === 0 && yearDocuments.length === 0) return 0;
+    const ws = storageService.getTimetableWorkspace(currentSchool.id, activeAcademicYear);
+    const assigns = extractTeacherAssignments(ws, classes);
+    const isProf = currentUser.role === 'professor';
+    const summary = computePlanningCompliance({
+      deadlines: yearDeadlines,
+      documents: yearDocuments,
+      assignments: assigns,
+      filterTeacherUser: isProf ? currentUser : null,
+    });
+    return isProf
+      ? summary.overdueCount + summary.adjustmentRequestedCount
+      : summary.overdueCount + summary.awaitingReviewCount;
+  }, [
+    currentUser,
+    currentSchool.id,
+    activeAcademicYear,
+    classes,
+    planningDeadlines,
+    planningDocuments,
+    timetableSyncVersion,
+  ]);
+
+  const handleOpenPlanningAlerts = useCallback(() => {
+    if (!currentUser) return;
+    const targetTab: PlanningTabId =
+      currentUser.role === 'professor' ? 'meu_guia' : 'coordenacao';
+    setPlanningInitialTab(targetTab);
+    navigateTo({ activeModule: 'planejamento' });
+  }, [currentUser, navigateTo]);
+
+  const handleAcknowledgeBannerSubstitutions = async (ids?: string[]) => {
+    if (!mySubstitutionSummary.workspace) return;
+    const targetIds = ids && ids.length > 0 ? ids : mySubstitutionSummary.unread.map(u => u.id);
+    if (targetIds.length === 0) return;
+    setIsAcknowledgingBannerSub(true);
+    try {
+      acknowledgeSubstitutionsInWorkspace(mySubstitutionSummary.workspace, targetIds, currentSchool.id);
+      setTimetableSyncVersion(v => v + 1);
+    } finally {
+      setIsAcknowledgingBannerSub(false);
+    }
+  };
+
   // Se nenhum usuário estiver logado ou a conta Google não estiver verificada, exibe a tela de Login como página inicial
   if (!currentUser || !isFirebaseVerified) {
     return (
@@ -1440,11 +3107,35 @@ export default function App() {
   }
 
   // Calculate high-level summary metrics
-  const criticalStudentsTotal = activeStudents.filter(s => s.riskLevel === 'critico').length;
   const avgAttendanceOverall = monthlyReport ? monthlyReport.averageAttendanceRate : 88.4;
 
+  const activePersonaRenderKey = isDemoMode
+    ? `sandbox-demo-${activeAcademicYear}-${demoViewRole}-${demoViewRole === 'professor' ? activeDemoSimulatedTeacher?.id || 'default' : 'role'}`
+    : `live-${currentSchool.id}-${activeAcademicYear}`;
+
   return (
+    <AcademicYearProvider
+      activeYear={activeAcademicYear}
+      onChangeYear={handleChangeAcademicYear}
+      school={currentSchool}
+      currentUser={currentUser}
+    >
     <div className="min-h-screen bg-slate-50 flex flex-col font-sans text-slate-900">
+      {/* Barra Superior Fixa do Modo Simulação */}
+      {isDemoMode && isDemoModeActive() && (
+        <SimulationControlBar
+          activeRole={demoViewRole}
+          onChangeRole={handleChangeDemoViewRole}
+          onExitSimulation={handleExitDemoSimulation}
+          demoTeachers={demoSimulatedTeachers}
+          selectedTeacherId={activeDemoSimulatedTeacher?.id || null}
+          onChangeSimulatedTeacher={handleChangeDemoSimulatedTeacher}
+          activeAcademicYear={activeAcademicYear}
+          onChangeAcademicYear={handleChangeAcademicYear}
+          isArchived2026={isAcademicYearArchived(currentSchool, 2026)}
+        />
+      )}
+
       {/* Unified Primary Header with EduScope 360 brand, enabled school modules, and history-based Back button */}
       <Header
         schoolName={currentSchool.name}
@@ -1452,8 +3143,12 @@ export default function App() {
         currentSchool={currentSchool}
         activeModule={activeModule}
         subTabDiario={subTabDiario}
+        activeAcademicYear={activeAcademicYear}
+        onChangeAcademicYear={handleChangeAcademicYear}
+        masterActingRole={masterActingRole}
+        onChangeMasterActingRole={handleChangeMasterActingRole}
+        isDemoMode={isDemoMode}
         onNavigate={handleNavigateFromHome}
-        onOpenLoginModal={() => setIsLoginModalOpen(true)}
         onOpenSchoolSelector={() => setIsSchoolSelectorOpen(true)}
         onOpenMasterPanel={() => navigateTo({ activeModule: 'system_manager' })}
         onLogout={handleLogout}
@@ -1469,10 +3164,22 @@ export default function App() {
         canGoBack={navHistory.length > 0}
         previousSectionLabel={previousSectionLabel}
         breadcrumb={getBreadcrumbText()}
+        substitutionNotificationCount={mySubstitutionSummary.unread.length}
+        onOpenSubstitutionNotifications={() => openSubstitutionModal('notificacoes')}
+        planningAlertCount={planningAlertCount}
+        onOpenPlanningAlerts={handleOpenPlanningAlerts}
+        notificationCount={totalAlertCenterCount}
+        urgentNotificationCount={urgentAlertCenterCount}
+        onOpenNotifications={() => setIsNotificationDrawerOpen(true)}
+        connectionSyncState={connectionSyncState}
+        onOpenFirebaseStatus={() => setIsFirebaseStatusModalOpen(true)}
       />
 
-      {/* Main Container Area */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      {/* Main Container Area — key garante remontagem limpa ao entrar/sair do Modo Simulação e ao alternar Professor Simulado */}
+      <main
+        key={activePersonaRenderKey}
+        className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6"
+      >
         {/* Banner de Sincronização em Tempo Real com o Firebase */}
         {syncNotification && (
           <div
@@ -1524,6 +3231,141 @@ export default function App() {
           </div>
         )}
 
+        {/* Banner de Notificação em Tempo Real: Professor Escalado para Substituição */}
+        {!currentUser.isUniversal &&
+          currentUser.role !== 'super_admin' &&
+          mySubstitutionSummary.unread.length > 0 &&
+          mySubstitutionSummary.bannerSignature !== dismissedSubBannerSig &&
+          mySubstitutionSummary.workspace && (
+            <div className="mb-5 rounded-2xl border-2 border-amber-300 bg-gradient-to-r from-amber-50 via-white to-orange-50/70 p-4 shadow-sm">
+              <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+                <div className="flex items-start gap-3 min-w-0 flex-1">
+                  <div className="p-2.5 rounded-xl bg-amber-500 text-white shrink-0 shadow-xs relative">
+                    <Bell className="w-5 h-5" />
+                    <span className="absolute -top-1.5 -right-1.5 min-w-[20px] h-5 px-1 rounded-full bg-rose-600 text-white text-[10px] font-extrabold flex items-center justify-center border-2 border-white">
+                      {mySubstitutionSummary.unread.length}
+                    </span>
+                  </div>
+                  <div className="min-w-0 flex-1 space-y-2.5">
+                    <div>
+                      <p className="text-sm font-extrabold text-amber-950 flex flex-wrap items-center gap-2">
+                        <span>
+                          Você foi escalado(a) para {mySubstitutionSummary.unread.length}{' '}
+                          {mySubstitutionSummary.unread.length === 1 ? 'substituição' : 'substituições'}
+                        </span>
+                        <span className="text-[10px] font-extrabold uppercase tracking-wider px-2 py-0.5 rounded-full bg-amber-200/80 text-amber-900">
+                          Aguardando ciência
+                        </span>
+                      </p>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        Confira o dia, aula, turma e a atividade deixada pelo professor ausente.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      {mySubstitutionSummary.unread.slice(0, 2).map(sub => {
+                        const relBadge = getRelativeDateBadge(sub.date);
+                        const effectiveAct = resolveEffectiveActivityForSubstitution(sub, mySubstitutionSummary.workspace);
+                        return (
+                          <div
+                            key={sub.id}
+                            className="rounded-xl border border-amber-200 bg-white/95 p-3 space-y-1.5"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="inline-flex items-center gap-1 text-xs font-extrabold text-slate-900">
+                                <Calendar className="w-3.5 h-3.5 text-amber-600" />
+                                {formatBrDateWithWeekday(sub.date)}
+                              </span>
+                              {relBadge && (
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${
+                                    relBadge === 'HOJE'
+                                      ? 'bg-rose-600 text-white'
+                                      : 'bg-amber-100 text-amber-900 border border-amber-300'
+                                  }`}
+                                >
+                                  {relBadge}
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                <Clock className="w-3 h-3" />
+                                {sub.periodLabel || `${sub.periodNumber}ª aula`}
+                                {(() => {
+                                  const range = getPeriodTimeRange(mySubstitutionSummary.workspace!, sub.periodId, sub.periodNumber);
+                                  return range ? ` (${range})` : '';
+                                })()}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-md bg-slate-900 text-white">
+                                Turma: {sub.className}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200">
+                                {sub.discipline}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600">
+                              Substituindo: <strong className="text-slate-800">{sub.absentTeacherName}</strong>
+                            </p>
+                            {effectiveAct.instructions ? (
+                              <div className="pt-1 border-t border-slate-100 flex items-start gap-1.5 text-[11px] text-emerald-900">
+                                <BookOpen className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                                <p className="line-clamp-2">
+                                  <span className="font-bold">Atividade:</span> {effectiveAct.instructions}
+                                </p>
+                              </div>
+                            ) : (
+                              <p className="pt-1 border-t border-slate-100 text-[11px] text-slate-500 italic">
+                                Sem atividade específica cadastrada pelo professor ausente até o momento.
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {mySubstitutionSummary.unread.length > 2 && (
+                      <p className="text-[11px] font-bold text-amber-800">
+                        + {mySubstitutionSummary.unread.length - 2} outra(s) substituição(ões) pendente(s) de ciência.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex flex-row lg:flex-col items-center lg:items-end justify-end gap-2 shrink-0">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={isAcknowledgingBannerSub}
+                      onClick={() => handleAcknowledgeBannerSubstitutions()}
+                      className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold flex items-center gap-1.5 shadow-xs cursor-pointer transition-colors"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>{isAcknowledgingBannerSub ? 'Confirmando...' : 'Confirmar Ciência'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openSubstitutionModal('notificacoes')}
+                      className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-colors"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Ver Detalhes / Roteiro</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDismissedSubBannerSig(mySubstitutionSummary.bannerSignature)}
+                      className="p-1.5 rounded-lg hover:bg-amber-100 text-amber-800 cursor-pointer transition-colors"
+                      title="Minimizar aviso (continua disponível no sino do topo)"
+                      aria-label="Minimizar notificação de substituição"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
         {/* ========================================================================= */}
         {/* TELA INICIAL (DASHBOARD PERSONALIZADO POR PERFIL DA UNIDADE ESCOLAR)      */}
         {/* ========================================================================= */}
@@ -1543,394 +3385,263 @@ export default function App() {
             onOpenStudentRegistration={() => setIsRegistrationModalOpen(true)}
             onOpenSeducReport={() => setIsSeducReportModalOpen(true)}
             onOpenFirebaseStatus={() => setIsFirebaseStatusModalOpen(true)}
+            onOpenSubstitutionNotifications={openSubstitutionModal}
+            unreadSubstitutionsCount={mySubstitutionSummary.unread.length}
+            nextUpcomingSubstitution={mySubstitutionSummary.nextUpcoming}
+            planningAlertCount={planningAlertCount}
+            totalAlertCenterCount={totalAlertCenterCount}
+            urgentAlertCenterCount={urgentAlertCenterCount}
+            latestAlertPreview={latestAlertPreview}
+            onOpenNotificationCenter={() => setIsNotificationDrawerOpen(true)}
+            activeAcademicYear={activeAcademicYear}
+            onChangeAcademicYear={handleChangeAcademicYear}
             syncVersion={syncVersion}
           />
         )}
 
+        <Suspense fallback={<ModuleLoadingFallback />}>
         {/* ========================================================================= */}
-        {/* MÓDULO 1: DIÁRIO & PORTARIA (NAVEGAÇÃO POR CARDS - OPERADORES ESCOLARES)  */}
+        {/* MÓDULO 1: DIÁRIO & PORTARIA (MENU PADRONIZADO)                            */}
         {/* ========================================================================= */}
-        {activeModule === 'diario' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (
-          <div className="space-y-5 animate-in fade-in duration-200">
-            {/* Hub de Cards para Diário & Portaria */}
-            {subTabDiario === 'hub' && (
-              <div className="space-y-4">
-                <div className="mb-2">
-                  <h2 className="text-lg font-bold text-slate-900">
-                    Diário &amp; Portaria
-                  </h2>
-                  <p className="text-xs text-slate-500 font-medium">
-                    Selecione uma das opções abaixo para realizar seus lançamentos
-                  </p>
-                </div>
+        {activeModule === 'diario' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (() => {
+          const isProf = currentUser.role === 'professor';
+          const effectiveDiarioTab =
+            isProf && (subTabDiario === 'chamada' || subTabDiario === 'portaria')
+              ? 'hub'
+              : subTabDiario;
 
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                  {currentUser.role !== 'professor' && (
-                    <div
-                      onClick={() => navigateTo({ activeModule: 'diario', subTabDiario: 'chamada' })}
-                      className="group bg-white rounded-2xl border border-slate-200 p-5 shadow-xs hover:shadow-md hover:border-indigo-400 transition-all cursor-pointer flex flex-col justify-between"
-                    >
-                      <div>
-                        <div className="w-12 h-12 rounded-2xl bg-indigo-50 border border-indigo-200 text-indigo-700 flex items-center justify-center group-hover:scale-105 group-hover:bg-indigo-600 group-hover:text-white transition-all shadow-2xs">
-                          <UserCheck className="w-6 h-6" />
-                        </div>
-                        <h3 className="font-extrabold text-base text-slate-900 mt-4 group-hover:text-indigo-600 transition-colors">
-                          Chamada por Turma
-                        </h3>
-                        <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                          Lançar presenças, ausências e acompanhar percentual de frequência escolar das turmas.
-                        </p>
-                      </div>
-                      <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-indigo-600">
-                        <span>Abrir Chamada</span>
-                        <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-                      </div>
-                    </div>
-                  )}
+          const diarioTabs: ModuleTabItem[] = [
+            ...(!isProf
+              ? [
+                  {
+                    id: 'chamada',
+                    label: 'Frequência Diária',
+                    description:
+                      'Chamada rápida por exceção para levantar ausências do dia e acionar a Busca Ativa.',
+                    tone: 'indigo' as const,
+                    icon: <UserCheck className="w-5 h-5" />,
+                    onPrefetch: modulePrefetch.chamada,
+                  },
+                  {
+                    id: 'portaria',
+                    label: 'Entradas & Saídas',
+                    description:
+                      'Entradas tardias sincronizadas com a chamada e saídas antecipadas com conferência de responsáveis.',
+                    tone: 'blue' as const,
+                    icon: <DoorOpen className="w-5 h-5" />,
+                    onPrefetch: modulePrefetch.portaria,
+                  },
+                ]
+              : []),
+            {
+              id: 'ausencias',
+              label: 'Ausências do Dia',
+              description:
+                'Consulta somente leitura de ausentes, atrasos, saídas antecipadas e atestados ativos.',
+              tone: 'emerald' as const,
+              icon: <FileText className="w-5 h-5" />,
+              onPrefetch: modulePrefetch.ausencias,
+            },
+          ];
 
-                  {currentUser.role !== 'professor' && (
-                    <div
-                      onClick={() => navigateTo({ activeModule: 'diario', subTabDiario: 'portaria' })}
-                      className="group bg-white rounded-2xl border border-slate-200 p-5 shadow-xs hover:shadow-md hover:border-blue-400 transition-all cursor-pointer flex flex-col justify-between"
-                    >
-                      <div>
-                        <div className="w-12 h-12 rounded-2xl bg-blue-50 border border-blue-200 text-blue-700 flex items-center justify-center group-hover:scale-105 group-hover:bg-blue-600 group-hover:text-white transition-all shadow-2xs">
-                          <DoorOpen className="w-6 h-6" />
-                        </div>
-                        <h3 className="font-extrabold text-base text-slate-900 mt-4 group-hover:text-blue-600 transition-colors">
-                          Controle de Portaria
-                        </h3>
-                        <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                          Registrar entradas tardias de alunos e autorizações de saída antecipada com responsáveis.
-                        </p>
-                      </div>
-                      <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-blue-600">
-                        <span>Abrir Portaria</span>
-                        <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-                      </div>
-                    </div>
-                  )}
-
-                  <div
-                    onClick={() => navigateTo({ activeModule: 'diario', subTabDiario: 'ausencias' })}
-                    className="group bg-white rounded-2xl border border-slate-200 p-5 shadow-xs hover:shadow-md hover:border-emerald-400 transition-all cursor-pointer flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center group-hover:scale-105 group-hover:bg-emerald-600 group-hover:text-white transition-all shadow-2xs">
-                        <FileText className="w-6 h-6" />
-                      </div>
-                      <h3 className="font-extrabold text-base text-slate-900 mt-4 group-hover:text-emerald-600 transition-colors">
-                        Diário do Professor
-                      </h3>
-                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                        Lançamento de ausências, presenças e justificativas médicas por disciplina.
-                      </p>
-                    </div>
-                    <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-emerald-600">
-                      <span>Abrir Diário</span>
-                      <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-                    </div>
-                  </div>
-
-                  <div
-                    onClick={() => navigateTo({ activeModule: 'diario', subTabDiario: 'turmas' })}
-                    className="group bg-white rounded-2xl border border-slate-200 p-5 shadow-xs hover:shadow-md hover:border-slate-400 transition-all cursor-pointer flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="w-12 h-12 rounded-2xl bg-slate-100 border border-slate-300 text-slate-700 flex items-center justify-center group-hover:scale-105 group-hover:bg-slate-700 group-hover:text-white transition-all shadow-2xs">
-                        <Users className="w-6 h-6" />
-                      </div>
-                      <h3 className="font-extrabold text-base text-slate-900 mt-4 group-hover:text-slate-800 transition-colors">
-                        Relação de Turmas
-                      </h3>
-                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                        Dossiê completo de turmas, listagem nominal de alunos e situação cadastral.
-                      </p>
-                    </div>
-                    <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-slate-700">
-                      <span>Ver Turmas</span>
-                      <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Conteúdo da Sub-Aba do Diário */}
-            {subTabDiario === 'chamada' && currentUser.role !== 'professor' && (
-              <RealTimeAttendance
-                classes={classes}
-                selectedClassId={selectedClassId}
-                onSelectClass={handleSelectClass}
-                students={activeStudents}
-                currentUser={currentUser}
-                onSaveAttendance={handleSaveAttendance}
-                onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
-                onManualAlert={handleOpenAlertForStudent}
-                onGoToAlerts={() => {
-                  navigateTo({ activeModule: 'busca_ativa', subTabBuscaAtiva: 'alertas' });
-                }}
+          return (
+            <div className="space-y-4">
+              <ModuleHeaderShell
+                icon={<UserCheck className="w-5 h-5" />}
+                title="Frequência Diária & Entradas/Saídas"
+                helpTitle="Frequência Diária & Entradas/Saídas"
+                helpContent="Centralize a Frequência Diária (chamada rápida por exceção), registros de Entradas & Saídas sincronizados automaticamente e consulta leve para professores."
+                tabs={diarioTabs}
+                activeTabId={effectiveDiarioTab}
+                onSelectTab={id =>
+                  navigateTo({ activeModule: 'diario', subTabDiario: id as typeof subTabDiario })
+                }
               />
-            )}
 
-            {subTabDiario === 'portaria' && currentUser.role !== 'professor' && (
-              <GatePassManager
-                students={activeStudents}
-                classes={classes}
-                operatorName={currentUser.name}
-                onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
-              />
-            )}
+              {effectiveDiarioTab === 'chamada' && !isProf && (
+                <RealTimeAttendance
+                  classes={classes}
+                  selectedClassId={selectedClassId}
+                  onSelectClass={handleSelectClass}
+                  students={activeStudents}
+                  currentUser={currentUser}
+                  timetableSyncVersion={timetableSyncVersion}
+                  onSaveAttendance={handleSaveAttendance}
+                  onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
+                  onManualAlert={handleOpenAlertForStudent}
+                  onGoToAlerts={() => {
+                    setBuscaAtivaRondaFilter(null);
+                    navigateTo({ activeModule: 'busca_ativa', subTabBuscaAtiva: 'alertas' });
+                  }}
+                  onOpenBuscaAtivaFiltered={(studentIds, dateStr) => {
+                    setBuscaAtivaRondaFilter({ studentIds, date: dateStr });
+                    navigateTo({ activeModule: 'busca_ativa', subTabBuscaAtiva: 'alertas' });
+                  }}
+                />
+              )}
 
-            {subTabDiario === 'ausencias' && (
-              <TeacherAbsenceView
-                classes={classes}
-                students={visibleActiveStudents}
-                teacherName={currentUser.name}
-                currentUser={currentUser}
-              />
-            )}
+              {effectiveDiarioTab === 'portaria' && !isProf && (
+                <GatePassManager
+                  students={activeStudents}
+                  classes={classes}
+                  operatorName={currentUser.name}
+                  onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
+                  onAttendanceSynced={fetchData}
+                />
+              )}
 
-            {subTabDiario === 'turmas' && (
-              <ClassesManager
-                classes={classes}
-                students={visibleStudents}
-                currentUser={currentUser}
-                onRefresh={fetchData}
-                onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
-                onOpenStudentRegistration={() => setIsRegistrationModalOpen(true)}
-                onOpenCalendarModule={() => navigateTo({ activeModule: 'grade_calendario' })}
-                onOpenResetAllModal={() => {
-                  setWipeConfirmText('');
-                  setIsWipeAllConfirmOpen(true);
-                }}
-              />
-            )}
-          </div>
-        )}
+              {effectiveDiarioTab === 'ausencias' && (
+                <TeacherAbsenceView
+                  classes={classes}
+                  students={visibleActiveStudents}
+                  teacherName={currentUser.name}
+                  currentUser={currentUser}
+                  onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
+                />
+              )}
+            </div>
+          );
+        })()}
 
         {/* ========================================================================= */}
-        {/* MÓDULO 2A: BUSCA ATIVA ESCOLAR (SEPARADO DE OCORRÊNCIAS)                  */}
+        {/* MÓDULO 2A: BUSCA ATIVA ESCOLAR (MENU PADRONIZADO)                         */}
         {/* ========================================================================= */}
-        {activeModule === 'busca_ativa' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (
-          <div className="space-y-5 animate-in fade-in duration-200">
-            {/* Hub de Cards exclusivo da Busca Ativa */}
-            {subTabBuscaAtiva === 'hub' && (
-              <div className="space-y-4">
-                <div className="mb-2">
-                  <h2 className="text-lg font-bold text-slate-900">
-                    Busca Ativa Escolar
-                  </h2>
-                  <p className="text-xs text-slate-500 font-medium">
-                    Selecione uma das opções abaixo para gerenciar ausências, comunicados aos responsáveis e casos de Busca Ativa
-                  </p>
-                </div>
+        {activeModule === 'busca_ativa' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (() => {
+          const isAoeUser = currentUser.role === 'aoe';
+          const effectiveBuscaTab = isAoeUser && subTabBuscaAtiva === 'casos' ? 'alertas' : subTabBuscaAtiva;
+          const canAccessBuscaCasos =
+            currentUser.role === 'gestao_paac' ||
+            currentUser.role === 'admin' ||
+            currentUser.role === 'admin_escola';
+          const canAccessBuscaAlertas = canAccessBuscaCasos || isAoeUser;
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div
-                    onClick={() => navigateTo({ activeModule: 'busca_ativa', subTabBuscaAtiva: 'alertas' })}
-                    className="group bg-white rounded-2xl border border-slate-200 p-5 shadow-xs hover:shadow-md hover:border-emerald-400 transition-all cursor-pointer flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center group-hover:scale-105 group-hover:bg-emerald-600 group-hover:text-white transition-all shadow-2xs">
-                        <Smartphone className="w-6 h-6" />
-                      </div>
-                      <h3 className="font-extrabold text-base text-slate-900 mt-4 group-hover:text-emerald-600 transition-colors">
-                        Ausências & WhatsApp
-                      </h3>
-                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                        Notificação via WhatsApp para responsáveis sobre faltas do dia e histórico de respostas/justificativas.
-                      </p>
-                    </div>
-                    <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-emerald-600">
-                      <span>Abrir Ausências & Alertas</span>
-                      <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-                    </div>
-                  </div>
+          const activeInterventionsCount = interventions.filter(
+            c => c.stage !== 'reintegrado' && c.stage !== 'encerrado'
+          ).length;
 
-                  <div
-                    onClick={() => navigateTo({ activeModule: 'busca_ativa', subTabBuscaAtiva: 'casos' })}
-                    className="group bg-white rounded-2xl border border-slate-200 p-5 shadow-xs hover:shadow-md hover:border-rose-400 transition-all cursor-pointer flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-200 text-rose-700 flex items-center justify-center group-hover:scale-105 group-hover:bg-rose-600 group-hover:text-white transition-all shadow-2xs">
-                        <ShieldAlert className="w-6 h-6" />
-                      </div>
-                      <h3 className="font-extrabold text-base text-slate-900 mt-4 group-hover:text-rose-600 transition-colors">
-                        Casos de Busca Ativa & IA
-                      </h3>
-                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                        Acompanhamento formal de casos de evasão/infrequência crítica (etapas FICAI, reuniões, Conselho Tutelar e plano IA).
-                      </p>
-                    </div>
-                    <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-rose-600">
-                      <span>Abrir Casos</span>
-                      <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
+          const buscaTabs: ModuleTabItem[] = [
+            {
+              id: 'alertas',
+              label: 'Alertas WhatsApp',
+              description:
+                'Notificação via WhatsApp para responsáveis sobre faltas do dia e histórico de respostas.',
+              tone: 'emerald',
+              icon: <Smartphone className="w-5 h-5" />,
+              badge: alerts.length > 0 ? `${alerts.length} envios` : undefined,
+              onPrefetch: modulePrefetch.alertas,
+            },
+            ...(canAccessBuscaCasos
+              ? [
+                  {
+                    id: 'casos',
+                    label: 'Casos Busca Ativa',
+                    description:
+                      'Acompanhamento de casos críticos, etapas FICAI, reuniões e Conselho Tutelar.',
+                    tone: 'rose' as const,
+                    icon: <ShieldAlert className="w-5 h-5" />,
+                    badge: activeInterventionsCount > 0 ? `${activeInterventionsCount} ativos` : undefined,
+                    badgeTone: (activeInterventionsCount > 0 ? 'danger' : 'neutral') as 'danger' | 'neutral',
+                    onPrefetch: modulePrefetch.casos,
+                  },
+                ]
+              : []),
+          ];
 
-            {subTabBuscaAtiva === 'alertas' && (currentUser.role === 'gestao_paac' || currentUser.role === 'admin' || currentUser.role === 'admin_escola') && (
-              <AlertsManager
-                alerts={alerts}
-                onUpdateAlertStatus={handleUpdateAlertStatus}
-                onOpenNewAlertModal={() => {
-                  setPreSelectedStudentForAlert(null);
-                  setIsNewAlertModalOpen(true);
-                }}
-                onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
-                students={students}
-                classes={classes}
-                currentUser={currentUser}
-                onSendAlertDirect={async (alertData) => {
-                  await handleSendManualAlert(alertData);
-                }}
-                onRefresh={fetchData}
+          return (
+            <div className="space-y-4">
+              <ModuleHeaderShell
+                icon={<ShieldAlert className="w-5 h-5" />}
+                title="Busca Ativa"
+                helpTitle="Busca Ativa Escolar"
+                helpContent="Acompanhe faltas diárias com envio de comunicados às famílias e gerencie os casos de Busca Ativa com medidas legais e rede protetiva (Conselho Tutelar, CRAS/CREAS, Ministério Público e FICAI)."
+                tabs={buscaTabs}
+                activeTabId={effectiveBuscaTab}
+                onSelectTab={id =>
+                  navigateTo({
+                    activeModule: 'busca_ativa',
+                    subTabBuscaAtiva: id as typeof subTabBuscaAtiva,
+                  })
+                }
               />
-            )}
 
-            {subTabBuscaAtiva === 'casos' && (currentUser.role === 'gestao_paac' || currentUser.role === 'admin' || currentUser.role === 'admin_escola') && (
-              <InterventionsManager
-                cases={interventions}
-                students={activeStudents}
-                currentUser={currentUser}
-                onAddAction={handleAddInterventionAction}
-                onCreateCase={handleCreateCase}
-                onAutoGenerateCasesFromRiskStudents={handleAutoGenerateCasesFromRiskStudents}
-                onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
-                onGenerateAIPlan={handleGenerateAIPlan}
-                isGeneratingAI={isGeneratingAI}
-                aiPlanResult={aiPlanResult}
-                aiQuotaStatus={aiQuotaStatus}
-                onRefresh={fetchData}
-                onDeleteAllOpenCases={handleDeleteAllOpenCases}
-              />
-            )}
-          </div>
-        )}
+              {effectiveBuscaTab === 'alertas' && canAccessBuscaAlertas && (
+                <AlertsManager
+                  alerts={alerts}
+                  onUpdateAlertStatus={handleUpdateAlertStatus}
+                  onOpenNewAlertModal={() => {
+                    setPreSelectedStudentForAlert(null);
+                    setIsNewAlertModalOpen(true);
+                  }}
+                  onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
+                  students={students}
+                  classes={classes}
+                  currentUser={currentUser}
+                  onSendAlertDirect={async (alertData) => {
+                    await handleSendManualAlert(alertData);
+                  }}
+                  onRefresh={fetchData}
+                  rondaFilterStudentIds={buscaAtivaRondaFilter?.studentIds || null}
+                  rondaFilterDate={buscaAtivaRondaFilter?.date || null}
+                  onClearRondaFilter={() => setBuscaAtivaRondaFilter(null)}
+                />
+              )}
+
+              {effectiveBuscaTab === 'casos' && canAccessBuscaCasos && (
+                <InterventionsManager
+                  cases={interventions}
+                  students={activeStudents}
+                  classes={classes}
+                  alerts={alerts}
+                  currentUser={currentUser}
+                  onAddAction={handleAddInterventionAction}
+                  onCreateCase={handleCreateCase}
+                  onAutoGenerateCasesFromRiskStudents={handleAutoGenerateCasesFromRiskStudents}
+                  onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
+                  onGenerateAIPlan={handleGenerateAIPlan}
+                  isGeneratingAI={isGeneratingAI}
+                  aiPlanResult={aiPlanResult}
+                  aiQuotaStatus={aiQuotaStatus}
+                  onRefresh={fetchData}
+                  onDeleteAllOpenCases={handleDeleteAllOpenCases}
+                  onVerifyGoogleSession={handleVerifyGoogleSessionForSensitiveData}
+                />
+              )}
+            </div>
+          );
+        })()}
 
         {/* ========================================================================= */}
-        {/* MÓDULO 2B: OCORRÊNCIAS ESCOLARES & MEDIAÇÃO (INDEPENDENTE DE BUSCA ATIVA) */}
+        {/* MÓDULO 2B: OCORRÊNCIAS ESCOLARES & MEDIAÇÃO (MENU PADRONIZADO)            */}
         {/* ========================================================================= */}
         {activeModule === 'ocorrencias' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (
-          <div className="space-y-5 animate-in fade-in duration-200">
-            {currentUser.role === 'professor' && ocorrenciasSubTab === 'hub' ? (
-              <div className="space-y-4">
-                <div className="mb-2">
-                  <h2 className="text-lg font-bold text-slate-900">
-                    Ocorrências Escolares
-                  </h2>
-                  <p className="text-xs text-slate-500 font-medium">
-                    Selecione uma das opções abaixo para registrar ou consultar ocorrências
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-                  <div
-                    onClick={() => navigateTo({ activeModule: 'ocorrencias', ocorrenciasSubTab: 'registrar' })}
-                    className="group bg-white rounded-2xl border border-slate-200 p-5 shadow-xs hover:shadow-md hover:border-amber-400 transition-all cursor-pointer flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 text-amber-700 flex items-center justify-center group-hover:scale-105 group-hover:bg-amber-600 group-hover:text-white transition-all shadow-2xs">
-                        <Edit3 className="w-6 h-6" />
-                      </div>
-                      <h3 className="font-extrabold text-base text-slate-900 mt-4 group-hover:text-amber-600 transition-colors">
-                        Registrar Nova Ocorrência
-                      </h3>
-                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                        Criar novo registro disciplinar ou pedagógico em sala, tutoria ou intervalos.
-                      </p>
-                    </div>
-                    <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-amber-600">
-                      <span>Registrar</span>
-                      <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-                    </div>
-                  </div>
-
-                  <div
-                    onClick={() => navigateTo({ activeModule: 'ocorrencias', ocorrenciasSubTab: 'meus_registros' })}
-                    className="group bg-white rounded-2xl border border-slate-200 p-5 shadow-xs hover:shadow-md hover:border-indigo-400 transition-all cursor-pointer flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="w-12 h-12 rounded-2xl bg-indigo-50 border border-indigo-200 text-indigo-700 flex items-center justify-center group-hover:scale-105 group-hover:bg-indigo-600 group-hover:text-white transition-all shadow-2xs">
-                        <FileText className="w-6 h-6" />
-                      </div>
-                      <h3 className="font-extrabold text-base text-slate-900 mt-4 group-hover:text-indigo-600 transition-colors">
-                        Meus Registros (Edição)
-                      </h3>
-                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                        Edite suas ocorrências enviadas que ainda não receberam parecer da Gestão.
-                      </p>
-                    </div>
-                    <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-indigo-600">
-                      <span>Acessar</span>
-                      <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-                    </div>
-                  </div>
-
-                  <div
-                    onClick={() => navigateTo({ activeModule: 'ocorrencias', ocorrenciasSubTab: 'devolutivas' })}
-                    className="group bg-white rounded-2xl border border-slate-200 p-5 shadow-xs hover:shadow-md hover:border-emerald-400 transition-all cursor-pointer flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-700 flex items-center justify-center group-hover:scale-105 group-hover:bg-emerald-600 group-hover:text-white transition-all shadow-2xs">
-                        <Inbox className="w-6 h-6" />
-                      </div>
-                      <h3 className="font-extrabold text-base text-slate-900 mt-4 group-hover:text-emerald-600 transition-colors">
-                        Minhas Devolutivas
-                      </h3>
-                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                        Consultar pareceres e medidas já tomadas pela gestão pedagógica nos seus casos.
-                      </p>
-                    </div>
-                    <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-emerald-600">
-                      <span>Ver Devolutivas</span>
-                      <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-                    </div>
-                  </div>
-
-                  <div
-                    onClick={() => navigateTo({ activeModule: 'ocorrencias', ocorrenciasSubTab: 'tutorados' })}
-                    className="group bg-white rounded-2xl border border-slate-200 p-5 shadow-xs hover:shadow-md hover:border-purple-400 transition-all cursor-pointer flex flex-col justify-between"
-                  >
-                    <div>
-                      <div className="w-12 h-12 rounded-2xl bg-purple-50 border border-purple-200 text-purple-700 flex items-center justify-center group-hover:scale-105 group-hover:bg-purple-600 group-hover:text-white transition-all shadow-2xs">
-                        <Users className="w-6 h-6" />
-                      </div>
-                      <h3 className="font-extrabold text-base text-slate-900 mt-4 group-hover:text-purple-600 transition-colors">
-                        Meus Tutorados
-                      </h3>
-                      <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
-                        Dossiê e acompanhamento disciplinar dos estudantes sob sua tutoria docente.
-                      </p>
-                    </div>
-                    <div className="mt-5 pt-3 border-t border-slate-100 flex items-center justify-between text-xs font-bold text-purple-600">
-                      <span>Ver Tutorados</span>
-                      <ArrowRight className="w-4 h-4 group-hover:translate-x-1 transition-transform" />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <OcorrenciasManager
-                currentUser={currentUser}
-                classes={classes}
-                students={visibleActiveStudents}
-                initialTab={ocorrenciasSubTab === 'hub' ? 'pendentes' : ocorrenciasSubTab}
-              />
-            )}
+          <div className="space-y-4 animate-in fade-in duration-200">
+            <OcorrenciasManager
+              key={`ocorrencias_${currentSchool.id}_${activeAcademicYear}`}
+              currentUser={currentUser}
+              classes={classes}
+              students={visibleActiveStudents}
+              initialTab={ocorrenciasSubTab || 'hub'}
+              resetToHubKey={moduleHubResetTick}
+            />
           </div>
         )}
 
         {/* ========================================================================= */}
         {/* MÓDULO 3: AGENDAMENTO DE TABLETS (OPERADORES ESCOLARES)                  */}
         {/* ========================================================================= */}
-        {activeModule === 'tablets' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (
+        {activeModule === 'tablets' &&
+          !currentUser.isUniversal &&
+          currentUser.role !== 'super_admin' &&
+          currentUser.role !== 'aoe' && (
           <TabletsManager
+            key={`tablets_${currentSchool.id}_${activeAcademicYear}`}
+            schoolId={currentSchool.id}
             currentUser={currentUser}
             classes={classes}
+            students={activeStudents}
+            calendar={storageService.getSchoolCalendar(currentSchool.id, activeAcademicYear)}
+            activeAcademicYear={activeAcademicYear}
+            resetToHubKey={moduleHubResetTick}
           />
         )}
 
@@ -1939,9 +3650,114 @@ export default function App() {
         {/* ========================================================================= */}
         {activeModule === 'grade_calendario' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (
           <CurriculumCalendarModule
+            key={`grade_${currentSchool.id}`}
+            currentUser={currentUser}
+            school={currentSchool}
+            classes={classes}
+            activeAcademicYear={activeAcademicYear}
+            onChangeAcademicYear={handleChangeAcademicYear}
+            initialTab={gradeCalendarioInitialTab}
+            onRefresh={() => {
+              setTimetableSyncVersion(v => v + 1);
+              fetchData();
+            }}
+            resetToHubKey={moduleHubResetTick}
+          />
+        )}
+
+        {/* ========================================================================= */}
+        {/* MÓDULO 3C: PLANEJAMENTO PEDAGÓGICO (CURRÍCULO PRIORIZADO + 3 DOCUMENTOS)  */}
+        {/* ========================================================================= */}
+        {activeModule === 'planejamento' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (
+          <PlanningModule
+            key={`plan_${currentSchool.id}_${activeAcademicYear}`}
+            schoolId={currentSchool.id}
+            school={currentSchool}
             currentUser={currentUser}
             classes={classes}
-            onRefresh={fetchData}
+            students={activeStudents}
+            workspace={storageService.getTimetableWorkspace(currentSchool.id, activeAcademicYear)}
+            calendar={storageService.getSchoolCalendar(currentSchool.id, activeAcademicYear)}
+            activeAcademicYear={activeAcademicYear}
+            initialTab={planningInitialTab}
+            resetToHubKey={moduleHubResetTick}
+          />
+        )}
+
+        {/* ========================================================================= */}
+        {/* MÓDULO 3D: AGENDA DOCENTE (REGISTRO LIVRE PELO PROFESSOR)                 */}
+        {/* ========================================================================= */}
+        {activeModule === 'agenda_docente' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (
+          <TeacherAgendaModule
+            key={`agenda_${currentSchool.id}_${activeAcademicYear}`}
+            schoolId={currentSchool.id}
+            schoolName={currentSchool.name}
+            currentUser={currentUser}
+            classes={classes}
+            students={students}
+            workspace={storageService.getTimetableWorkspace(currentSchool.id, activeAcademicYear)}
+            calendarEvents={storageService.getSchoolCalendar(currentSchool.id, activeAcademicYear)?.events || []}
+            activeAcademicYear={activeAcademicYear}
+            onOpenTutoria={() => navigateTo({ activeModule: 'tutoria' })}
+            resetToHubKey={moduleHubResetTick}
+          />
+        )}
+
+        {/* ========================================================================= */}
+        {/* MÓDULO 3E: SÍNTESE BIMESTRAL (MÉDIAS, SALA DO FUTURO & CONSELHO)          */}
+        {/* ========================================================================= */}
+        {activeModule === 'sintese_bimestral' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (
+          <BimesterSynthesisModule
+            key={`sintese_${currentSchool.id}_${activeAcademicYear}`}
+            schoolId={currentSchool.id}
+            schoolName={currentSchool.name}
+            currentUser={currentUser}
+            classes={classes}
+            students={students}
+            workspace={storageService.getTimetableWorkspace(currentSchool.id, activeAcademicYear)}
+            calendar={storageService.getSchoolCalendar(currentSchool.id, activeAcademicYear)}
+            activeAcademicYear={activeAcademicYear}
+            resetToHubKey={moduleHubResetTick}
+          />
+        )}
+
+        {/* ========================================================================= */}
+        {/* MÓDULO 3F: TUTORIA PEI (MEUS TUTORADOS, PROJETO DE VIDA E ATENDIMENTOS)   */}
+        {/* ========================================================================= */}
+        {activeModule === 'tutoria' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (
+          <TutoriaModule
+            key={`tutoria_${currentSchool.id}_${activeAcademicYear}`}
+            schoolId={currentSchool.id}
+            currentSchool={currentSchool}
+            currentUser={currentUser}
+            classes={classes}
+            students={students}
+            interventions={interventions}
+            activeAcademicYear={activeAcademicYear}
+            onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
+            onStudentsUpdated={updated => setStudents(updated)}
+            initialStudentId={tutoriaInitialStudentId}
+            resetToHubKey={moduleHubResetTick}
+          />
+        )}
+
+        {/* ========================================================================= */}
+        {/* MÓDULO 3G: EDUCAÇÃO ESPECIAL (INCLUSÃO, AEE, PAEE E GUIA DUA)            */}
+        {/* ========================================================================= */}
+        {activeModule === 'educacao_especial' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (
+          <EducacaoEspecialModule
+            key={`edu_especial_${currentSchool.id}_${activeAcademicYear}`}
+            schoolId={currentSchool.id}
+            currentSchool={currentSchool}
+            currentUser={currentUser}
+            classes={classes}
+            students={students}
+            workspace={storageService.getTimetableWorkspace(currentSchool.id, activeAcademicYear)}
+            teacherSchedules={storageService.getTeacherSchedules(currentSchool.id, activeAcademicYear)}
+            activeAcademicYear={activeAcademicYear}
+            onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
+            onStudentsUpdated={updated => setStudents(updated)}
+            resetToHubKey={moduleHubResetTick}
           />
         )}
 
@@ -1950,16 +3766,23 @@ export default function App() {
         {/* ========================================================================= */}
         {activeModule === 'relatorios' && !currentUser.isUniversal && currentUser.role !== 'super_admin' && (
           <MonthlyReport
+            key={`rel_${currentSchool.id}_${activeAcademicYear}`}
             report={monthlyReport}
             classes={classes}
             students={activeStudents}
             allStudents={students}
             alerts={alerts}
             interventions={interventions}
+            currentUser={currentUser}
+            currentSchool={currentSchool}
+            schools={schools}
+            activeAcademicYear={activeAcademicYear}
             onSelectMonth={monthIndex => setSelectedMonthIndex(monthIndex)}
             selectedMonthIndex={selectedMonthIndex}
             onRefreshData={fetchData}
             onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
+            initialTab={relatoriosInitialTab as any}
+            resetToHubKey={moduleHubResetTick}
           />
         )}
 
@@ -1973,85 +3796,130 @@ export default function App() {
             students={students}
             currentSchool={currentSchool}
             schools={schools}
+            activeAcademicYear={activeAcademicYear}
             onSelectSchool={handleSwitchSchool}
-            onRefresh={fetchData}
+            onChangeAcademicYear={handleChangeAcademicYear}
+            onNavigateToModule={async (targetModule, targetYear) => {
+              if (
+                typeof targetYear === 'number' &&
+                targetYear !== activeAcademicYear &&
+                (targetYear !== 2027 || canUserAccessYear2027(currentSchool, currentUser))
+              ) {
+                await handleChangeAcademicYear(targetYear);
+              }
+              handleNavigateFromHome(targetModule);
+            }}
+            onSchoolUpdated={updatedSchool => {
+              syncSchoolArchivedYears(updatedSchool);
+              setSchools(prev => prev.map(s => (s.id === updatedSchool.id ? updatedSchool : s)));
+              if (updatedSchool.id === currentSchool.id) {
+                setCurrentSchool(updatedSchool);
+              }
+            }}
+            onRefresh={() => {
+              setTimetableSyncVersion(v => v + 1);
+              fetchData();
+            }}
             onOpenStudentRegistration={() => setIsRegistrationModalOpen(true)}
+            onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
+            onOpenCalendarModule={() => {
+              setSystemManagerInitialTab('calendario_letivo');
+              navigateTo({ activeModule: 'system_manager' });
+            }}
             onOpenWhatsAppIntegration={() => setIsWhatsAppModalOpen(true)}
             onOpenResetAllModal={() => {
               setWipeConfirmText('');
               setIsWipeAllConfirmOpen(true);
             }}
             onOpenFirebaseStatus={() => setIsFirebaseStatusModalOpen(true)}
+            onStartDemoSimulation={handleStartDemoSimulation}
+            onExportOfflineBackup={handleExportOfflineBackup}
+            onOpenRestoreBackup={handleOpenRestoreBackupModal}
+            onOpenNotifications={() => setIsNotificationDrawerOpen(true)}
+            notificationCount={totalAlertCenterCount}
+            urgentNotificationCount={urgentAlertCenterCount}
+            isDemoMode={isDemoMode}
+            initialSubTab={systemManagerInitialTab}
+            resetToHubKey={moduleHubResetTick}
           />
         )}
+        </Suspense>
       </main>
 
-      {/* Login & Role Selection Modal with User Dropdown & 4-Digit PIN */}
-      <LoginModal
-        isOpen={isLoginModalOpen}
-        onClose={() => setIsLoginModalOpen(false)}
-        currentUser={currentUser}
-        onSelectRole={handleSelectRole}
-        onLoginSuccess={handleLoginSuccess}
-      />
+      <Suspense fallback={null}>
+        {/* Relatório Oficial de Acompanhamento Escolar (Frequência, Ocorrências, Mediação e Assinaturas) */}
+        {isSeducReportModalOpen && (
+          <SeducContingencyReportModal
+            isOpen={isSeducReportModalOpen}
+            onClose={() => setIsSeducReportModalOpen(false)}
+            classes={classes}
+            students={activeStudents}
+            currentSchool={currentSchool}
+            currentUser={currentUser}
+          />
+        )}
 
-      {/* Relatório Oficial de Acompanhamento Escolar (Frequência, Ocorrências, Mediação e Assinaturas) */}
-      <SeducContingencyReportModal
-        isOpen={isSeducReportModalOpen}
-        onClose={() => setIsSeducReportModalOpen(false)}
-        classes={classes}
-        students={activeStudents}
-        currentSchool={currentSchool}
-        currentUser={currentUser}
-      />
+        {/* Student Registration Modal */}
+        {isRegistrationModalOpen && (
+          <StudentRegistrationModal
+            isOpen={isRegistrationModalOpen}
+            onClose={() => setIsRegistrationModalOpen(false)}
+            classes={classes}
+            currentUser={currentUser}
+            onStudentRegistered={fetchData}
+            onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
+          />
+        )}
 
-      {/* Student Registration Modal */}
-      <StudentRegistrationModal
-        isOpen={isRegistrationModalOpen}
-        onClose={() => setIsRegistrationModalOpen(false)}
-        classes={classes}
-        onStudentRegistered={fetchData}
-        onOpenStudentDetail={id => setSelectedStudentDetailId(id)}
-      />
+        {/* WhatsApp Integration Modal */}
+        {isWhatsAppModalOpen && (
+          <WhatsAppIntegrationModal
+            isOpen={isWhatsAppModalOpen}
+            onClose={() => setIsWhatsAppModalOpen(false)}
+          />
+        )}
 
-      {/* WhatsApp Integration Modal */}
-      <WhatsAppIntegrationModal
-        isOpen={isWhatsAppModalOpen}
-        onClose={() => setIsWhatsAppModalOpen(false)}
-      />
+        {/* Student Details Drawer */}
+        {selectedStudentDetailId && (
+          <StudentDetailModal
+            studentId={selectedStudentDetailId}
+            onClose={() => setSelectedStudentDetailId(null)}
+            onOpenManualAlert={handleOpenAlertForStudent}
+            onStudentDeleted={fetchData}
+            currentUser={currentUser}
+            onVerifyGoogleSession={handleVerifyGoogleSessionForSensitiveData}
+            readOnlyMode={activeModule === 'diario'}
+          />
+        )}
 
-      {/* Student Details Drawer */}
-      <StudentDetailModal
-        studentId={selectedStudentDetailId}
-        onClose={() => setSelectedStudentDetailId(null)}
-        onOpenManualAlert={handleOpenAlertForStudent}
-        onStudentDeleted={fetchData}
-        currentUser={currentUser}
-      />
+        {/* New Manual Alert Modal */}
+        {isNewAlertModalOpen && (
+          <NewAlertModal
+            isOpen={isNewAlertModalOpen}
+            onClose={() => {
+              setIsNewAlertModalOpen(false);
+              setPreSelectedStudentForAlert(null);
+            }}
+            students={visibleActiveStudents}
+            preSelectedStudent={preSelectedStudentForAlert}
+            onSendAlert={handleSendManualAlert}
+          />
+        )}
 
-      {/* New Manual Alert Modal */}
-      <NewAlertModal
-        isOpen={isNewAlertModalOpen}
-        onClose={() => {
-          setIsNewAlertModalOpen(false);
-          setPreSelectedStudentForAlert(null);
-        }}
-        students={visibleActiveStudents}
-        preSelectedStudent={preSelectedStudentForAlert}
-        onSendAlert={handleSendManualAlert}
-      />
-
-      {/* Automated Alert Trigger Notification Modal */}
-      <AutomatedAlertTriggerModal
-        alerts={automatedAlertsTriggered}
-        onClose={() => setAutomatedAlertsTriggered([])}
-        onGoToAlerts={() => {
-          navigateTo({ activeModule: 'busca_ativa', subTabBuscaAtiva: 'alertas' });
-        }}
-        onGoToInterventions={() => {
-          navigateTo({ activeModule: 'busca_ativa', subTabBuscaAtiva: 'casos' });
-        }}
-      />
+        {/* Automated Alert Trigger Notification Modal */}
+        {automatedAlertsTriggered.length > 0 && (
+          <AutomatedAlertTriggerModal
+            alerts={automatedAlertsTriggered}
+            onClose={() => setAutomatedAlertsTriggered([])}
+            onGoToAlerts={() => {
+              navigateTo({ activeModule: 'busca_ativa', subTabBuscaAtiva: 'alertas' });
+            }}
+            onGoToInterventions={() => {
+              navigateTo({ activeModule: 'busca_ativa', subTabBuscaAtiva: 'casos' });
+            }}
+          />
+        )}
+      </Suspense>
 
       {/* Modal de Confirmação para Restaurar Base Padrão */}
       {isResetConfirmOpen && (
@@ -2345,18 +4213,42 @@ export default function App() {
               </div>
             </div>
 
+            {(restoreDraft.ocorrencias || restoreDraft.tablets) && (
+              <div className="mt-4 p-3 rounded-xl bg-amber-50 border border-amber-200">
+                <label className="flex items-start gap-2 text-xs text-amber-950 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={restoreExplicitConfirmed}
+                    onChange={e => setRestoreExplicitConfirmed(e.target.checked)}
+                    className="mt-0.5 rounded border-amber-400 text-amber-600 focus:ring-amber-500"
+                  />
+                  <span>
+                    Confirmo que revisei o resumo prévio dos dados acima e autorizo explicitamente a gravação na unidade{' '}
+                    <strong>{currentSchool?.name || 'ativa'}</strong>.
+                  </span>
+                </label>
+              </div>
+            )}
+
             <div className="mt-6 pt-4 border-t border-slate-100 flex flex-wrap items-center justify-end gap-2.5">
               <button
                 type="button"
                 disabled={isRestoringBackup}
-                onClick={() => setIsRestoreBackupModalOpen(false)}
+                onClick={() => {
+                  setRestoreExplicitConfirmed(false);
+                  setIsRestoreBackupModalOpen(false);
+                }}
                 className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs cursor-pointer transition-colors"
               >
                 Cancelar
               </button>
               <button
                 type="button"
-                disabled={isRestoringBackup || (!restoreDraft.ocorrencias && !restoreDraft.tablets)}
+                disabled={
+                  isRestoringBackup ||
+                  !restoreExplicitConfirmed ||
+                  (!restoreDraft.ocorrencias && !restoreDraft.tablets)
+                }
                 onClick={handleConfirmRestoreBackup}
                 className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-bold text-xs cursor-pointer transition-colors shadow-xs flex items-center gap-2"
               >
@@ -2368,46 +4260,99 @@ export default function App() {
         </div>
       )}
 
-      {/* Modal de Status de Conectividade e Certeza de Acesso Universal Firebase */}
-      <FirebaseStatusModal
-        isOpen={isFirebaseStatusModalOpen}
-        onClose={() => setIsFirebaseStatusModalOpen(false)}
-        onForceReload={async () => {
-          await loadAllFromFirebaseDirectly(true, undefined, true);
-        }}
-        counts={{
-          classesCount: classes.length,
-          studentsCount: students.length,
-          usersCount: isFirebaseStatusModalOpen ? storageService.getUsers(currentSchool.id).length : 26,
-          alertsCount: alerts.length,
-          attendanceCount: isFirebaseStatusModalOpen ? storageService.getAttendanceRecords(undefined, undefined, currentSchool.id).length : 0,
-          interventionsCount: interventions.length,
-          ocorrenciasCount: isFirebaseStatusModalOpen ? (lerCacheOcorrencias(currentSchool.id)?.registros?.length ?? 0) : 0,
-          tabletsCount: isFirebaseStatusModalOpen ? (lerCacheTablets(currentSchool.id)?.agendamentos?.length ?? 0) : 0,
-        }}
-      />
+      <Suspense fallback={null}>
+        {/* Modal de Status de Conectividade e Certeza de Acesso Universal Firebase */}
+        {isFirebaseStatusModalOpen && (
+          <FirebaseStatusModal
+            isOpen={isFirebaseStatusModalOpen}
+            onClose={() => setIsFirebaseStatusModalOpen(false)}
+            connectionSyncState={connectionSyncState}
+            onForceReload={async () => {
+              await loadAllFromFirebaseDirectly(true, undefined, true);
+            }}
+            counts={{
+              classesCount: classes.length,
+              studentsCount: students.length,
+              usersCount: storageService.getUsers(currentSchool.id).length,
+              alertsCount: alerts.length,
+              attendanceCount: storageService.getAttendanceRecords(undefined, undefined, currentSchool.id).length,
+              interventionsCount: interventions.length,
+              ocorrenciasCount: lerCacheOcorrencias(currentSchool.id)?.registros?.length ?? 0,
+              tabletsCount: lerCacheTablets(currentSchool.id)?.agendamentos?.length ?? 0,
+            }}
+          />
+        )}
 
-      {/* Modal de Seleção e Alternância de Unidade Escolar (Multi-Tenant) */}
-      <SchoolSelectorModal
-        isOpen={isSchoolSelectorOpen}
-        onClose={() => setIsSchoolSelectorOpen(false)}
-        activeSchoolId={currentSchool.id}
-        onSelectSchool={handleSwitchSchool}
-        schools={schools}
-        canManageSchools={currentUser.role === 'super_admin' || currentUser.isUniversal === true || currentUser.role === 'admin' || currentUser.role === 'admin_escola'}
-        onOpenSystemManager={() => {
-          setIsSchoolSelectorOpen(false);
-          navigateTo({ activeModule: 'system_manager' });
-        }}
-      />
+        {/* Modal de Seleção e Alternância de Unidade Escolar (Multi-Tenant) */}
+        {isSchoolSelectorOpen && (
+          <SchoolSelectorModal
+            isOpen={isSchoolSelectorOpen}
+            onClose={() => setIsSchoolSelectorOpen(false)}
+            activeSchoolId={currentSchool.id}
+            onSelectSchool={handleSwitchSchool}
+            schools={schools}
+            isMasterAccount={currentUser.isMasterAccount === true}
+            defaultSchoolId={rawUser?.defaultSchoolId}
+            onSetDefaultSchool={handleSetMasterDefaultSchool}
+            canManageSchools={
+              currentUser.isMasterAccount === true ||
+              currentUser.role === 'super_admin' ||
+              currentUser.isUniversal === true ||
+              currentUser.role === 'admin' ||
+              currentUser.role === 'admin_escola'
+            }
+            onOpenSystemManager={() => {
+              setIsSchoolSelectorOpen(false);
+              if (currentUser.isMasterAccount && masterActingRole !== 'super_admin') {
+                handleChangeMasterActingRole('super_admin');
+              } else {
+                navigateTo({ activeModule: 'system_manager' });
+              }
+            }}
+          />
+        )}
 
-      {/* Modal do Manual do Usuário Oficial (Todos os Perfis + Exportação em PDF A4) */}
-      <UserManualModal
-        isOpen={isUserManualModalOpen}
-        onClose={() => setIsUserManualModalOpen(false)}
-        currentUser={currentUser}
-        currentSchool={currentSchool}
-      />
+        {/* Modal do Manual do Usuário Oficial (Todos os Perfis + Exportação em PDF A4) */}
+        {isUserManualModalOpen && (
+          <UserManualModal
+            isOpen={isUserManualModalOpen}
+            onClose={() => setIsUserManualModalOpen(false)}
+            currentUser={currentUser}
+            currentSchool={currentSchool}
+          />
+        )}
+      </Suspense>
+
+      {/* Central de Alertas & Lembretes em Tempo Real */}
+      {!currentUser.isUniversal && currentUser.role !== 'super_admin' && (
+        <>
+          <NotificationCenterDrawer
+            key={`notif_drawer_${activePersonaRenderKey}`}
+            isOpen={isNotificationDrawerOpen}
+            onClose={() => setIsNotificationDrawerOpen(false)}
+            schoolId={currentSchool.id}
+            currentUser={currentUser}
+            notifications={userNotifications}
+            reminders={smartReminders}
+            teacherNames={schoolTeacherNamesForAlerts}
+            onTriggerAction={handleNotificationAction}
+            onRemindersChanged={() => setRemindersVersion(v => v + 1)}
+          />
+          <NotificationToastStack
+            toasts={liveToasts}
+            onDismiss={id => setLiveToasts(prev => prev.filter(t => t.id !== id))}
+            onOpen={item => {
+              setLiveToasts(prev => prev.filter(t => t.id !== item.id));
+              markNotificationAsRead(currentSchool.id, item, currentUser);
+              if (item.actionModule) {
+                handleNotificationAction(item.actionModule, item.actionSubTab, item.referenceId);
+              } else {
+                setIsNotificationDrawerOpen(true);
+              }
+            }}
+          />
+        </>
+      )}
 
       {/* Institutional Footer */}
       <footer className="bg-white border-t border-slate-200 mt-12 py-6 text-xs text-slate-500">
@@ -2429,5 +4374,6 @@ export default function App() {
         </div>
       </footer>
     </div>
+    </AcademicYearProvider>
   );
 }

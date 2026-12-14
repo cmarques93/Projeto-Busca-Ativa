@@ -5,6 +5,10 @@ import ocorrenciasBaseline from '../data/ocorrenciasBaseline.json';
 import tabletsBaseline from '../data/tabletsBaseline.json';
 import { firestoreService } from './firestoreService';
 import { DEFAULT_SCHOOL_ID } from '../data/fallbackData';
+import { DEFAULT_ACADEMIC_YEAR } from '../types';
+import { assertAcademicYearWritable, getActiveAcademicYear, matchesAcademicYear, normalizeAcademicYear } from './academicYearState';
+import { DEMO_ACADEMIC_YEAR, DEMO_SCHOOL_ID, getDemoStore, isDemoModeActive } from './demoSimulationStore';
+import { normalizeActiveSchoolId } from './firestoreSanitizers';
 
 export interface SyncResult<T> {
   success: boolean;
@@ -126,9 +130,12 @@ export function ordenarOcorrenciasPorMaisRecentes(registros: any[]): any[] {
 }
 
 function getCurrentSchoolId(): string {
+  if (isDemoModeActive()) {
+    return DEMO_SCHOOL_ID;
+  }
   try {
     const s = localStorage.getItem('sigaescola_active_school_id');
-    return !s || s === 'emeb-cecilia-meireles' ? DEFAULT_SCHOOL_ID : s;
+    return normalizeActiveSchoolId(s, DEFAULT_SCHOOL_ID);
   } catch {
     return DEFAULT_SCHOOL_ID;
   }
@@ -198,18 +205,41 @@ function mergeUniqueAgendamentos(primary: any[], secondary: any[]): any[] {
  */
 export async function carregarOcorrenciasSeguro(
   classes: any[] = [],
-  students: any[] = []
+  students: any[] = [],
+  forceRefresh = false,
+  academicYear?: number
 ): Promise<SyncResult<any>> {
+  const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+  if (isDemoModeActive()) {
+    const demoOc = getDemoStore().ocorrencias;
+    return {
+      success: true,
+      data: {
+        ...demoOc,
+        schoolId: DEMO_SCHOOL_ID,
+        anoLetivo: targetYear,
+        registros: ordenarOcorrenciasPorMaisRecentes(
+          (demoOc.registros || []).filter((r: any) => matchesAcademicYear(r?.anoLetivo, targetYear))
+        ),
+        tratativasFamilia: (demoOc.tratativasFamilia || []).filter((t: any) =>
+          matchesAcademicYear(t?.anoLetivo, targetYear)
+        ),
+      },
+      source: 'cache',
+      message: `Modo Simulação (${targetYear}) — dados 100% locais e isolados`,
+    };
+  }
   const schoolId = getCurrentSchoolId();
   const isDefaultSchool = schoolId === DEFAULT_SCHOOL_ID;
-  const cached = lerCacheOcorrencias(schoolId);
+  const cached = lerCacheOcorrencias(schoolId, targetYear);
 
-  // 1. Firestore Cloud (subcoleções escaláveis por escola)
+  // 1. Firestore Cloud (subcoleções escaláveis por escola e ano letivo)
   try {
-    const cloudData = await firestoreService.getOcorrencias(schoolId, true);
+    const cloudData = await firestoreService.getOcorrencias(schoolId, forceRefresh, targetYear);
     if (cloudData && Array.isArray(cloudData.registros)) {
       let registrosFinais = ordenarOcorrenciasPorMaisRecentes(cloudData.registros);
       if (
+        targetYear === DEFAULT_ACADEMIC_YEAR &&
         cached &&
         Array.isArray(cached.registros) &&
         cached.registros.length > registrosFinais.length &&
@@ -222,13 +252,14 @@ export async function carregarOcorrenciasSeguro(
       const sortedCloudData = {
         ...defaults,
         ...cloudData,
+        anoLetivo: targetYear,
         registros: registrosFinais,
         ocorrencias: Array.isArray(cloudData.ocorrencias) && cloudData.ocorrencias.length > 0 ? cloudData.ocorrencias : defaults.ocorrencias,
         medidas: Array.isArray(cloudData.medidas) && cloudData.medidas.length > 0 ? cloudData.medidas : defaults.medidas,
         aulas: Array.isArray(cloudData.aulas) && cloudData.aulas.length > 0 ? cloudData.aulas : defaults.aulas,
         auxilio: Array.isArray(cloudData.auxilio) && cloudData.auxilio.length > 0 ? cloudData.auxilio : defaults.auxilio,
       };
-      salvarCacheOcorrencias(sortedCloudData, schoolId);
+      salvarCacheOcorrencias(sortedCloudData, schoolId, targetYear);
       return {
         success: true,
         data: sortedCloudData,
@@ -240,7 +271,7 @@ export async function carregarOcorrenciasSeguro(
     console.warn('Falha ao consultar Firestore para ocorrências:', err);
   }
 
-  // 2. Cache local da unidade escolar
+  // 2. Cache local da unidade escolar (isolado por ano letivo)
   if (cached && Array.isArray(cached.registros) && cached.registros.length > 0) {
     const sortedCached = {
       ...cached,
@@ -254,8 +285,14 @@ export async function carregarOcorrenciasSeguro(
     };
   }
 
-  // 3. Fallback em memória apenas para unidade legada sem cache (somente leitura)
-  if (isDefaultSchool && ocorrenciasBaseline && Array.isArray((ocorrenciasBaseline as any).registros) && (ocorrenciasBaseline as any).registros.length > 0) {
+  // 3. Fallback em memória apenas para unidade legada em 2026
+  if (
+    targetYear === DEFAULT_ACADEMIC_YEAR &&
+    isDefaultSchool &&
+    ocorrenciasBaseline &&
+    Array.isArray((ocorrenciasBaseline as any).registros) &&
+    (ocorrenciasBaseline as any).registros.length > 0
+  ) {
     const sortedBaseline = {
       ...ocorrenciasBaseline,
       registros: ordenarOcorrenciasPorMaisRecentes((ocorrenciasBaseline as any).registros),
@@ -271,7 +308,7 @@ export async function carregarOcorrenciasSeguro(
   const fallback = gerarFallbackOcorrencias(classes, students);
   return {
     success: true,
-    data: fallback,
+    data: { ...fallback, anoLetivo: targetYear },
     source: 'fallback',
     message: 'Base inicial limpa da unidade escolar carregada',
   };
@@ -280,37 +317,76 @@ export async function carregarOcorrenciasSeguro(
 /**
  * Carrega a base de Agendamento de Equipamentos via subcoleções Firestore (com fallback local).
  */
-export async function carregarTabletsSeguro(classes: any[] = []): Promise<SyncResult<any>> {
+export async function carregarTabletsSeguro(
+  classes: any[] = [],
+  forceRefresh = false,
+  academicYear?: number
+): Promise<SyncResult<any>> {
+  const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+  if (isDemoModeActive()) {
+    const demoTab = getDemoStore().tablets;
+    const normalizedDemoAgs = (demoTab.agendamentos || [])
+      .filter((ag: any) => matchesAcademicYear(ag?.anoLetivo, targetYear))
+      .map((ag: any) => ({
+        ...ag,
+        anoLetivo: normalizeAcademicYear(ag?.anoLetivo ?? targetYear),
+        aula: ag.aula || ag.horario || '',
+        equipmentType: ag.equipmentType || ag.tipoEquipamento || 'Tablet',
+        quantity: Number(ag.quantity ?? ag.tablets ?? ag.quantidade ?? 1),
+        tablets: Number(ag.tablets ?? ag.quantity ?? ag.quantidade ?? 1),
+      }));
+    return {
+      success: true,
+      data: {
+        ...demoTab,
+        anoLetivo: targetYear,
+        agendamentos: normalizedDemoAgs,
+      },
+      source: 'cache',
+      message: `Modo Simulação (${targetYear}) — grade 100% local e isolada`,
+    };
+  }
   const schoolId = getCurrentSchoolId();
   const isDefaultSchool = schoolId === DEFAULT_SCHOOL_ID;
-  const cached = lerCacheTablets(schoolId);
+  const cached = lerCacheTablets(schoolId, targetYear);
 
-  // 1. Firestore Cloud (subcoleções escaláveis por escola)
+  // 1. Firestore Cloud (subcoleções escaláveis por escola e ano letivo — respeita cache TTL salvo se forceRefresh=true)
   try {
-    const cloudData = await firestoreService.getTablets(schoolId, true);
+    const cloudData = await firestoreService.getTablets(schoolId, forceRefresh, targetYear);
     if (cloudData && Array.isArray(cloudData.agendamentos)) {
-      let agendamentosFinais = cloudData.agendamentos;
+      let agendamentosFinais = cloudData.agendamentos.filter((ag: any) =>
+        matchesAcademicYear(ag?.anoLetivo, targetYear)
+      );
       if (
+        targetYear === DEFAULT_ACADEMIC_YEAR &&
         cached &&
         Array.isArray(cached.agendamentos) &&
         cached.agendamentos.length > agendamentosFinais.length &&
         isStaleSeptemberTablets(cloudData) &&
         !isStaleSeptemberTablets(cached)
       ) {
-        agendamentosFinais = mergeUniqueAgendamentos(cached.agendamentos, agendamentosFinais);
+        const cachedYearAgs = cached.agendamentos.filter((ag: any) =>
+          matchesAcademicYear(ag?.anoLetivo, targetYear)
+        );
+        agendamentosFinais = mergeUniqueAgendamentos(cachedYearAgs, agendamentosFinais);
       }
       const defaults = gerarFallbackTablets(classes);
       const mergedCloud = {
         ...defaults,
         ...cloudData,
+        anoLetivo: targetYear,
         agendamentos: agendamentosFinais,
         horarios: Array.isArray(cloudData.horarios) && cloudData.horarios.length > 0 ? cloudData.horarios : defaults.horarios,
         equipamentos:
           Array.isArray(cloudData.equipamentos) && cloudData.equipamentos.length > 0
             ? cloudData.equipamentos
             : (cached?.equipamentos || defaults.equipamentos),
+        gradeEquipamentoMap:
+          cloudData.gradeEquipamentoMap && typeof cloudData.gradeEquipamentoMap === 'object'
+            ? cloudData.gradeEquipamentoMap
+            : (cached?.gradeEquipamentoMap || {}),
       };
-      salvarCacheTablets(mergedCloud, schoolId);
+      salvarCacheTablets(mergedCloud, schoolId, targetYear);
       return {
         success: true,
         data: mergedCloud,
@@ -322,21 +398,34 @@ export async function carregarTabletsSeguro(classes: any[] = []): Promise<SyncRe
     console.warn('Falha ao consultar Firestore para tablets:', err);
   }
 
-  // 2. Cache local
+  // 2. Cache local (isolado por ano letivo)
   if (cached && Array.isArray(cached.agendamentos) && cached.agendamentos.length > 0) {
+    const filteredCached = {
+      ...cached,
+      anoLetivo: targetYear,
+      agendamentos: cached.agendamentos.filter((ag: any) =>
+        matchesAcademicYear(ag?.anoLetivo, targetYear)
+      ),
+    };
     return {
       success: true,
-      data: cached,
+      data: filteredCached,
       source: 'cache',
       message: 'Operando com a grade salva localmente no navegador',
     };
   }
 
-  // 3. Fallback em memória (somente leitura para unidade padrão vazia)
-  if (isDefaultSchool && tabletsBaseline && Array.isArray((tabletsBaseline as any).agendamentos) && (tabletsBaseline as any).agendamentos.length > 0) {
+  // 3. Fallback em memória (somente leitura para unidade padrão vazia em 2026)
+  if (
+    targetYear === DEFAULT_ACADEMIC_YEAR &&
+    isDefaultSchool &&
+    tabletsBaseline &&
+    Array.isArray((tabletsBaseline as any).agendamentos) &&
+    (tabletsBaseline as any).agendamentos.length > 0
+  ) {
     return {
       success: true,
-      data: tabletsBaseline,
+      data: { ...(tabletsBaseline as any), anoLetivo: targetYear },
       source: 'fallback',
       message: 'Grade inicial de referência carregada em modo somente leitura',
     };
@@ -345,7 +434,7 @@ export async function carregarTabletsSeguro(classes: any[] = []): Promise<SyncRe
   const fallback = gerarFallbackTablets(classes);
   return {
     success: true,
-    data: fallback,
+    data: { ...fallback, anoLetivo: targetYear },
     source: 'fallback',
     message: 'Grade inicial padrão da unidade escolar carregada',
   };
@@ -356,17 +445,21 @@ export async function carregarTabletsSeguro(classes: any[] = []): Promise<SyncRe
  */
 export async function salvarOcorrenciaSeguro(payload: any, currentDb?: any): Promise<boolean> {
   const schoolId = getCurrentSchoolId();
+  const targetYear = normalizeAcademicYear(payload?.anoLetivo ?? currentDb?.anoLetivo ?? getActiveAcademicYear());
+  if (!assertAcademicYearWritable(schoolId, targetYear, 'Salvar Ocorrência')) {
+    throw new Error(`Ano letivo ${targetYear} está arquivado (somente consulta).`);
+  }
 
   try {
     let base = currentDb;
     if (!base) {
-      base = (await firestoreService.getOcorrencias(schoolId)) || lerCacheOcorrencias(schoolId) || gerarFallbackOcorrencias();
+      base = (await firestoreService.getOcorrencias(schoolId, false, targetYear)) || lerCacheOcorrencias(schoolId, targetYear) || gerarFallbackOcorrencias();
     }
 
     if (payload.action === 'excluir' || payload.acao === 'excluir') {
       const registros = (base.registros || []).filter((r: any) => r.id !== payload.id);
       base = { ...base, registros };
-      salvarCacheOcorrencias(base, schoolId);
+      salvarCacheOcorrencias(base, schoolId, targetYear);
       if (!firestoreService.isQuotaCurrentlyExceeded() && payload.id) {
         await firestoreService.deleteOcorrenciaRecord(schoolId, payload.id);
       }
@@ -377,15 +470,15 @@ export async function salvarOcorrenciaSeguro(payload: any, currentDb?: any): Pro
       let updatedRecord: any = null;
       const registros = (base.registros || []).map((r: any) => {
         if (r.id === payload.id) {
-          updatedRecord = { ...r, status: payload.status, mediacao: payload.mediacao, mediador: payload.mediador };
+          updatedRecord = { ...r, anoLetivo: normalizeAcademicYear(r.anoLetivo ?? targetYear), status: payload.status, mediacao: payload.mediacao, mediador: payload.mediador };
           return updatedRecord;
         }
         return r;
       });
       base = { ...base, registros };
-      salvarCacheOcorrencias(base, schoolId);
+      salvarCacheOcorrencias(base, schoolId, targetYear);
       if (!firestoreService.isQuotaCurrentlyExceeded() && updatedRecord) {
-        await firestoreService.saveOcorrenciaRecord(schoolId, updatedRecord);
+        await firestoreService.saveOcorrenciaRecord(schoolId, updatedRecord, targetYear);
       }
       return true;
     }
@@ -401,6 +494,7 @@ export async function salvarOcorrenciaSeguro(payload: any, currentDb?: any): Pro
         if (r.id === payload.id) {
           updatedRecord = {
             ...r,
+            anoLetivo: normalizeAcademicYear(r.anoLetivo ?? targetYear),
             ...(payload.data !== undefined ? { data: payload.data } : {}),
             ...(payload.aula !== undefined ? { aula: payload.aula } : {}),
             ...(payload.turma !== undefined ? { turma: payload.turma } : {}),
@@ -422,9 +516,9 @@ export async function salvarOcorrenciaSeguro(payload: any, currentDb?: any): Pro
         return r;
       });
       base = { ...base, registros };
-      salvarCacheOcorrencias(base, schoolId);
+      salvarCacheOcorrencias(base, schoolId, targetYear);
       if (!firestoreService.isQuotaCurrentlyExceeded() && updatedRecord) {
-        await firestoreService.saveOcorrenciaRecord(schoolId, updatedRecord);
+        await firestoreService.saveOcorrenciaRecord(schoolId, updatedRecord, targetYear);
       }
       return true;
     }
@@ -432,18 +526,19 @@ export async function salvarOcorrenciaSeguro(payload: any, currentDb?: any): Pro
     if (payload.action === 'tratativa_familia') {
       const novaTratativa = {
         ...payload,
+        anoLetivo: targetYear,
         id: payload.id || `trat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       };
       const tratativas = [...(base.tratativasFamilia || []), novaTratativa];
       base = { ...base, tratativasFamilia: tratativas };
-      salvarCacheOcorrencias(base, schoolId);
+      salvarCacheOcorrencias(base, schoolId, targetYear);
       if (!firestoreService.isQuotaCurrentlyExceeded()) {
-        await firestoreService.saveTratativaFamilia(schoolId, novaTratativa);
+        await firestoreService.saveTratativaFamilia(schoolId, novaTratativa, targetYear);
       }
       return true;
     }
 
-    // Nova ocorrência com carimbo de auditoria
+    // Nova ocorrência com carimbo de auditoria e anoLetivo
     const agora = new Date();
     const diaFmt = String(agora.getDate()).padStart(2, '0') + '/' + String(agora.getMonth() + 1).padStart(2, '0') + '/' + agora.getFullYear();
     const horaFmt = String(agora.getHours()).padStart(2, '0') + ':' + String(agora.getMinutes()).padStart(2, '0');
@@ -453,6 +548,7 @@ export async function salvarOcorrenciaSeguro(payload: any, currentDb?: any): Pro
 
     const novaOcorr = {
       id: payload.id || '#OC-' + Math.floor(100000 + Math.random() * 900000),
+      anoLetivo: targetYear,
       data: payload.data,
       aula: payload.aula,
       turma: payload.turma,
@@ -473,10 +569,10 @@ export async function salvarOcorrenciaSeguro(payload: any, currentDb?: any): Pro
     };
     const registros = [novaOcorr, ...(base.registros || [])];
     base = { ...base, registros };
-    salvarCacheOcorrencias(base, schoolId);
+    salvarCacheOcorrencias(base, schoolId, targetYear);
 
     if (!firestoreService.isQuotaCurrentlyExceeded()) {
-      await firestoreService.saveOcorrenciaRecord(schoolId, novaOcorr);
+      await firestoreService.saveOcorrenciaRecord(schoolId, novaOcorr, targetYear);
     }
   } catch (err) {
     console.warn('Erro ao atualizar ocorrência no Firestore:', err);
@@ -530,27 +626,45 @@ export async function salvarConfigOcorrenciasSeguro(
 /**
  * Envia reserva de tablets/equipamentos de forma atômica para a subcoleção Firestore
  */
-export async function salvarReservaTabletsSeguro(payload: any, currentDb?: any): Promise<{ ok: boolean; msg?: string }> {
+export async function salvarReservaTabletsSeguro(
+  payload: any,
+  currentDb?: any,
+  academicYear?: number
+): Promise<{ ok: boolean; msg?: string }> {
   const schoolId = getCurrentSchoolId();
+  const targetYear = normalizeAcademicYear(
+    academicYear ?? payload?.anoLetivo ?? currentDb?.anoLetivo ?? getActiveAcademicYear()
+  );
+  if (!assertAcademicYearWritable(schoolId, targetYear, 'Salvar Reserva de Equipamentos')) {
+    return {
+      ok: false,
+      msg: `Ano letivo ${targetYear} está arquivado (somente consulta).`,
+    };
+  }
 
   try {
     let base = currentDb;
     if (!base) {
-      base = (await firestoreService.getTablets(schoolId)) || lerCacheTablets(schoolId) || gerarFallbackTablets();
+      base =
+        (await firestoreService.getTablets(schoolId, false, targetYear)) ||
+        lerCacheTablets(schoolId, targetYear) ||
+        gerarFallbackTablets();
     }
 
     if (payload.action === 'salvar_config_tablets') {
       base = {
         ...base,
+        anoLetivo: targetYear,
         ...(payload.turmas ? { turmas: payload.turmas } : {}),
         ...(payload.horarios ? { horarios: payload.horarios } : {}),
         ...(payload.feriados ? { feriados: payload.feriados } : {}),
         ...(payload.maxTablets !== undefined ? { maxTablets: payload.maxTablets } : {}),
         ...(payload.equipamentos !== undefined ? { equipamentos: payload.equipamentos } : {}),
         ...(payload.equipmentTypes !== undefined ? { equipmentTypes: payload.equipmentTypes } : {}),
+        ...(payload.gradeEquipamentoMap !== undefined ? { gradeEquipamentoMap: payload.gradeEquipamentoMap } : {}),
         ...(currentDb || {}),
       };
-      salvarCacheTablets(base, schoolId);
+      salvarCacheTablets(base, schoolId, targetYear);
       if (!firestoreService.isQuotaCurrentlyExceeded()) {
         await firestoreService.saveTabletsConfig(schoolId, base);
       }
@@ -578,8 +692,8 @@ export async function salvarReservaTabletsSeguro(payload: any, currentDb?: any):
         }
         return !shouldRemove;
       });
-      base = { ...base, agendamentos };
-      salvarCacheTablets(base, schoolId);
+      base = { ...base, anoLetivo: targetYear, agendamentos };
+      salvarCacheTablets(base, schoolId, targetYear);
 
       if (!firestoreService.isQuotaCurrentlyExceeded()) {
         const idsToDelete = removedIds.length > 0 ? removedIds : (payload.id ? [payload.id] : []);
@@ -590,10 +704,50 @@ export async function salvarReservaTabletsSeguro(payload: any, currentDb?: any):
       return { ok: true };
     }
 
+    if (payload.action === 'atualizar_status_agendamento') {
+      let updatedAg: any = null;
+      const agendamentos = (base.agendamentos || []).map((ag: any) => {
+        const isMatch = payload.id && ag.id
+          ? ag.id === payload.id
+          : (ag.data || '').trim() === (payload.data || '').trim() &&
+            (ag.aula || ag.horario || '').trim() === (payload.aula || '').trim() &&
+            (ag.turma || '').trim() === (payload.turma || '').trim() &&
+            (ag.professor || '').trim() === (payload.professor || '').trim();
+        if (!isMatch) return ag;
+        updatedAg = {
+          ...ag,
+          id: ag.id || payload.id || `ag-${Date.now()}`,
+          anoLetivo: normalizeAcademicYear(ag.anoLetivo ?? targetYear),
+          aula: ag.aula || ag.horario || payload.aula,
+          equipmentType: ag.equipmentType || ag.tipoEquipamento || payload.equipmentType || 'Tablet',
+          quantity: Number(ag.quantity ?? ag.tablets ?? ag.quantidade ?? 1),
+          tablets: Number(ag.tablets ?? ag.quantity ?? ag.quantidade ?? 1),
+          checkoutStatus: payload.checkoutStatus,
+          ...(payload.retiradoEm !== undefined ? { retiradoEm: payload.retiradoEm } : {}),
+          ...(payload.retiradoPor !== undefined ? { retiradoPor: payload.retiradoPor } : {}),
+          ...(payload.quantidadeRetirada !== undefined ? { quantidadeRetirada: payload.quantidadeRetirada } : {}),
+          ...(payload.devolvidoEm !== undefined ? { devolvidoEm: payload.devolvidoEm } : {}),
+          ...(payload.devolvidoPor !== undefined ? { devolvidoPor: payload.devolvidoPor } : {}),
+          ...(payload.ocorrenciaDevolucao !== undefined ? { ocorrenciaDevolucao: payload.ocorrenciaDevolucao } : {}),
+          ...(payload.quantidadeAvariada !== undefined ? { quantidadeAvariada: payload.quantidadeAvariada } : {}),
+          ...(payload.equipamentosAvariadosIds !== undefined ? { equipamentosAvariadosIds: payload.equipamentosAvariadosIds } : {}),
+        };
+        return updatedAg;
+      });
+      base = { ...base, anoLetivo: targetYear, agendamentos };
+      salvarCacheTablets(base, schoolId, targetYear);
+
+      if (updatedAg && !firestoreService.isQuotaCurrentlyExceeded()) {
+        await firestoreService.saveTabletAgendamento(schoolId, updatedAg, targetYear);
+      }
+      return { ok: true };
+    }
+
     // Novo agendamento de equipamento
     const qty = Number(payload.quantity ?? payload.tablets) || 1;
     const novoAg = {
       id: payload.id || `ag-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      anoLetivo: targetYear,
       data: payload.data,
       aula: payload.aula,
       professor: payload.professor,
@@ -601,13 +755,14 @@ export async function salvarReservaTabletsSeguro(payload: any, currentDb?: any):
       tablets: qty,
       quantity: qty,
       equipmentType: payload.equipmentType || 'Tablet',
+      checkoutStatus: payload.checkoutStatus || 'aguardando_retirada',
     };
     const agendamentos = [novoAg, ...(base.agendamentos || [])];
-    base = { ...base, agendamentos };
-    salvarCacheTablets(base, schoolId);
+    base = { ...base, anoLetivo: targetYear, agendamentos };
+    salvarCacheTablets(base, schoolId, targetYear);
 
     if (!firestoreService.isQuotaCurrentlyExceeded()) {
-      await firestoreService.saveTabletAgendamento(schoolId, novoAg);
+      await firestoreService.saveTabletAgendamento(schoolId, novoAg, targetYear);
     }
   } catch (err) {
     console.warn('Erro ao atualizar tablets no Firestore:', err);
@@ -639,39 +794,119 @@ function freeLegacyStorageDuplicates() {
   }
 }
 
-export function salvarCacheOcorrencias(data: any, schoolId?: string) {
+const pendingSheetsCacheWrites = new Map<string, () => void>();
+let sheetsCacheFlushTimer: number | null = null;
+
+function flushSheetsCacheWritesNow() {
+  if (sheetsCacheFlushTimer !== null) {
+    window.clearTimeout(sheetsCacheFlushTimer);
+    sheetsCacheFlushTimer = null;
+  }
+  if (pendingSheetsCacheWrites.size === 0) return;
+  const tasks = Array.from(pendingSheetsCacheWrites.values());
+  pendingSheetsCacheWrites.clear();
+  for (const fn of tasks) {
+    try { fn(); } catch {}
+  }
+}
+
+function scheduleSheetsCacheWrite(key: string, fn: () => void) {
+  pendingSheetsCacheWrites.set(key, fn);
+  if (typeof window === 'undefined') {
+    flushSheetsCacheWritesNow();
+    return;
+  }
+  if (sheetsCacheFlushTimer !== null) return;
+  sheetsCacheFlushTimer = window.setTimeout(() => {
+    sheetsCacheFlushTimer = null;
+    if (typeof (window as any).requestIdleCallback === 'function') {
+      (window as any).requestIdleCallback(flushSheetsCacheWritesNow, { timeout: 600 });
+    } else {
+      flushSheetsCacheWritesNow();
+    }
+  }, 140);
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flushSheetsCacheWritesNow);
+  window.addEventListener('beforeunload', flushSheetsCacheWritesNow);
+}
+
+export function salvarCacheOcorrencias(data: any, schoolId?: string, academicYear?: number) {
+  if (isDemoModeActive()) {
+    if (schoolId && schoolId !== DEMO_SCHOOL_ID) return;
+    const year = normalizeAcademicYear(academicYear ?? data?.anoLetivo ?? getActiveAcademicYear());
+    const current = getDemoStore().ocorrencias;
+    const nextRegistros = Array.isArray(data?.registros)
+      ? ordenarOcorrenciasPorMaisRecentes([
+          ...(current.registros || []).filter((r: any) => !matchesAcademicYear(r?.anoLetivo, year)),
+          ...data.registros.map((r: any) => ({ ...r, anoLetivo: normalizeAcademicYear(r?.anoLetivo ?? year) })),
+        ])
+      : current.registros;
+    const nextTratativas = Array.isArray(data?.tratativasFamilia)
+      ? [
+          ...(current.tratativasFamilia || []).filter((t: any) => !matchesAcademicYear(t?.anoLetivo, year)),
+          ...data.tratativasFamilia.map((t: any) => ({ ...t, anoLetivo: normalizeAcademicYear(t?.anoLetivo ?? year) })),
+        ]
+      : current.tratativasFamilia;
+    getDemoStore().ocorrencias = {
+      ...current,
+      ...data,
+      registros: nextRegistros,
+      tratativasFamilia: nextTratativas,
+    };
+    return;
+  }
   const sId = schoolId || getCurrentSchoolId();
-  const key = sId === DEFAULT_SCHOOL_ID ? 'CACHE_OCORRENCIAS_APP' : `CACHE_OCORRENCIAS_APP_${sId}`;
+  const year = normalizeAcademicYear(academicYear ?? data?.anoLetivo ?? getActiveAcademicYear());
+  const baseKey = sId === DEFAULT_SCHOOL_ID ? 'CACHE_OCORRENCIAS_APP' : `CACHE_OCORRENCIAS_APP_${sId}`;
+  const key = year === DEFAULT_ACADEMIC_YEAR ? baseKey : `${baseKey}_y${year}`;
   let payload = data;
   if (data && Array.isArray(data.registros)) {
     payload = {
       ...data,
+      anoLetivo: year,
       registros: ordenarOcorrenciasPorMaisRecentes(data.registros),
     };
   }
   memoryOcorrenciasCache.set(key, payload);
-  try {
-    localStorage.setItem(key, JSON.stringify(payload));
-  } catch {
-    freeLegacyStorageDuplicates();
+  scheduleSheetsCacheWrite(key, () => {
     try {
       localStorage.setItem(key, JSON.stringify(payload));
     } catch {
-      if (payload && Array.isArray(payload.registros) && payload.registros.length > 300) {
-        try {
-          localStorage.setItem(key, JSON.stringify({
-            ...payload,
-            registros: payload.registros.slice(0, 300),
-          }));
-        } catch {}
+      freeLegacyStorageDuplicates();
+      try {
+        localStorage.setItem(key, JSON.stringify(payload));
+      } catch {
+        if (payload && Array.isArray(payload.registros) && payload.registros.length > 300) {
+          try {
+            localStorage.setItem(key, JSON.stringify({
+              ...payload,
+              registros: payload.registros.slice(0, 300),
+            }));
+          } catch {}
+        }
       }
     }
-  }
+  });
 }
 
-export function lerCacheOcorrencias(schoolId?: string): any | null {
+export function lerCacheOcorrencias(schoolId?: string, academicYear?: number): any | null {
+  const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+  if (isDemoModeActive()) {
+    const demoOc = getDemoStore().ocorrencias;
+    return {
+      ...demoOc,
+      anoLetivo: year,
+      registros: (demoOc.registros || []).filter((r: any) => matchesAcademicYear(r?.anoLetivo, year)),
+      tratativasFamilia: (demoOc.tratativasFamilia || []).filter((t: any) =>
+        matchesAcademicYear(t?.anoLetivo, year)
+      ),
+    };
+  }
   const sId = schoolId || getCurrentSchoolId();
-  const key = sId === DEFAULT_SCHOOL_ID ? 'CACHE_OCORRENCIAS_APP' : `CACHE_OCORRENCIAS_APP_${sId}`;
+  const baseKey = sId === DEFAULT_SCHOOL_ID ? 'CACHE_OCORRENCIAS_APP' : `CACHE_OCORRENCIAS_APP_${sId}`;
+  const key = year === DEFAULT_ACADEMIC_YEAR ? baseKey : `${baseKey}_y${year}`;
   if (memoryOcorrenciasCache.has(key)) {
     return memoryOcorrenciasCache.get(key);
   }
@@ -686,23 +921,70 @@ export function lerCacheOcorrencias(schoolId?: string): any | null {
   }
 }
 
-export function salvarCacheTablets(data: any, schoolId?: string) {
-  const sId = schoolId || getCurrentSchoolId();
-  const key = sId === DEFAULT_SCHOOL_ID ? 'CACHE_TABLET_APP' : `CACHE_TABLET_APP_${sId}`;
-  memoryTabletsCache.set(key, data);
-  try {
-    localStorage.setItem(key, JSON.stringify(data));
-  } catch {
-    freeLegacyStorageDuplicates();
-    try {
-      localStorage.setItem(key, JSON.stringify(data));
-    } catch {}
+export function salvarCacheTablets(data: any, schoolId?: string, academicYear?: number) {
+  if (isDemoModeActive()) {
+    if (schoolId && schoolId !== DEMO_SCHOOL_ID) return;
+    const year = normalizeAcademicYear(academicYear ?? data?.anoLetivo ?? getActiveAcademicYear());
+    const current = getDemoStore().tablets;
+    const nextAgendamentos = Array.isArray(data?.agendamentos)
+      ? [
+          ...(current.agendamentos || []).filter((ag: any) => !matchesAcademicYear(ag?.anoLetivo, year)),
+          ...data.agendamentos.map((ag: any) => ({ ...ag, anoLetivo: normalizeAcademicYear(ag?.anoLetivo ?? year) })),
+        ]
+      : current.agendamentos;
+    getDemoStore().tablets = {
+      ...current,
+      ...data,
+      agendamentos: nextAgendamentos,
+    };
+    return;
   }
+  const sId = schoolId || getCurrentSchoolId();
+  const year = normalizeAcademicYear(academicYear ?? data?.anoLetivo ?? getActiveAcademicYear());
+  const baseKey = sId === DEFAULT_SCHOOL_ID ? 'CACHE_TABLET_APP' : `CACHE_TABLET_APP_${sId}`;
+  const key = year === DEFAULT_ACADEMIC_YEAR ? baseKey : `${baseKey}_y${year}`;
+  const payload =
+    data && typeof data === 'object'
+      ? {
+          ...data,
+          anoLetivo: year,
+          ...(Array.isArray(data.agendamentos)
+            ? {
+                agendamentos: data.agendamentos.filter((ag: any) =>
+                  matchesAcademicYear(ag?.anoLetivo, year)
+                ),
+              }
+            : {}),
+        }
+      : data;
+  memoryTabletsCache.set(key, payload);
+  scheduleSheetsCacheWrite(key, () => {
+    try {
+      localStorage.setItem(key, JSON.stringify(payload));
+    } catch {
+      freeLegacyStorageDuplicates();
+      try {
+        localStorage.setItem(key, JSON.stringify(payload));
+      } catch {}
+    }
+  });
 }
 
-export function lerCacheTablets(schoolId?: string): any | null {
+export function lerCacheTablets(schoolId?: string, academicYear?: number): any | null {
+  const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+  if (isDemoModeActive()) {
+    const demoTab = getDemoStore().tablets;
+    return {
+      ...demoTab,
+      anoLetivo: year,
+      agendamentos: (demoTab.agendamentos || []).filter((ag: any) =>
+        matchesAcademicYear(ag?.anoLetivo, year)
+      ),
+    };
+  }
   const sId = schoolId || getCurrentSchoolId();
-  const key = sId === DEFAULT_SCHOOL_ID ? 'CACHE_TABLET_APP' : `CACHE_TABLET_APP_${sId}`;
+  const baseKey = sId === DEFAULT_SCHOOL_ID ? 'CACHE_TABLET_APP' : `CACHE_TABLET_APP_${sId}`;
+  const key = year === DEFAULT_ACADEMIC_YEAR ? baseKey : `${baseKey}_y${year}`;
   if (memoryTabletsCache.has(key)) {
     return memoryTabletsCache.get(key);
   }

@@ -1,0 +1,7 @@
+{
+  "firestore": {
+    "database": "ai-studio-buscaativaescola-2a5f4923-5b0d-48b7-938b-d63e00b9e62b",
+    "rules": "firestore.rules",
+    "indexes": "firestore.indexes.json"
+  }
+}

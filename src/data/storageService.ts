@@ -12,15 +12,15 @@ import {
   MonthlyPedagogicalReport,
   SchoolCalendarConfig,
   TeacherScheduleSlot,
-  TimetableWorkspace
+  TimetableWorkspace,
+  DEFAULT_ACADEMIC_YEAR,
+  normalizeEmail,
 } from '../types';
 import {
   DEFAULT_SCHOOL_ID,
   DEFAULT_SCHOOLS,
   SECOND_SCHOOL_CLASSES,
   SECOND_SCHOOL_STUDENTS,
-  DEFAULT_USERS,
-  DEFAULT_PINS,
   DEFAULT_CLASSES,
   DEFAULT_STUDENTS,
   DEFAULT_ALERTS,
@@ -28,20 +28,38 @@ import {
   DEFAULT_REPORT
 } from './fallbackData';
 import { firestoreService, isSameDay, normalizeDateStr, sanitizeDocId, deduplicateAttendanceRecords } from '../lib/firestoreService';
+import {
+  getActiveAcademicYear,
+  setActiveAcademicYear,
+  normalizeAcademicYear,
+  matchesAcademicYear,
+  syncSchoolArchivedYears,
+  setActiveSchoolIdForYearGuard,
+  assertAcademicYearWritable,
+} from '../lib/academicYearState';
+export { matchesAcademicYear };
 import { generateAtestadoRecordsSequence, generateJustifiedAbsenceSequence } from '../utils/atestadoUtils';
-import { createDefaultSchoolCalendar, getCalendarMetricsSummary, calculateCalendarAttendanceRate } from '../utils/calendarUtils';
-
-function getLocalTodayIso(): string {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
+import { createDefaultSchoolCalendar, getCalendarMetricsSummary, calculateCalendarAttendanceRate, registerCalendarReader } from '../utils/calendarUtils';
+import {
+  DEMO_ACADEMIC_YEAR,
+  DEMO_SCHOOL_ID,
+  getDemoStore,
+  isDemoModeActive,
+} from '../lib/demoSimulationStore';
+import {
+  filterOutLegacySchools,
+  isLegacyRemovedSchoolId,
+  normalizeActiveSchoolId,
+} from '../lib/firestoreSanitizers';
+import { getLocalTodayISO as getLocalTodayIso } from '../utils/dateUtils';
 import {
   createDefaultTimetableWorkspace,
   convertTimetableCellsToTeacherSchedules
 } from '../utils/timetableEngine';
+import { syncCentralSchoolPeriodsCache } from '../utils/scheduleUtils';
+
+const demoGlobalMemoryCache = new Map<string, unknown>();
+const demoSchoolMemoryCache = new Map<string, unknown>();
 
 export function getRoleLabel(role: UserRole): string {
   switch (role) {
@@ -159,8 +177,83 @@ function tryWriteLocalStorageWithCompaction(scopedKey: string, baseKey: string, 
   } catch {}
 }
 
+// Fila assíncrona de persistência no localStorage (evita travar a thread principal com JSON.stringify síncrono a cada clique/sync)
+const pendingLocalStorageWrites = new Map<string, () => void>();
+let localStorageFlushTimer: number | null = null;
+let localStorageIdleHandle: number | null = null;
+
+function flushPendingLocalStorageWritesNow(): void {
+  if (localStorageFlushTimer !== null) {
+    window.clearTimeout(localStorageFlushTimer);
+    localStorageFlushTimer = null;
+  }
+  if (localStorageIdleHandle !== null && typeof (window as any).cancelIdleCallback === 'function') {
+    (window as any).cancelIdleCallback(localStorageIdleHandle);
+    localStorageIdleHandle = null;
+  }
+  if (pendingLocalStorageWrites.size === 0) return;
+  const tasks = Array.from(pendingLocalStorageWrites.values());
+  pendingLocalStorageWrites.clear();
+  for (const task of tasks) {
+    try {
+      task();
+    } catch {}
+  }
+}
+
+function scheduleLocalStorageWrite(key: string, writer: () => void): void {
+  pendingLocalStorageWrites.set(key, writer);
+  if (typeof window === 'undefined') {
+    flushPendingLocalStorageWritesNow();
+    return;
+  }
+  if (localStorageFlushTimer !== null || localStorageIdleHandle !== null) return;
+
+  const runFlush = () => {
+    localStorageFlushTimer = null;
+    localStorageIdleHandle = null;
+    // Executa 1 chave por slice para não bloquear frames de navegação
+    const firstEntry = pendingLocalStorageWrites.entries().next();
+    if (firstEntry.done) return;
+    const [nextKey, nextWriter] = firstEntry.value;
+    pendingLocalStorageWrites.delete(nextKey);
+    try {
+      nextWriter();
+    } catch {}
+    if (pendingLocalStorageWrites.size > 0) {
+      scheduleNextSlice();
+    }
+  };
+
+  const scheduleNextSlice = () => {
+    if (typeof (window as any).requestIdleCallback === 'function') {
+      localStorageIdleHandle = (window as any).requestIdleCallback(runFlush, { timeout: 600 });
+    } else {
+      localStorageFlushTimer = window.setTimeout(runFlush, 60);
+    }
+  };
+
+  localStorageFlushTimer = window.setTimeout(() => {
+    localStorageFlushTimer = null;
+    scheduleNextSlice();
+  }, 120);
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('pagehide', flushPendingLocalStorageWritesNow);
+  window.addEventListener('beforeunload', flushPendingLocalStorageWritesNow);
+}
+
 // Helper to safely access localStorage (handles SSR, disabled cookies, etc.)
 function getStored<T>(key: string, fallback: T): T {
+  if (isDemoModeActive()) {
+    if (demoGlobalMemoryCache.has(key)) {
+      return demoGlobalMemoryCache.get(key) as T;
+    }
+    if (key === 'school_users') return [...getDemoStore().users] as unknown as T;
+    if (key === 'sigaescola_all_schools') return [...getDemoStore().schools] as unknown as T;
+    return fallback;
+  }
   if (memoryGlobalCache.has(key)) {
     return memoryGlobalCache.get(key) as T;
   }
@@ -177,25 +270,83 @@ function getStored<T>(key: string, fallback: T): T {
 }
 
 function setStored<T>(key: string, data: T): void {
-  memoryGlobalCache.set(key, data);
-  try {
-    localStorage.setItem(key, JSON.stringify(data));
-  } catch (e) {
-    if (isQuotaError(e)) {
-      purgeLegacyDuplicateStorageKeys();
-      try {
-        localStorage.setItem(key, JSON.stringify(data));
-      } catch {}
-    } else {
-      console.warn(`Erro ao salvar ${key} no localStorage:`, e);
+  if (isDemoModeActive()) {
+    if (key === 'sigaescola_all_schools' && Array.isArray(data)) {
+      const list = data as unknown as School[];
+      if (!list.some(s => s && s.id === DEMO_SCHOOL_ID)) {
+        return;
+      }
+      getDemoStore().schools = list;
     }
+    demoGlobalMemoryCache.set(key, data);
+    return;
   }
+  memoryGlobalCache.set(key, data);
+  scheduleLocalStorageWrite(`global:${key}`, () => {
+    try {
+      localStorage.setItem(key, JSON.stringify(data));
+    } catch (e) {
+      if (isQuotaError(e)) {
+        purgeLegacyDuplicateStorageKeys();
+        try {
+          localStorage.setItem(key, JSON.stringify(data));
+        } catch {}
+      } else {
+        console.warn(`Erro ao salvar ${key} no localStorage:`, e);
+      }
+    }
+  });
 }
 
-// Helper para armazenamento isolado por escola (Multi-Tenant)
-function getStoredSchool<T>(baseKey: string, fallback: T, schoolId?: string): T {
-  const sId = schoolId || storageService.getActiveSchoolId();
-  const scopedKey = `sigaescola_${sId}_${baseKey}`;
+// Helper para armazenamento isolado por escola e ano letivo (Multi-Tenant + Ciclo Letivo)
+function buildScopedSchoolKey(sId: string, baseKey: string, academicYear?: number): string {
+  const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+  if (year === DEFAULT_ACADEMIC_YEAR) {
+    return `sigaescola_${sId}_${baseKey}`;
+  }
+  return `sigaescola_${sId}_y${year}_${baseKey}`;
+}
+
+function getStoredSchool<T>(baseKey: string, fallback: T, schoolId?: string, academicYear?: number): T {
+  const demoActive = isDemoModeActive();
+  const sId = demoActive ? DEMO_SCHOOL_ID : (schoolId || storageService.getActiveSchoolId());
+  const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+  const scopedKey = buildScopedSchoolKey(sId, baseKey, year);
+
+  if (demoActive || sId === DEMO_SCHOOL_ID) {
+    if (demoSchoolMemoryCache.has(scopedKey)) {
+      return demoSchoolMemoryCache.get(scopedKey) as T;
+    }
+    const store = getDemoStore();
+    if (baseKey === 'classes') {
+      const list = store.classesByYear?.[year] ?? (year === 2026 ? store.classes : []);
+      return [...list] as unknown as T;
+    }
+    if (baseKey === 'students') {
+      const list = store.studentsByYear?.[year] ?? (year === 2026 ? store.students : []);
+      return [...list] as unknown as T;
+    }
+    if (baseKey === 'attendance') {
+      const list = store.attendanceByYear?.[year] ?? (year === 2026 ? store.attendance : []);
+      return [...list] as unknown as T;
+    }
+    if (baseKey === 'alerts') return store.alerts.filter(a => matchesAcademicYear(a.anoLetivo, year)) as unknown as T;
+    if (baseKey === 'interventions') return store.interventions.filter(i => matchesAcademicYear(i.anoLetivo, year)) as unknown as T;
+    if (baseKey === 'gate_records') return store.gate.filter(g => matchesAcademicYear(g.anoLetivo, year)) as unknown as T;
+    if (baseKey === 'calendar') {
+      const calByYear = store.calendarByYear?.[year];
+      if (calByYear) return calByYear as unknown as T;
+      return (year === 2026 ? store.calendar : fallback) as unknown as T;
+    }
+    if (baseKey === 'teacher_schedules') return [...store.teacherSchedules] as unknown as T;
+    if (baseKey === 'timetable_workspace') {
+      const byYear = store.timetableWorkspaceByYear?.[year];
+      if (byYear) return byYear as unknown as T;
+      if (year === 2026) return { ...store.timetableWorkspace, activeYear: year } as unknown as T;
+      return fallback;
+    }
+    return fallback;
+  }
 
   if (memorySchoolCache.has(scopedKey)) {
     return memorySchoolCache.get(scopedKey) as T;
@@ -206,25 +357,25 @@ function getStoredSchool<T>(baseKey: string, fallback: T, schoolId?: string): T 
     if (val) {
       const parsed = JSON.parse(val) as T;
       memorySchoolCache.set(scopedKey, parsed);
-      // Limpa chave legada duplicada se já migrada para scopedKey
-      if (sId === DEFAULT_SCHOOL_ID && localStorage.getItem(`school_${baseKey}`) !== null) {
+      if (year === DEFAULT_ACADEMIC_YEAR && sId === DEFAULT_SCHOOL_ID && localStorage.getItem(`school_${baseKey}`) !== null) {
         try {
           localStorage.removeItem(`school_${baseKey}`);
         } catch {}
       }
       return parsed;
     }
-    // Retrocompatibilidade: Se não há valor na chave com prefixo da escola e é a escola padrão, migra chave legada uma única vez
-    if (sId === DEFAULT_SCHOOL_ID) {
+    if (year === DEFAULT_ACADEMIC_YEAR && sId === DEFAULT_SCHOOL_ID) {
       const legacyKey = `school_${baseKey}`;
       const legacyVal = localStorage.getItem(legacyKey);
       if (legacyVal) {
         const parsed = JSON.parse(legacyVal) as T;
         memorySchoolCache.set(scopedKey, parsed);
-        tryWriteLocalStorageWithCompaction(scopedKey, baseKey, parsed);
-        try {
-          localStorage.removeItem(legacyKey);
-        } catch {}
+        scheduleLocalStorageWrite(scopedKey, () => {
+          tryWriteLocalStorageWithCompaction(scopedKey, baseKey, parsed);
+          try {
+            localStorage.removeItem(legacyKey);
+          } catch {}
+        });
         return parsed;
       }
     }
@@ -235,129 +386,253 @@ function getStoredSchool<T>(baseKey: string, fallback: T, schoolId?: string): T 
   }
 }
 
-function setStoredSchool<T>(baseKey: string, data: T, schoolId?: string): void {
-  const sId = schoolId || storageService.getActiveSchoolId();
-  const scopedKey = `sigaescola_${sId}_${baseKey}`;
+function setStoredSchool<T>(baseKey: string, data: T, schoolId?: string, academicYear?: number): void {
+  const demoActive = isDemoModeActive();
+  if (demoActive && schoolId && schoolId !== DEMO_SCHOOL_ID) {
+    return;
+  }
+  const sId = demoActive ? DEMO_SCHOOL_ID : (schoolId || storageService.getActiveSchoolId());
+  const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+  const scopedKey = buildScopedSchoolKey(sId, baseKey, year);
 
-  // Mantém 100% dos registros íntegros em memória durante toda a sessão
+  if (demoActive || sId === DEMO_SCHOOL_ID) {
+    demoSchoolMemoryCache.set(scopedKey, data);
+    const store = getDemoStore();
+    if (baseKey === 'timetable_workspace' && data) {
+      const ws = { ...(data as unknown as TimetableWorkspace), activeYear: year };
+      if (!store.timetableWorkspaceByYear) store.timetableWorkspaceByYear = {};
+      store.timetableWorkspaceByYear[year] = ws;
+      if (year === getActiveAcademicYear()) {
+        store.timetableWorkspace = ws;
+      }
+      return;
+    }
+    if (baseKey === 'classes' && Array.isArray(data)) {
+      if (!store.classesByYear) store.classesByYear = { 2026: [...store.classes], 2027: [] };
+      store.classesByYear[year] = [...(data as unknown as SchoolClass[])];
+      if (year === getActiveAcademicYear()) store.classes = [...(data as unknown as SchoolClass[])];
+      return;
+    }
+    if (baseKey === 'students' && Array.isArray(data)) {
+      if (!store.studentsByYear) store.studentsByYear = { 2026: [...store.students], 2027: [] };
+      store.studentsByYear[year] = [...(data as unknown as Student[])];
+      if (year === getActiveAcademicYear()) store.students = [...(data as unknown as Student[])];
+      return;
+    }
+    if (baseKey === 'attendance' && Array.isArray(data)) {
+      if (!store.attendanceByYear) store.attendanceByYear = { 2026: [...store.attendance], 2027: [] };
+      store.attendanceByYear[year] = [...(data as unknown as AttendanceRecord[])];
+      if (year === getActiveAcademicYear()) store.attendance = [...(data as unknown as AttendanceRecord[])];
+      return;
+    }
+    if (baseKey === 'calendar' && data) {
+      if (!store.calendarByYear) store.calendarByYear = { 2026: store.calendar };
+      store.calendarByYear[year] = data as unknown as SchoolCalendarConfig;
+      if (year === getActiveAcademicYear()) store.calendar = data as unknown as SchoolCalendarConfig;
+      return;
+    }
+    if (baseKey === 'alerts' && Array.isArray(data)) {
+      const others = store.alerts.filter(a => !matchesAcademicYear(a.anoLetivo, year));
+      store.alerts = [...others, ...(data as unknown as ParentAlert[]).map(a => ({ ...a, anoLetivo: year }))];
+    } else if (baseKey === 'interventions' && Array.isArray(data)) {
+      const others = store.interventions.filter(i => !matchesAcademicYear(i.anoLetivo, year));
+      store.interventions = [...others, ...(data as unknown as InterventionCase[]).map(i => ({ ...i, anoLetivo: year }))];
+    } else if (baseKey === 'gate_records' && Array.isArray(data)) {
+      const others = store.gate.filter(g => !matchesAcademicYear(g.anoLetivo, year));
+      store.gate = [...others, ...(data as unknown as GateRecord[]).map(g => ({ ...g, anoLetivo: year }))];
+    } else if (baseKey === 'teacher_schedules' && Array.isArray(data)) {
+      store.teacherSchedules = [...(data as unknown as TeacherScheduleSlot[])];
+    }
+    return;
+  }
+
   memorySchoolCache.set(scopedKey, data);
 
-  // Remove chave legada duplicada para evitar consumir o dobro do limite do navegador
-  if (sId === DEFAULT_SCHOOL_ID) {
-    try {
-      localStorage.removeItem(`school_${baseKey}`);
-    } catch {}
-  }
-
-  tryWriteLocalStorageWithCompaction(scopedKey, baseKey, data);
-}
-
-export interface MasterPasswordValidation {
-  isValid: boolean;
-  hasValidLength: boolean;
-  hasUppercase: boolean;
-  hasLowercase: boolean;
-  hasNumber: boolean;
-  hasSpecial: boolean;
-  errors: string[];
-}
-
-export function validateMasterPassword(password: string): MasterPasswordValidation {
-  const pwd = password || '';
-  const hasValidLength = pwd.length >= 8 && pwd.length <= 16;
-  const hasUppercase = /[A-Z]/.test(pwd);
-  const hasLowercase = /[a-z]/.test(pwd);
-  const hasNumber = /[0-9]/.test(pwd);
-  const hasSpecial = /[^A-Za-z0-9]/.test(pwd);
-
-  const errors: string[] = [];
-  if (!hasValidLength) errors.push('Deve ter entre 8 e 16 caracteres.');
-  if (!hasUppercase) errors.push('Deve conter pelo menos 1 letra maiúscula (A-Z).');
-  if (!hasLowercase) errors.push('Deve conter pelo menos 1 letra minúscula (a-z).');
-  if (!hasNumber) errors.push('Deve conter pelo menos 1 número (0-9).');
-  if (!hasSpecial) errors.push('Deve conter pelo menos 1 caractere especial (ex: @, #, $, %, !, &).');
-
-  return {
-    isValid: hasValidLength && hasUppercase && hasLowercase && hasNumber && hasSpecial,
-    hasValidLength,
-    hasUppercase,
-    hasLowercase,
-    hasNumber,
-    hasSpecial,
-    errors,
-  };
-}
-
-function resolveMasterPin(candidatePin?: string, fallbackPin?: string): string {
-  // 1. Se candidatePin é uma senha forte personalizada (diferente da padrão inicial), preserva e salva
-  if (candidatePin && candidatePin !== 'Master@2026' && validateMasterPassword(candidatePin).isValid) {
-    try {
-      localStorage.setItem('sigaescola_master_password', candidatePin);
-    } catch {}
-    return candidatePin;
-  }
-  // 2. Se fallbackPin é uma senha forte personalizada, preserva
-  if (fallbackPin && fallbackPin !== 'Master@2026' && validateMasterPassword(fallbackPin).isValid) {
-    try {
-      localStorage.setItem('sigaescola_master_password', fallbackPin);
-    } catch {}
-    return fallbackPin;
-  }
-  // 3. Verifica se já existe senha forte personalizada salva dedicada no navegador
-  try {
-    const savedCustom = localStorage.getItem('sigaescola_master_password');
-    if (savedCustom && validateMasterPassword(savedCustom).isValid) {
-      return savedCustom;
+  scheduleLocalStorageWrite(scopedKey, () => {
+    if (year === DEFAULT_ACADEMIC_YEAR && sId === DEFAULT_SCHOOL_ID) {
+      try {
+        localStorage.removeItem(`school_${baseKey}`);
+      } catch {}
     }
-  } catch {}
-  // 4. Caso contrário, utiliza candidatePin/fallbackPin válido ou a padrão Master@2026
-  if (candidatePin && validateMasterPassword(candidatePin).isValid) {
-    return candidatePin;
-  }
-  if (fallbackPin && validateMasterPassword(fallbackPin).isValid) {
-    return fallbackPin;
-  }
-  return 'Master@2026';
-}
-
-// Ensure default users have their default PIN attached
-function initializeDefaultUsers(): UserAccount[] {
-  return DEFAULT_USERS.map(u => {
-    const isMaster = u.id === 'usr-master' || u.role === 'super_admin' || u.isUniversal === true;
-    return {
-      ...u,
-      pin: isMaster
-        ? resolveMasterPin(u.pin, DEFAULT_PINS[u.id]?.pin)
-        : (DEFAULT_PINS[u.id]?.pin || '1234'),
-      createdAt: new Date().toISOString()
-    };
+    tryWriteLocalStorageWithCompaction(scopedKey, baseKey, data);
   });
 }
 
 export const storageService = {
+  // === LIMPEZA DE CACHES VOLÁTEIS DO MODO SIMULAÇÃO ===
+  clearDemoCaches: (): void => {
+    demoGlobalMemoryCache.clear();
+    demoSchoolMemoryCache.clear();
+  },
+
+  /**
+   * Remove automaticamente do cache local (localStorage + memória) qualquer estudante de 2027
+   * clonado automaticamente ou vazado de 2026 (sem anoLetivo === 2027), preservando 100% de 2026.
+   */
+  purgeAutoClonedStudents2027FromLocalCache: (schoolId?: string): number => {
+    let removedCount = 0;
+    const SENTINEL_KEY = 'sigaescola_purged_2027_auto_cloned_students_v1';
+    const isOneTimeFullCacheCleanNeeded = (() => {
+      try {
+        return typeof localStorage !== 'undefined' && !localStorage.getItem(SENTINEL_KEY);
+      } catch {
+        return false;
+      }
+    })();
+
+    const isAutoClonedOrLeaked2027 = (student: Student | null | undefined): boolean => {
+      if (!student || typeof student !== 'object') return true;
+      // Regra estrita: qualquer registro sem anoLetivo === 2027 não pertence a 2027
+      if (!matchesAcademicYear(student.anoLetivo, 2027)) return true;
+      const sid = String(student.id || '');
+      if (sid.startsWith('y2027_') || sid.startsWith('demo_') || sid.startsWith('sim_')) return true;
+      return false;
+    };
+
+    try {
+      // 1. Limpa chaves em memória para 2027
+      for (const [memKey, val] of Array.from(memorySchoolCache.entries())) {
+        if (!memKey.endsWith('_y2027_students')) continue;
+        if (schoolId && memKey !== `sigaescola_${schoolId}_y2027_students`) continue;
+        if (Array.isArray(val)) {
+          if (isOneTimeFullCacheCleanNeeded) {
+            removedCount += val.length;
+            memorySchoolCache.set(memKey, []);
+          } else {
+            const filtered = val.filter(st => !isAutoClonedOrLeaked2027(st as Student));
+            removedCount += val.length - filtered.length;
+            memorySchoolCache.set(memKey, filtered);
+          }
+        }
+      }
+
+      // 2. Limpa chaves persistidas no localStorage (somente _y2027_students — nunca toca 2026)
+      if (typeof localStorage !== 'undefined') {
+        const keysToInspect: string[] = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (!k) continue;
+          if (k.startsWith('sigaescola_') && k.endsWith('_y2027_students')) {
+            if (!schoolId || k === `sigaescola_${schoolId}_y2027_students`) {
+              keysToInspect.push(k);
+            }
+          }
+        }
+        for (const k of keysToInspect) {
+          try {
+            const raw = localStorage.getItem(k);
+            if (!raw) continue;
+            const parsed = JSON.parse(raw);
+            if (!Array.isArray(parsed)) {
+              localStorage.removeItem(k);
+              memorySchoolCache.delete(k);
+              continue;
+            }
+            if (isOneTimeFullCacheCleanNeeded) {
+              removedCount += parsed.length;
+              localStorage.removeItem(k);
+              memorySchoolCache.set(k, []);
+            } else {
+              const cleaned = parsed.filter((st: Student) => !isAutoClonedOrLeaked2027(st));
+              if (cleaned.length !== parsed.length) {
+                removedCount += parsed.length - cleaned.length;
+                if (cleaned.length === 0) {
+                  localStorage.removeItem(k);
+                } else {
+                  localStorage.setItem(k, JSON.stringify(cleaned));
+                }
+                memorySchoolCache.set(k, cleaned);
+              }
+            }
+          } catch {
+            localStorage.removeItem(k);
+            memorySchoolCache.delete(k);
+          }
+        }
+        if (isOneTimeFullCacheCleanNeeded && !schoolId) {
+          localStorage.setItem(SENTINEL_KEY, new Date().toISOString());
+        }
+      }
+    } catch {
+      // noop
+    }
+    return removedCount;
+  },
+
+  /**
+   * Zera explicitamente todos os estudantes de um ano letivo futuro (>= 2027) no cache local e na simulação.
+   * Nunca opera sobre o ano letivo de 2026 (proteção rígida contra perda histórica).
+   */
+  clearStudentsForAcademicYear: (schoolId?: string, academicYear: number = 2027): number => {
+    const year = normalizeAcademicYear(academicYear);
+    if (year <= DEFAULT_ACADEMIC_YEAR) {
+      return 0;
+    }
+    const demoActive = isDemoModeActive();
+    const sId = demoActive ? DEMO_SCHOOL_ID : (schoolId || storageService.getActiveSchoolId());
+    const scopedKey = buildScopedSchoolKey(sId, 'students', year);
+
+    if (demoActive || sId === DEMO_SCHOOL_ID) {
+      const store = getDemoStore();
+      if (!store.studentsByYear) store.studentsByYear = { 2026: [...store.students], 2027: [] };
+      const prevCount = (store.studentsByYear[year] || []).length;
+      store.studentsByYear[year] = [];
+      if (getActiveAcademicYear() === year) {
+        store.students = [];
+      }
+      demoSchoolMemoryCache.set(scopedKey, []);
+      return prevCount;
+    }
+
+    const prevList = storageService.getStudents(undefined, sId, year);
+    pendingLocalStorageWrites.delete(scopedKey);
+    memorySchoolCache.set(scopedKey, []);
+    try {
+      localStorage.removeItem(scopedKey);
+    } catch {
+      // noop
+    }
+    return prevList.length;
+  },
+
+  // === CICLO LETIVO ATIVO (2026 Vigente / 2027 Planejamento) ===
+  getActiveAcademicYear: (): number => getActiveAcademicYear(),
+
+  setActiveAcademicYear: (year: number): number => setActiveAcademicYear(year),
+
   // === GESTÃO MULTI-ESCOLAS (SaaS Multi-Tenant) ===
   getActiveSchoolId: (): string => {
+    if (isDemoModeActive()) {
+      return DEMO_SCHOOL_ID;
+    }
     try {
       const stored = localStorage.getItem('sigaescola_active_school_id');
-      if (!stored || stored === 'emeb-cecilia-meireles') {
-        return DEFAULT_SCHOOL_ID;
-      }
-      return stored;
+      return normalizeActiveSchoolId(stored, DEFAULT_SCHOOL_ID);
     } catch {
       return DEFAULT_SCHOOL_ID;
     }
   },
 
   setActiveSchoolId: (schoolId: string): void => {
+    if (isDemoModeActive()) {
+      setActiveSchoolIdForYearGuard(DEMO_SCHOOL_ID);
+      return;
+    }
+    setActiveSchoolIdForYearGuard(schoolId);
     try {
       localStorage.setItem('sigaescola_active_school_id', schoolId);
     } catch {}
   },
 
   getSchools: (): School[] => {
+    if (isDemoModeActive()) {
+      const demoSchools = [...getDemoStore().schools];
+      demoSchools.forEach(s => syncSchoolArchivedYears(s));
+      return demoSchools;
+    }
     let schools = getStored<School[]>('sigaescola_all_schools', []);
     // Remove escola fictícia de demonstração caso estivesse em cache antigo
-    schools = (schools || []).filter(s => s && s.id !== 'emeb-cecilia-meireles');
+    schools = filterOutLegacySchools(schools);
     if (schools.length === 0) {
       schools = DEFAULT_SCHOOLS;
       setStored('sigaescola_all_schools', schools);
@@ -365,19 +640,35 @@ export const storageService = {
       schools = [DEFAULT_SCHOOLS[0], ...schools];
       setStored('sigaescola_all_schools', schools);
     }
+    schools.forEach(s => syncSchoolArchivedYears(s));
     return schools;
   },
 
   setSchools: (schools: School[]): void => {
-    const clean = (schools || []).filter(s => s && s.id !== 'emeb-cecilia-meireles');
-    setStored('sigaescola_all_schools', clean.length > 0 ? clean : DEFAULT_SCHOOLS);
+    if (isDemoModeActive()) {
+      if (Array.isArray(schools) && schools.some(s => s && s.id === DEMO_SCHOOL_ID)) {
+        getDemoStore().schools = [...schools];
+        schools.forEach(s => syncSchoolArchivedYears(s));
+      }
+      return;
+    }
+    const clean = filterOutLegacySchools(schools);
+    const finalList = clean.length > 0 ? clean : DEFAULT_SCHOOLS;
+    finalList.forEach(s => syncSchoolArchivedYears(s));
+    setStored('sigaescola_all_schools', finalList);
   },
 
   getActiveSchool: (schoolId?: string): School => {
+    if (isDemoModeActive()) {
+      const demo = getDemoStore().schools[0];
+      syncSchoolArchivedYears(demo);
+      return demo;
+    }
     const targetId = schoolId || storageService.getActiveSchoolId();
     const schools = storageService.getSchools();
-    const found = schools.find(s => s.id === targetId);
-    return found || DEFAULT_SCHOOLS[0];
+    const found = schools.find(s => s.id === targetId) || DEFAULT_SCHOOLS[0];
+    syncSchoolArchivedYears(found);
+    return found;
   },
 
   saveSchool: (school: School): School => {
@@ -388,6 +679,7 @@ export const storageService = {
     } else {
       schools.push(school);
     }
+    syncSchoolArchivedYears(school);
     setStored('sigaescola_all_schools', schools);
     firestoreService.saveSchool(school).catch(err => console.warn('Erro ao salvar escola no Firestore:', err));
     return school;
@@ -401,98 +693,116 @@ export const storageService = {
     return true;
   },
 
-  // === SETTERS PARA SINCRONIZAÇÃO COM A NUVEM (Com isolamento por escola e preservação total) ===
+  // === SETTERS PARA SINCRONIZAÇÃO COM A NUVEM (Com isolamento por escola e ano letivo) ===
   setUsers: (incomingUsers: UserAccount[]): void => {
     if (!Array.isArray(incomingUsers)) return;
     const existing = getStored<UserAccount[]>('school_users', []);
     const byId = new Map<string, UserAccount>();
 
-    // Garante que o perfil estrutural Master nunca seja perdido
-    for (const def of initializeDefaultUsers()) {
-      byId.set(def.id, def);
-    }
     for (const u of existing) {
-      if (u && u.id && !u.id.includes('cecilia') && !u.id.includes('usr-cec') && u.id !== 'usr-admin-arlindo') {
-        const isMaster = u.id === 'usr-master' || u.role === 'super_admin' || u.isUniversal === true;
-        byId.set(u.id, {
-          ...u,
-          pin: isMaster ? resolveMasterPin(u.pin, byId.get(u.id)?.pin) : u.pin,
-        });
+      if (u && u.id && !u.id.includes('cecilia') && !u.id.includes('usr-cec') && u.id !== 'usr-admin-arlindo' && u.id !== 'usr-master') {
+        byId.set(u.id, { ...u, email: u.email ? normalizeEmail(u.email) : undefined });
       }
     }
     for (const u of incomingUsers) {
-      if (u && u.id && !u.id.includes('cecilia') && !u.id.includes('usr-cec') && u.id !== 'usr-admin-arlindo') {
+      if (u && u.id && !u.id.includes('cecilia') && !u.id.includes('usr-cec') && u.id !== 'usr-admin-arlindo' && u.id !== 'usr-master') {
         const prev = byId.get(u.id);
-        const isMaster = u.id === 'usr-master' || u.role === 'super_admin' || u.isUniversal === true;
+        const isMaster = u.role === 'super_admin' || u.isUniversal === true;
+        const normEmail = normalizeEmail(u.email || prev?.email);
         byId.set(u.id, {
           ...prev,
           ...u,
-          pin: isMaster
-            ? resolveMasterPin(u.pin, prev?.pin)
-            : (u.pin || prev?.pin || DEFAULT_PINS[u.id]?.pin || '1234'),
+          email: normEmail || undefined,
+          username: normEmail || u.username || prev?.username || '',
           schoolId: isMaster
             ? undefined
             : (u.schoolId || prev?.schoolId || DEFAULT_SCHOOL_ID),
+          isUniversal: isMaster ? true : undefined,
         });
       }
     }
 
-    setStored('school_users', Array.from(byId.values()));
+    // Deduplica pares (pré-cadastro + vinculado por UID)
+    const linkedFromIds = new Set<string>();
+    for (const u of byId.values()) {
+      if (u.linkedFromId) linkedFromIds.add(u.linkedFromId);
+    }
+    const deduped = Array.from(byId.values()).filter(u => !linkedFromIds.has(u.id));
+
+    setStored('school_users', deduped);
   },
-  setClasses: (classes: SchoolClass[], schoolId?: string): void => {
-    setStoredSchool('classes', classes, schoolId);
+  setClasses: (classes: SchoolClass[], schoolId?: string, academicYear?: number): void => {
+    setStoredSchool('classes', classes, schoolId, academicYear);
   },
-  setStudents: (students: Student[], schoolId?: string): void => {
-    setStoredSchool('students', students, schoolId);
+  setStudents: (students: Student[], schoolId?: string, academicYear?: number): void => {
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    const strictYearStudents = Array.isArray(students)
+      ? students.filter(s => matchesAcademicYear(s?.anoLetivo, year))
+      : [];
+    setStoredSchool('students', strictYearStudents, schoolId, year);
   },
-  setAttendanceRecords: (records: AttendanceRecord[], schoolId?: string): void => {
-    setStoredSchool('attendance', deduplicateAttendanceRecords(records), schoolId);
+  setAttendanceRecords: (records: AttendanceRecord[], schoolId?: string, academicYear?: number): void => {
+    setStoredSchool('attendance', deduplicateAttendanceRecords(records), schoolId, academicYear);
   },
-  setAlerts: (alerts: ParentAlert[], schoolId?: string): void => {
-    setStoredSchool('alerts', alerts, schoolId);
+  setAlerts: (alerts: ParentAlert[], schoolId?: string, academicYear?: number): void => {
+    setStoredSchool('alerts', alerts, schoolId, academicYear);
   },
-  setInterventions: (interventions: InterventionCase[], schoolId?: string): void => {
-    setStoredSchool('interventions', interventions, schoolId);
+  setInterventions: (interventions: InterventionCase[], schoolId?: string, academicYear?: number): void => {
+    setStoredSchool('interventions', interventions, schoolId, academicYear);
   },
-  setGateRecords: (records: GateRecord[], schoolId?: string): void => {
-    setStoredSchool('gate_records', records, schoolId);
+  setGateRecords: (records: GateRecord[], schoolId?: string, academicYear?: number): void => {
+    setStoredSchool('gate_records', records, schoolId, academicYear);
   },
 
-  // === CALENDÁRIO ESCOLAR LETIVO ===
-  getSchoolCalendar: (schoolId?: string): SchoolCalendarConfig => {
+  // === CALENDÁRIO ESCOLAR LETIVO (Isolado por Escola + Ano Letivo) ===
+  hasConfiguredSchoolCalendar: (schoolId?: string, academicYear?: number): boolean => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    const fallback = createDefaultSchoolCalendar(new Date().getFullYear() || 2026, sId);
-    const stored = getStoredSchool<SchoolCalendarConfig | null>('calendar', null, sId);
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    const stored = getStoredSchool<SchoolCalendarConfig | null>('calendar', null, sId, year);
+    return Boolean(stored && Array.isArray(stored.bimesters) && stored.bimesters.length > 0);
+  },
+
+  getSchoolCalendar: (schoolId?: string, academicYear?: number): SchoolCalendarConfig => {
+    const sId = schoolId || storageService.getActiveSchoolId();
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    const fallback = createDefaultSchoolCalendar(year, sId);
+    const stored = getStoredSchool<SchoolCalendarConfig | null>('calendar', null, sId, year);
     if (stored && Array.isArray(stored.bimesters)) {
-      return { ...stored, schoolId: sId };
+      return { ...stored, schoolId: sId, year: stored.year || year };
     }
     return fallback;
   },
 
-  setSchoolCalendar: (calendar: SchoolCalendarConfig, schoolId?: string): void => {
+  setSchoolCalendar: (calendar: SchoolCalendarConfig, schoolId?: string, academicYear?: number): void => {
     const sId = schoolId || calendar.schoolId || storageService.getActiveSchoolId();
-    setStoredSchool('calendar', { ...calendar, schoolId: sId }, sId);
+    const year = normalizeAcademicYear(academicYear ?? calendar.year ?? getActiveAcademicYear());
+    setStoredSchool('calendar', { ...calendar, schoolId: sId, year }, sId, year);
   },
 
-  saveSchoolCalendar: (calendar: SchoolCalendarConfig, schoolId?: string): SchoolCalendarConfig => {
+  saveSchoolCalendar: (calendar: SchoolCalendarConfig, schoolId?: string, academicYear?: number): SchoolCalendarConfig => {
     const sId = schoolId || calendar.schoolId || storageService.getActiveSchoolId();
+    const year = normalizeAcademicYear(academicYear ?? calendar.year ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(sId, year, 'Alterar calendário letivo')) {
+      return storageService.getSchoolCalendar(sId, year);
+    }
     const updated: SchoolCalendarConfig = {
       ...calendar,
+      year,
       schoolId: sId,
       updatedAt: new Date().toISOString(),
     };
-    setStoredSchool('calendar', updated, sId);
+    setStoredSchool('calendar', updated, sId, year);
 
-    // Recalcula métricas dos estudantes ativos considerando os dias letivos transcorridos no calendário
     const summary = getCalendarMetricsSummary(updated);
     const effectiveDays = Math.max(1, summary.elapsedSchoolDays);
-    const students = storageService.getStudents(undefined, sId);
+    const students = storageService.getStudents(undefined, sId, year);
     const changedStudents: Student[] = [];
     const updatedStudents = students.map(st => {
       const absences = st.totalAbsences || 0;
       const newRate = Math.max(0, Math.min(100, Math.round(((effectiveDays - absences) / effectiveDays) * 100)));
       const next: Student = {
         ...st,
+        anoLetivo: year,
         totalSchoolDays: effectiveDays,
         attendanceRate: st.attendanceRate !== undefined ? newRate : 100,
       };
@@ -515,137 +825,168 @@ export const storageService = {
     });
 
     if (changedStudents.length > 0) {
-      setStoredSchool('students', updatedStudents, sId);
-      firestoreService.batchSaveStudents(changedStudents, sId).catch(err => console.warn('Erro ao recalcular estudantes pelo calendário no Firestore:', err));
+      setStoredSchool('students', updatedStudents, sId, year);
+      firestoreService.batchSaveStudents(changedStudents, sId, year).catch(err => console.warn('Erro ao recalcular estudantes pelo calendário no Firestore:', err));
     }
 
-    firestoreService.saveSchoolCalendar(updated, sId).catch(err => console.warn('Erro ao salvar calendário no Firestore:', err));
+    firestoreService.saveSchoolCalendar(updated, sId, year).catch(err => console.warn('Erro ao salvar calendário no Firestore:', err));
     return updated;
   },
 
-  // === GRADE HORÁRIA DOCENTE ===
-  getTeacherSchedules: (schoolId?: string): TeacherScheduleSlot[] => {
+  // === GRADE HORÁRIA DOCENTE (Isolada por Escola + Ano Letivo) ===
+  getTeacherSchedules: (schoolId?: string, academicYear?: number): TeacherScheduleSlot[] => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    return getStoredSchool<TeacherScheduleSlot[]>('teacher_schedules', [], sId);
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    return getStoredSchool<TeacherScheduleSlot[]>('teacher_schedules', [], sId, year);
   },
 
-  setTeacherSchedules: (slots: TeacherScheduleSlot[], schoolId?: string): void => {
+  setTeacherSchedules: (slots: TeacherScheduleSlot[], schoolId?: string, academicYear?: number): void => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    setStoredSchool('teacher_schedules', Array.isArray(slots) ? slots : [], sId);
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    setStoredSchool('teacher_schedules', Array.isArray(slots) ? slots : [], sId, year);
   },
 
-  saveTeacherSchedules: (slots: TeacherScheduleSlot[], schoolId?: string): TeacherScheduleSlot[] => {
+  saveTeacherSchedules: (slots: TeacherScheduleSlot[], schoolId?: string, academicYear?: number): TeacherScheduleSlot[] => {
     const sId = schoolId || storageService.getActiveSchoolId();
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(sId, year, 'Alterar grade docente')) {
+      return storageService.getTeacherSchedules(sId, year);
+    }
     const normalized = (slots || []).map(s => ({ ...s, schoolId: sId }));
-    setStoredSchool('teacher_schedules', normalized, sId);
-    firestoreService.saveTeacherSchedules(normalized, sId).catch(err => console.warn('Erro ao salvar grade docente no Firestore:', err));
+    setStoredSchool('teacher_schedules', normalized, sId, year);
+    firestoreService.saveTeacherSchedules(normalized, sId, year).catch(err => console.warn('Erro ao salvar grade docente no Firestore:', err));
     return normalized;
   },
 
-  // === WORKSPACE DE GRADE CURRICULAR & GERADOR DE HORÁRIOS ===
-  getTimetableWorkspace: (schoolId?: string): TimetableWorkspace => {
+  // === WORKSPACE DE GRADE CURRICULAR & GERADOR DE HORÁRIOS (Isolado por Escola + Ano Letivo) ===
+  getTimetableWorkspace: (schoolId?: string, academicYear?: number): TimetableWorkspace => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    const stored = getStoredSchool<TimetableWorkspace | null>('timetable_workspace', null, sId);
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    const stored = getStoredSchool<TimetableWorkspace | null>('timetable_workspace', null, sId, year);
     if (stored && stored.criteriaByYear && Array.isArray(stored.periods)) {
-      return { ...stored, schoolId: sId };
+      return { ...stored, schoolId: sId, activeYear: year };
     }
-    const classes = storageService.getClasses(sId);
-    const users = storageService.getUsers(sId);
-    const existingSlots = storageService.getTeacherSchedules(sId);
-    return createDefaultTimetableWorkspace(sId, classes, users, existingSlots);
+    const classes = storageService.getClasses(sId, year);
+    const users = storageService.getUsers(sId, year);
+    const existingSlots = storageService.getTeacherSchedules(sId, year);
+    const created = createDefaultTimetableWorkspace(sId, classes, users, existingSlots);
+    return {
+      ...created,
+      activeYear: year,
+    };
   },
 
-  setTimetableWorkspace: (workspace: TimetableWorkspace, schoolId?: string): void => {
+  setTimetableWorkspace: (workspace: TimetableWorkspace, schoolId?: string, academicYear?: number): void => {
     const sId = schoolId || workspace.schoolId || storageService.getActiveSchoolId();
-    setStoredSchool('timetable_workspace', { ...workspace, schoolId: sId }, sId);
+    const year = normalizeAcademicYear(academicYear ?? workspace.activeYear ?? getActiveAcademicYear());
+    setStoredSchool('timetable_workspace', { ...workspace, schoolId: sId, activeYear: year }, sId, year);
+    if (
+      sId === storageService.getActiveSchoolId() &&
+      year === getActiveAcademicYear() &&
+      Array.isArray(workspace.periods) &&
+      workspace.periods.length > 0
+    ) {
+      syncCentralSchoolPeriodsCache(
+        workspace.periods.map(p => ({
+          id: p.id,
+          nome: p.label,
+          inicio: p.start,
+          fim: p.end,
+          tipo: p.isBreak ? 'intervalo' : 'aula',
+        }))
+      );
+    }
   },
 
   saveTimetableWorkspace: (
     workspace: TimetableWorkspace,
     syncToTeacherSchedules: boolean = true,
-    schoolId?: string
+    schoolId?: string,
+    academicYear?: number
   ): TimetableWorkspace => {
     const sId = schoolId || workspace.schoolId || storageService.getActiveSchoolId();
+    const year = normalizeAcademicYear(academicYear ?? workspace.activeYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(sId, year, 'Alterar grade e horários')) {
+      return storageService.getTimetableWorkspace(sId, year);
+    }
     const updated: TimetableWorkspace = {
       ...workspace,
+      activeYear: year,
       schoolId: sId,
       updatedAt: new Date().toISOString(),
     };
-    setStoredSchool('timetable_workspace', updated, sId);
+    setStoredSchool('timetable_workspace', updated, sId, year);
+    if (
+      sId === storageService.getActiveSchoolId() &&
+      year === getActiveAcademicYear() &&
+      Array.isArray(updated.periods) &&
+      updated.periods.length > 0
+    ) {
+      syncCentralSchoolPeriodsCache(
+        updated.periods.map(p => ({
+          id: p.id,
+          nome: p.label,
+          inicio: p.start,
+          fim: p.end,
+          tipo: p.isBreak ? 'intervalo' : 'aula',
+        }))
+      );
+    }
     firestoreService
-      .saveTimetableWorkspace(updated, sId)
+      .saveTimetableWorkspace(updated, sId, year)
       .catch(err => console.warn('Erro ao salvar workspace de horários no Firestore:', err));
 
     if (syncToTeacherSchedules) {
       const syncedSlots = convertTimetableCellsToTeacherSchedules(updated);
-      storageService.saveTeacherSchedules(syncedSlots, sId);
+      storageService.saveTeacherSchedules(syncedSlots, sId, year);
     }
     return updated;
   },
 
-  // === USUÁRIOS & ACESSOS ===
-  getUsers: (schoolId?: string): UserAccount[] => {
-    let storedUsers = getStored<UserAccount[]>('school_users', []);
+  // === USUÁRIOS & ACESSOS (Login Exclusivo por E-mail Google + Suporte a Quadro por Ano Letivo) ===
+  getUsers: (schoolId?: string, academicYear?: number): UserAccount[] => {
+    const storedUsers = getStored<UserAccount[]>('school_users', []);
     const byId = new Map<string, UserAccount>();
 
-    // Sempre preserva o perfil estrutural Master Global
-    for (const def of initializeDefaultUsers()) {
-      byId.set(def.id, def);
-    }
-
     for (const u of storedUsers) {
-      if (!u || !u.id || u.id.includes('cecilia') || u.id.includes('usr-cec') || u.id === 'usr-admin-arlindo') continue;
+      if (!u || !u.id || u.id.includes('cecilia') || u.id.includes('usr-cec') || u.id === 'usr-admin-arlindo' || u.id === 'usr-master') continue;
       if (['usr-gestao', 'usr-aoe', 'usr-professor'].includes(u.id)) continue;
 
-      const isMaster = u.id === 'usr-master' || u.role === 'super_admin' || u.isUniversal === true;
+      const isMaster = u.role === 'super_admin' || u.isUniversal === true;
+      const normEmail = normalizeEmail(u.email);
       byId.set(u.id, {
-        ...byId.get(u.id),
         ...u,
-        pin: isMaster
-          ? resolveMasterPin(u.pin, byId.get(u.id)?.pin)
-          : (u.pin || byId.get(u.id)?.pin || DEFAULT_PINS[u.id]?.pin || '1234'),
+        email: normEmail || undefined,
         isUniversal: isMaster ? true : undefined,
         schoolId: isMaster ? undefined : (u.schoolId || DEFAULT_SCHOOL_ID),
       });
     }
 
-    const allUsers = Array.from(byId.values()).sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
-    if (storedUsers.length !== allUsers.length) {
-      setStored('school_users', allUsers);
+    const linkedFromIds = new Set<string>();
+    for (const u of byId.values()) {
+      if (u.linkedFromId) linkedFromIds.add(u.linkedFromId);
     }
 
+    let allUsers = Array.from(byId.values())
+      .filter(u => !linkedFromIds.has(u.id))
+      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+
     if (schoolId) {
-      // Lista APENAS os operadores vinculados à unidade escolar selecionada (sem misturar o Painel Master Global)
-      return allUsers.filter(u =>
+      allUsers = allUsers.filter(u =>
         !u.isUniversal &&
         u.role !== 'super_admin' &&
-        u.id !== 'usr-master' &&
         (u.schoolId || DEFAULT_SCHOOL_ID) === schoolId
       );
     }
-    return allUsers;
-  },
-
-  getMasterUser: (): UserAccount => {
-    const allUsers = storageService.getUsers();
-    const found = allUsers.find(u => u.id === 'usr-master' || u.role === 'super_admin' || u.isUniversal === true);
-    if (found) {
-      return {
-        ...found,
-        pin: resolveMasterPin(found.pin),
-      };
+    if (academicYear !== undefined) {
+      const targetYear = normalizeAcademicYear(academicYear);
+      allUsers = allUsers.filter(u =>
+        u.isUniversal ||
+        u.role === 'super_admin' ||
+        matchesAcademicYear(u.anoLetivo, targetYear)
+      );
     }
-    return {
-      id: 'usr-master',
-      name: 'Proprietário (Painel Master Global)',
-      username: 'proprietario.master',
-      role: 'super_admin',
-      roleLabel: 'Proprietário / Admin Universal (SaaS)',
-      pin: 'Master@2026',
-      createdAt: new Date().toISOString(),
-      active: true,
-      isUniversal: true,
-    };
+    return allUsers;
   },
 
   getUserById: (id: string): UserAccount | undefined => {
@@ -655,38 +996,52 @@ export const storageService = {
 
   createUser: (data: {
     name: string;
+    email: string;
     username?: string;
     role: UserRole;
-    pin: string;
     notes?: string;
     schoolId?: string;
     isUniversal?: boolean;
+    active?: boolean;
+    anoLetivo?: number;
+    isAeeSpecialist?: boolean;
+    area?: UserAccount['area'];
+    disciplines?: string[];
+    weeklyLimit?: number;
+    renovadoDeUserId?: string;
+    renovadoEm?: string;
   }): UserAccount => {
     const cleanName = data.name.trim();
-    const cleanPin = (data.pin || '').trim();
-    const cleanUsername = data.username?.trim() || cleanName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, '.');
+    const cleanEmail = normalizeEmail(data.email);
+    const cleanUsername = data.username?.trim() || cleanEmail || cleanName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, '.');
     const isUniv = data.isUniversal || data.role === 'super_admin';
     const targetSchoolId = isUniv ? undefined : (data.schoolId || storageService.getActiveSchoolId());
-    
+
     const newUser: UserAccount = {
       id: `usr-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       name: cleanName,
       username: cleanUsername,
+      email: cleanEmail,
       role: data.role,
       roleLabel: getRoleLabel(data.role),
-      pin: cleanPin,
       createdAt: new Date().toISOString(),
-      active: true,
+      active: data.active !== false,
       notes: data.notes?.trim() || '',
       schoolId: targetSchoolId,
-      isUniversal: isUniv || undefined
+      isUniversal: isUniv || undefined,
+      ...(data.anoLetivo !== undefined ? { anoLetivo: normalizeAcademicYear(data.anoLetivo) } : {}),
+      ...(data.isAeeSpecialist ? { isAeeSpecialist: true } : {}),
+      ...(data.area ? { area: data.area } : {}),
+      ...(Array.isArray(data.disciplines) && data.disciplines.length > 0 ? { disciplines: data.disciplines } : {}),
+      ...(typeof data.weeklyLimit === 'number' && data.weeklyLimit > 0 ? { weeklyLimit: data.weeklyLimit } : {}),
+      ...(data.renovadoDeUserId ? { renovadoDeUserId: data.renovadoDeUserId } : {}),
+      ...(data.renovadoEm ? { renovadoEm: data.renovadoEm } : {}),
     };
 
     const users = storageService.getUsers();
     users.push(newUser);
     setStored('school_users', users);
 
-    // Sincroniza em nuvem no Firestore
     firestoreService.saveUser(newUser, targetSchoolId).catch(err => console.warn('Erro ao salvar usuário no Firestore:', err));
 
     return newUser;
@@ -697,45 +1052,34 @@ export const storageService = {
     const idx = users.findIndex(u => u.id === id);
     if (idx === -1) return null;
 
-    if ((id === 'usr-master' || users[idx].role === 'super_admin' || users[idx].isUniversal) && updates.pin) {
-      try {
-        localStorage.setItem('sigaescola_master_password', updates.pin.trim());
-      } catch {}
-    }
+    const nextRole = updates.role || users[idx].role;
+    const isMaster = nextRole === 'super_admin' || updates.isUniversal === true;
+    const nextEmail = updates.email !== undefined ? normalizeEmail(updates.email) : users[idx].email;
 
     users[idx] = {
       ...users[idx],
       ...updates,
-      roleLabel: updates.role ? getRoleLabel(updates.role) : users[idx].roleLabel
+      email: nextEmail || undefined,
+      username: nextEmail || updates.username || users[idx].username,
+      role: nextRole,
+      roleLabel: updates.role ? getRoleLabel(updates.role) : users[idx].roleLabel,
+      schoolId: isMaster ? undefined : (updates.schoolId !== undefined ? updates.schoolId : users[idx].schoolId),
+      isUniversal: isMaster ? true : undefined,
     };
     setStored('school_users', users);
 
-    // Sincroniza em nuvem no Firestore
     firestoreService.saveUser(users[idx]).catch(err => console.warn('Erro ao atualizar usuário no Firestore:', err));
 
     return users[idx];
   },
 
-  updateUserPin: (id: string, pin: string): void => {
-    const cleanPin = pin.trim();
-    if (id === 'usr-master') {
-      const validation = validateMasterPassword(cleanPin);
-      if (!validation.isValid) {
-        throw new Error(validation.errors.join(' '));
-      }
-      try {
-        localStorage.setItem('sigaescola_master_password', cleanPin);
-      } catch {}
-    }
-    storageService.updateUser(id, { pin: cleanPin });
-  },
-
   deleteUser: (userId: string): boolean => {
-    const users = storageService.getUsers().filter(u => u.id !== userId);
-    setStored('school_users', users);
+    const all = storageService.getUsers();
+    const target = all.find(u => u.id === userId);
+    const remaining = all.filter(u => u.id !== userId);
+    setStored('school_users', remaining);
 
-    // Sincroniza em nuvem no Firestore
-    firestoreService.deleteUser(userId).catch(err => console.warn('Erro ao deletar usuário do Firestore:', err));
+    firestoreService.deleteUser(userId, target?.linkedFromId).catch(err => console.warn('Erro ao deletar usuário do Firestore:', err));
 
     return true;
   },
@@ -755,133 +1099,89 @@ export const storageService = {
     }
   },
 
-  verifyPin: (userId: string, pin: string): { success: boolean; user?: any; error?: string } => {
-    const users = storageService.getUsers();
-    const cleanPin = pin.trim();
-    const user = users.find(u => u.id === userId);
-    const isMaster = userId === 'usr-master' || user?.role === 'super_admin' || user?.isUniversal === true;
-
-    if (isMaster) {
-      const validation = validateMasterPassword(cleanPin);
-      if (!validation.isValid) {
-        return {
-          success: false,
-          error: 'A senha do perfil Master deve ter entre 8 e 16 caracteres, contendo pelo menos 1 letra maiúscula, 1 minúscula, 1 número e 1 caractere especial.'
-        };
-      }
-    }
-
-    if (!user) {
-      return { success: false, error: 'Usuário não localizado.' };
-    }
-
-    if (user.active === false) {
-      return { success: false, error: 'Este usuário está inativo no sistema.' };
-    }
-
-    const savedCustomMaster = isMaster ? (() => {
-      try { return localStorage.getItem('sigaescola_master_password'); } catch { return null; }
-    })() : null;
-
-    const masterMatches = isMaster && (
-      user.pin === cleanPin ||
-      (savedCustomMaster && savedCustomMaster === cleanPin) ||
-      (!savedCustomMaster && cleanPin === 'Master@2026')
-    );
-
-    if (masterMatches || (!isMaster && (user.pin === cleanPin || (DEFAULT_PINS[userId] && DEFAULT_PINS[userId].pin === cleanPin)))) {
-      // Registra e sincroniza último acesso imediatamente
-      const now = new Date().toISOString();
-      user.lastLogin = now;
-      storageService.updateUser(user.id, { lastLogin: now });
-
-      return {
-        success: true,
-        user: {
-          id: user.id,
-          username: user.username,
-          name: user.name,
-          role: user.role,
-          roleLabel: user.roleLabel || getRoleLabel(user.role),
-          schoolId: user.schoolId,
-          isUniversal: user.isUniversal || user.role === 'super_admin',
-        }
-      };
-    }
-
-    return {
-      success: false,
-      error: isMaster
-        ? 'Senha Master incorreta.'
-        : 'Senha de 4 dígitos incorreta.'
-    };
-  },
-
-  // === TURMAS ===
-  getClasses: (schoolId?: string): SchoolClass[] => {
+  // === TURMAS (Isoladas por Escola + Ano Letivo) ===
+  getClasses: (schoolId?: string, academicYear?: number): SchoolClass[] => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    const fallback = sId === 'emeb-cecilia-meireles' ? SECOND_SCHOOL_CLASSES : DEFAULT_CLASSES;
-    return getStoredSchool<SchoolClass[]>('classes', fallback, sId);
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    const fallback = year !== DEFAULT_ACADEMIC_YEAR
+      ? []
+      : (isLegacyRemovedSchoolId(sId) ? SECOND_SCHOOL_CLASSES : DEFAULT_CLASSES);
+    const list = getStoredSchool<SchoolClass[]>('classes', fallback, sId, year);
+    return Array.isArray(list) ? list.filter(c => matchesAcademicYear(c?.anoLetivo, year)) : [];
   },
 
-  createClass: (cls: SchoolClass, schoolId?: string): SchoolClass => {
+  createClass: (cls: SchoolClass, schoolId?: string, academicYear?: number): SchoolClass => {
     const sId = schoolId || cls.schoolId || storageService.getActiveSchoolId();
-    const clsWithSchool = { ...cls, schoolId: sId };
-    const classes = storageService.getClasses(sId);
+    const year = normalizeAcademicYear(cls.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(sId, year, 'Cadastrar turma')) {
+      return cls;
+    }
+    const clsWithSchool: SchoolClass = { ...cls, schoolId: sId, anoLetivo: year };
+    const classes = storageService.getClasses(sId, year);
     const existingIdx = classes.findIndex(c => c.id === cls.id);
     if (existingIdx >= 0) {
       classes[existingIdx] = clsWithSchool;
     } else {
       classes.push(clsWithSchool);
     }
-    setStoredSchool('classes', classes, sId);
+    setStoredSchool('classes', classes, sId, year);
 
-    // Sincroniza em nuvem no Firestore
-    firestoreService.saveClass(clsWithSchool, sId).catch(err => console.warn('Erro ao salvar turma no Firestore:', err));
+    firestoreService.saveClass(clsWithSchool, sId, year).catch(err => console.warn('Erro ao salvar turma no Firestore:', err));
 
     return clsWithSchool;
   },
 
-  updateClass: (clsId: string, updates: Partial<SchoolClass>, schoolId?: string): SchoolClass | null => {
+  updateClass: (clsId: string, updates: Partial<SchoolClass>, schoolId?: string, academicYear?: number): SchoolClass | null => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    const classes = storageService.getClasses(sId);
+    const year = normalizeAcademicYear(updates.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(sId, year, 'Editar turma')) {
+      return null;
+    }
+    const classes = storageService.getClasses(sId, year);
     const idx = classes.findIndex(c => c.id === clsId);
     if (idx === -1) return null;
-    classes[idx] = { ...classes[idx], ...updates, schoolId: sId };
-    setStoredSchool('classes', classes, sId);
+    classes[idx] = { ...classes[idx], ...updates, schoolId: sId, anoLetivo: year };
+    setStoredSchool('classes', classes, sId, year);
 
-    // Sincroniza em nuvem no Firestore
-    firestoreService.saveClass(classes[idx], sId).catch(err => console.warn('Erro ao atualizar turma no Firestore:', err));
+    firestoreService.saveClass(classes[idx], sId, year).catch(err => console.warn('Erro ao atualizar turma no Firestore:', err));
 
     return classes[idx];
   },
 
-  deleteClass: (clsId: string, schoolId?: string): void => {
+  deleteClass: (clsId: string, schoolId?: string, academicYear?: number): void => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    const classes = storageService.getClasses(sId).filter(c => c.id !== clsId);
-    setStoredSchool('classes', classes, sId);
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(sId, year, 'Excluir turma')) {
+      return;
+    }
+    const classes = storageService.getClasses(sId, year).filter(c => c.id !== clsId);
+    setStoredSchool('classes', classes, sId, year);
 
-    // Remove apenas a matrícula ativa dos estudantes da turma excluída, preservando estudantes transferidos e todo o histórico de chamadas, alertas e busca ativa para arquivo escolar
-    const classStudents = storageService.getStudents(undefined, sId).filter(s => s.classId === clsId && s.status !== 'transferido');
+    const classStudents = storageService.getStudents(undefined, sId, year).filter(s => s.classId === clsId && s.status !== 'transferido');
     if (classStudents.length > 0) {
       const idsToRemove = new Set(classStudents.map(s => s.id));
-      const remainingStudents = storageService.getStudents(undefined, sId).filter(s => !idsToRemove.has(s.id));
-      setStoredSchool('students', remainingStudents, sId);
+      const remainingStudents = storageService.getStudents(undefined, sId, year).filter(s => !idsToRemove.has(s.id));
+      setStoredSchool('students', remainingStudents, sId, year);
 
       for (const st of classStudents) {
         firestoreService.deleteStudent(st.id).catch(() => {});
       }
     }
 
-    // Sincroniza em nuvem no Firestore
     firestoreService.deleteClass(clsId).catch(err => console.warn('Erro ao deletar turma no Firestore:', err));
   },
 
-  // === ESTUDANTES ===
-  getStudents: (classId?: string, schoolId?: string): Student[] => {
+  // === ESTUDANTES (Isolados por Escola + Ano Letivo) ===
+  getStudents: (classId?: string, schoolId?: string, academicYear?: number): Student[] => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    const fallback = sId === 'emeb-cecilia-meireles' ? SECOND_SCHOOL_STUDENTS : DEFAULT_STUDENTS;
-    const students = getStoredSchool<Student[]>('students', fallback, sId);
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    const fallback = year !== DEFAULT_ACADEMIC_YEAR
+      ? []
+      : (isLegacyRemovedSchoolId(sId) ? SECOND_SCHOOL_STUDENTS : DEFAULT_STUDENTS);
+    const rawStudents = getStoredSchool<Student[]>('students', fallback, sId, year);
+    const students = Array.isArray(rawStudents)
+      ? rawStudents.filter(s => matchesAcademicYear(s?.anoLetivo, year))
+      : [];
     if (classId) {
       return students.filter(s => s.classId === classId);
     }
@@ -913,9 +1213,10 @@ export const storageService = {
     };
   },
 
-  createStudent: (data: Partial<Student>, schoolId?: string): Student => {
+  createStudent: (data: Partial<Student>, schoolId?: string, academicYear?: number): Student => {
     const sId = schoolId || data.schoolId || storageService.getActiveSchoolId();
-    const students = storageService.getStudents(undefined, sId);
+    const year = normalizeAcademicYear(data.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    const students = storageService.getStudents(undefined, sId, year);
     const id = data.id || `std-${Date.now()}-${Math.random().toString(36).substring(2, 5)}`;
     const newStudent: Student = {
       id,
@@ -931,40 +1232,69 @@ export const storageService = {
       neighborhood: data.neighborhood || '',
       status: data.status || 'regular',
       riskLevel: data.riskLevel || 'baixo',
-      totalSchoolDays: data.totalSchoolDays ?? Math.max(1, getCalendarMetricsSummary(storageService.getSchoolCalendar(sId)).elapsedSchoolDays),
+      totalSchoolDays: data.totalSchoolDays ?? Math.max(1, getCalendarMetricsSummary(storageService.getSchoolCalendar(sId, year)).elapsedSchoolDays),
       totalAbsences: data.totalAbsences ?? 0,
       consecutiveAbsences: data.consecutiveAbsences ?? 0,
       attendanceRate: data.attendanceRate ?? 100,
       vulnerabilityFactors: data.vulnerabilityFactors || [],
+      duaEnabled: data.duaEnabled,
+      duaNeeds: data.duaNeeds || '',
+      duaTags: data.duaTags || [],
       lastAttendanceDate: data.lastAttendanceDate || getLocalTodayIso(),
       notes: data.notes || '',
-      schoolId: sId
+      schoolId: sId,
+      anoLetivo: year,
     };
+    if (!assertAcademicYearWritable(sId, year, 'Cadastrar estudante')) {
+      return newStudent;
+    }
     students.push(newStudent);
-    setStoredSchool('students', students, sId);
+    setStoredSchool('students', students, sId, year);
 
-    // Sincroniza em nuvem no Firestore
-    firestoreService.saveStudent(newStudent, sId).catch(err => console.warn('Erro ao salvar estudante no Firestore:', err));
+    firestoreService.saveStudent(newStudent, sId, year).catch(err => console.warn('Erro ao salvar estudante no Firestore:', err));
 
     return newStudent;
   },
 
-  updateStudent: (studentId: string, updates: Partial<Student>, schoolId?: string): Student | null => {
+  updateStudent: (studentId: string, updates: Partial<Student>, schoolId?: string, academicYear?: number): Student | null => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    const students = storageService.getStudents(undefined, sId);
+    const year = normalizeAcademicYear(updates.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(sId, year, 'Editar estudante')) {
+      return null;
+    }
+    const students = storageService.getStudents(undefined, sId, year);
     const idx = students.findIndex(s => s.id === studentId);
     if (idx === -1) return null;
-    students[idx] = { ...students[idx], ...updates, schoolId: sId };
-    setStoredSchool('students', students, sId);
+    const prevPhone = (students[idx].guardianPhone || '').trim();
+    const nextPhone =
+      updates.guardianPhone !== undefined ? String(updates.guardianPhone || '').trim() : prevPhone;
+    const shouldClearOutdated =
+      updates.phoneOutdated === undefined &&
+      updates.guardianPhone !== undefined &&
+      nextPhone.length >= 8 &&
+      nextPhone !== prevPhone;
 
-    // Sincroniza em nuvem no Firestore
-    firestoreService.saveStudent(students[idx], sId).catch(err => console.warn('Erro ao atualizar estudante no Firestore:', err));
+    students[idx] = {
+      ...students[idx],
+      ...updates,
+      ...(shouldClearOutdated
+        ? { phoneOutdated: false, phoneOutdatedAt: undefined, phoneOutdatedNote: undefined }
+        : {}),
+      schoolId: sId,
+      anoLetivo: year,
+    };
+    setStoredSchool('students', students, sId, year);
+
+    firestoreService.saveStudent(students[idx], sId, year).catch(err => console.warn('Erro ao atualizar estudante no Firestore:', err));
 
     return students[idx];
   },
 
   deleteStudent: (studentId: string, schoolId?: string): void => {
     const sId = schoolId || storageService.getActiveSchoolId();
+    if (!assertAcademicYearWritable(sId, getActiveAcademicYear(), 'Excluir estudante')) {
+      return;
+    }
     const students = storageService.getStudents(undefined, sId).filter(s => s.id !== studentId);
     setStoredSchool('students', students, sId);
 
@@ -980,6 +1310,9 @@ export const storageService = {
     schoolId?: string
   ): Student | null => {
     const sId = schoolId || storageService.getActiveSchoolId();
+    if (!assertAcademicYearWritable(sId, getActiveAcademicYear(), 'Transferir estudante')) {
+      return null;
+    }
     const students = storageService.getStudents(undefined, sId);
     const idx = students.findIndex(s => s.id === studentId);
     if (idx === -1) return null;
@@ -1010,6 +1343,9 @@ export const storageService = {
     schoolId?: string
   ): Student | null => {
     const sId = schoolId || storageService.getActiveSchoolId();
+    if (!assertAcademicYearWritable(sId, getActiveAcademicYear(), 'Reativar estudante')) {
+      return null;
+    }
     const students = storageService.getStudents(undefined, sId);
     const idx = students.findIndex(s => s.id === studentId);
     if (idx === -1) return null;
@@ -1044,9 +1380,13 @@ export const storageService = {
     return updated;
   },
 
-  batchCreateStudents: (newStudents: Partial<Student>[], schoolId?: string): number => {
+  batchCreateStudents: (newStudents: Partial<Student>[], schoolId?: string, academicYear?: number): number => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    const existing = storageService.getStudents(undefined, sId);
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(sId, year, 'Importar estudantes em lote')) {
+      return 0;
+    }
+    const existing = storageService.getStudents(undefined, sId, year);
     const createdList: Student[] = [];
     let count = 0;
     for (const data of newStudents) {
@@ -1065,25 +1405,209 @@ export const storageService = {
         neighborhood: data.neighborhood || '',
         status: data.status || 'regular',
         riskLevel: data.riskLevel || 'baixo',
-        totalSchoolDays: data.totalSchoolDays ?? Math.max(1, getCalendarMetricsSummary(storageService.getSchoolCalendar(sId)).elapsedSchoolDays),
+        totalSchoolDays: data.totalSchoolDays ?? Math.max(1, getCalendarMetricsSummary(storageService.getSchoolCalendar(sId, year)).elapsedSchoolDays),
         totalAbsences: data.totalAbsences ?? 0,
         consecutiveAbsences: data.consecutiveAbsences ?? 0,
         attendanceRate: data.attendanceRate ?? 100,
         vulnerabilityFactors: data.vulnerabilityFactors || [],
+        duaEnabled: data.duaEnabled,
+        duaNeeds: data.duaNeeds || '',
+        duaTags: data.duaTags || [],
         lastAttendanceDate: data.lastAttendanceDate || getLocalTodayIso(),
         notes: data.notes || '',
-        schoolId: sId
+        schoolId: sId,
+        anoLetivo: year,
       };
       existing.push(s);
       createdList.push(s);
       count++;
     }
-    setStoredSchool('students', existing, sId);
+    setStoredSchool('students', existing, sId, year);
 
-    // Sincroniza em nuvem no Firestore
-    firestoreService.batchSaveStudents(createdList, sId).catch(err => console.warn('Erro ao salvar lote de estudantes no Firestore:', err));
+    firestoreService.batchSaveStudents(createdList, sId, year).catch(err => console.warn('Erro ao salvar lote de estudantes no Firestore:', err));
 
     return count;
+  },
+
+  /**
+   * Aplica em lote o Diff da Lista Piloto SED (novas matrículas, remanejamentos preservando histórico
+   * e confirmação de transferências/inativos) isolado por escola e ano letivo selecionado.
+   */
+  applySedPilotDiff: (
+    params: {
+      toCreate: Partial<Student>[];
+      toReassign: {
+        studentId: string;
+        newClassId: string;
+        newClassName: string;
+        updatedName?: string;
+        updatedPhone?: string;
+        updatedGuardian?: string;
+        updatedTutor?: string;
+        reactivateIfTransferred?: boolean;
+      }[];
+      toTransfer: {
+        studentId: string;
+        transferReason?: string;
+      }[];
+      toUpdateExisting?: {
+        studentId: string;
+        updatedPhone?: string;
+        updatedGuardian?: string;
+        updatedTutor?: string;
+      }[];
+    },
+    schoolId?: string,
+    academicYear?: number
+  ): {
+    createdCount: number;
+    reassignedCount: number;
+    transferredCount: number;
+    updatedCount: number;
+  } => {
+    const sId = schoolId || storageService.getActiveSchoolId();
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(sId, year, 'Atualizar Lista Piloto SED')) {
+      return { createdCount: 0, reassignedCount: 0, transferredCount: 0, updatedCount: 0 };
+    }
+    const students = [...storageService.getStudents(undefined, sId, year)];
+    const changedStudentsMap = new Map<string, Student>();
+    const today = getLocalTodayIso();
+    const defaultDays = Math.max(
+      1,
+      getCalendarMetricsSummary(storageService.getSchoolCalendar(sId, year)).elapsedSchoolDays
+    );
+
+    let createdCount = 0;
+    let reassignedCount = 0;
+    let transferredCount = 0;
+    let updatedCount = 0;
+
+    // 1. Novos alunos matriculados
+    params.toCreate.forEach((data, idx) => {
+      const id = data.id || `std-sed-${Date.now()}-${idx}-${Math.random().toString(36).substring(2, 5)}`;
+      const created: Student = {
+        id,
+        name: (data.name || '').trim(),
+        ra: (data.ra || '').trim(),
+        classId: data.classId || '',
+        className: data.className || '',
+        tutor: data.tutor || '',
+        guardianName: data.guardianName || 'Responsável',
+        guardianPhone: data.guardianPhone || '',
+        guardianRelationship: data.guardianRelationship || 'Responsável',
+        address: data.address || 'Conforme matrícula SED',
+        neighborhood: data.neighborhood || '',
+        status: 'regular',
+        riskLevel: 'baixo',
+        totalSchoolDays: defaultDays,
+        totalAbsences: 0,
+        consecutiveAbsences: 0,
+        attendanceRate: 100,
+        vulnerabilityFactors: data.vulnerabilityFactors || [],
+        duaEnabled: data.duaEnabled,
+        duaNeeds: data.duaNeeds || '',
+        duaTags: data.duaTags || [],
+        lastAttendanceDate: today,
+        notes: data.notes || `Importado via Lista Piloto SED (${year}).`,
+        schoolId: sId,
+        anoLetivo: year,
+      };
+      students.push(created);
+      changedStudentsMap.set(created.id, created);
+      createdCount++;
+    });
+
+    // 2. Alunos remanejados de turma (mesmo ID/RA -> preserva 100% do histórico pedagógico e disciplinar)
+    params.toReassign.forEach(item => {
+      const idx = students.findIndex(s => s.id === item.studentId);
+      if (idx === -1) return;
+      const cur = students[idx];
+      const nextStatus =
+        cur.status === 'transferido' && item.reactivateIfTransferred !== false
+          ? 'reintegrado'
+          : cur.status;
+      const updated: Student = {
+        ...cur,
+        previousClassId: cur.classId || cur.previousClassId,
+        previousClassName: cur.className || cur.previousClassName,
+        classId: item.newClassId,
+        className: item.newClassName,
+        name: item.updatedName?.trim() || cur.name,
+        guardianPhone: item.updatedPhone?.trim() || cur.guardianPhone,
+        guardianName: item.updatedGuardian?.trim() || cur.guardianName,
+        tutor: item.updatedTutor?.trim() || cur.tutor,
+        status: nextStatus,
+        ...(nextStatus !== 'transferido'
+          ? { transferredAt: undefined, transferDestination: undefined, transferReason: undefined }
+          : {}),
+        schoolId: sId,
+        anoLetivo: year,
+      };
+      students[idx] = updated;
+      changedStudentsMap.set(updated.id, updated);
+      reassignedCount++;
+    });
+
+    // 3. Alunos confirmados como transferidos / inativos (preservando todo o histórico escolar)
+    params.toTransfer.forEach(item => {
+      const idx = students.findIndex(s => s.id === item.studentId);
+      if (idx === -1) return;
+      const cur = students[idx];
+      if (cur.status === 'transferido') return;
+      const updated: Student = {
+        ...cur,
+        status: 'transferido',
+        previousClassId: cur.previousClassId || cur.classId,
+        previousClassName: cur.previousClassName || cur.className,
+        transferredAt: today,
+        transferReason:
+          item.transferReason?.trim() ||
+          `Não listado na atualização da Lista Piloto SED (${today.split('-').reverse().join('/')}).`,
+        schoolId: sId,
+        anoLetivo: year,
+      };
+      students[idx] = updated;
+      changedStudentsMap.set(updated.id, updated);
+      transferredCount++;
+    });
+
+    // 4. Atualizações opcionais de contato/tutor em alunos mantidos na mesma turma
+    (params.toUpdateExisting || []).forEach(item => {
+      const idx = students.findIndex(s => s.id === item.studentId);
+      if (idx === -1) return;
+      const cur = students[idx];
+      const nextPhone = item.updatedPhone?.trim();
+      const nextGuardian = item.updatedGuardian?.trim();
+      const nextTutor = item.updatedTutor?.trim();
+      const hasChange =
+        (nextPhone && nextPhone !== cur.guardianPhone) ||
+        (nextGuardian && nextGuardian !== cur.guardianName) ||
+        (nextTutor && nextTutor !== cur.tutor);
+      if (!hasChange) return;
+      const updated: Student = {
+        ...cur,
+        guardianPhone: nextPhone || cur.guardianPhone,
+        guardianName: nextGuardian || cur.guardianName,
+        tutor: nextTutor || cur.tutor,
+        schoolId: sId,
+        anoLetivo: year,
+      };
+      students[idx] = updated;
+      changedStudentsMap.set(updated.id, updated);
+      updatedCount++;
+    });
+
+    setStoredSchool('students', students, sId, year);
+    const modifiedList = Array.from(changedStudentsMap.values());
+    if (modifiedList.length > 0) {
+      firestoreService
+        .batchSaveStudents(modifiedList, sId, year)
+        .catch(err => console.warn('Erro ao sincronizar Diff da Lista Piloto SED no Firestore:', err));
+      window.dispatchEvent(new CustomEvent('sigaescola-data-synced', { detail: { scope: 'students' } }));
+    }
+
+    return { createdCount, reassignedCount, transferredCount, updatedCount };
   },
 
   // === FREQUÊNCIA ===
@@ -1113,6 +1637,10 @@ export const storageService = {
     date?: string
   ): Promise<any> => {
     const sId = storageService.getActiveSchoolId();
+    const activeYear = getActiveAcademicYear();
+    if (!assertAcademicYearWritable(sId, activeYear, 'Lançar frequência')) {
+      return { success: false, cloudSynced: false, count: 0, newRecords: [], blockedByArchive: true };
+    }
     const records = storageService.getAttendanceRecords(undefined, undefined, sId);
     const recordDate = normalizeDateStr(date) || date || getLocalTodayIso();
     const allStudents = storageService.getStudents(undefined, sId);
@@ -1138,6 +1666,7 @@ export const storageService = {
         recordedAt: nowIso,
         justification: 'Frequência da turma registrada',
         schoolId: sId,
+        anoLetivo: activeYear,
       }];
     } else {
       items.forEach(item => {
@@ -1158,7 +1687,7 @@ export const storageService = {
             justification: item.justification,
             medicalCertificateNote: item.medicalCertificate,
             recordedBy,
-          }).map(rec => ({ ...rec, schoolId: sId, recordedAt: nowIso }));
+          }).map(rec => ({ ...rec, schoolId: sId, anoLetivo: activeYear, recordedAt: nowIso }));
           newRecords.push(...atestadoSeq);
         } else if (item.status === 'falta_justificada' && duration > 1) {
           const justifiedSeq = generateJustifiedAbsenceSequence({
@@ -1171,7 +1700,7 @@ export const storageService = {
             totalDays: duration,
             justification: item.justification,
             recordedBy,
-          }).map(rec => ({ ...rec, schoolId: sId, recordedAt: nowIso }));
+          }).map(rec => ({ ...rec, schoolId: sId, anoLetivo: activeYear, recordedAt: nowIso }));
           newRecords.push(...justifiedSeq);
         } else {
           const isCountedAsAbsence = item.status === 'falta_injustificada' || item.status === 'falta_justificada';
@@ -1194,6 +1723,7 @@ export const storageService = {
             recordedBy,
             recordedAt: nowIso,
             schoolId: sId,
+            anoLetivo: activeYear,
           });
         }
       });
@@ -1251,7 +1781,7 @@ export const storageService = {
         );
         st.totalSchoolDays = effectiveSchoolDays;
         st.attendanceRate = attendanceRate;
-        if (st.status !== 'transferido') {
+        if (st.status !== 'transferido' && st.status !== 'concluinte') {
           if (st.consecutiveAbsences >= 4 || st.attendanceRate < 75) {
             st.riskLevel = 'critico';
             st.status = 'evasao_iminente';
@@ -1267,17 +1797,17 @@ export const storageService = {
       }
     });
     if (updatedStudents.length > 0) {
-      setStoredSchool('students', allStudents, sId);
+      setStoredSchool('students', allStudents, sId, activeYear);
     }
 
-    // Sincroniza em nuvem no Firestore de forma garantida e aguardada
+    // Sincroniza em nuvem no Firestore de forma garantida e aguardada (formato consolidado 1 doc/turma/dia em 2027+)
     let cloudSynced = false;
     let cloudError: string | undefined;
     try {
-      await firestoreService.batchSaveAttendance(newRecords, sId);
+      await firestoreService.batchSaveAttendance(newRecords, sId, activeYear);
       cloudSynced = true;
       if (updatedStudents.length > 0) {
-        await firestoreService.batchSaveStudents(updatedStudents, sId);
+        await firestoreService.batchSaveStudents(updatedStudents, sId, activeYear);
       }
     } catch (err: any) {
       cloudSynced = false;
@@ -1288,9 +1818,144 @@ export const storageService = {
     return { success: true, cloudSynced, cloudError, count: newRecords.length, newRecords };
   },
 
-  getAttendanceRecords: (classId?: string, date?: string, schoolId?: string): AttendanceRecord[] => {
+  syncLateArrivalToAttendance: async (
+    student: Student,
+    dateStr: string,
+    time: string,
+    reason: string,
+    recordedBy: string,
+    schoolId?: string
+  ): Promise<{ updatedAttendance: boolean; removedAlertsCount: number; cloudSynced: boolean }> => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    let records = getStoredSchool<AttendanceRecord[]>('attendance', [], sId);
+    const activeYear = getActiveAcademicYear();
+    const cleanDate = normalizeDateStr(dateStr) || dateStr || getLocalTodayIso();
+    const allRecords = storageService.getAttendanceRecords(undefined, undefined, sId);
+    const nowIso = new Date().toISOString();
+
+    // Localiza registro de falta injustificada do aluno nesta data
+    const existingIdx = allRecords.findIndex(
+      r =>
+        r.studentId === student.id &&
+        isSameDay(r.date, cleanDate) &&
+        r.status === 'falta_injustificada'
+    );
+
+    let updatedAttendance = false;
+    let updatedRecord: AttendanceRecord | null = null;
+    let updatedStudent: Student | null = null;
+
+    if (existingIdx >= 0) {
+      const prev = allRecords[existingIdx];
+      updatedRecord = {
+        ...prev,
+        status: 'atraso',
+        isCountedAsAbsence: false,
+        justification: `Entrada tardia registrada em Entradas & Saídas às ${time}${reason ? ` — ${reason}` : ''}`,
+        recordedBy: recordedBy || prev.recordedBy || 'Entradas & Saídas / AOE',
+        recordedAt: nowIso,
+        schoolId: prev.schoolId || sId,
+        anoLetivo: prev.anoLetivo || activeYear,
+      };
+      allRecords[existingIdx] = updatedRecord;
+      setStoredSchool('attendance', deduplicateAttendanceRecords(allRecords), sId);
+      updatedAttendance = true;
+
+      // Recalcula imediatamente os indicadores de ausência do estudante
+      const allStudents = storageService.getStudents(undefined, sId);
+      const stTarget = allStudents.find(s => s.id === student.id);
+      if (stTarget) {
+        const studentHistory = allRecords
+          .filter(r => r.studentId === stTarget.id)
+          .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+        const absenceRecords = studentHistory.filter(
+          r =>
+            r.status === 'falta_injustificada' ||
+            r.status === 'falta_justificada' ||
+            r.status === 'atestado_medico'
+        );
+        stTarget.totalAbsences = absenceRecords.reduce((acc, r) => acc + (r.durationDays || 1), 0);
+
+        let cons = 0;
+        for (const r of studentHistory) {
+          if (
+            r.status === 'falta_injustificada' ||
+            r.status === 'falta_justificada' ||
+            r.status === 'atestado_medico'
+          ) {
+            cons += r.durationDays || 1;
+          } else if (r.status === 'presente' || r.status === 'atraso') {
+            break;
+          }
+        }
+        stTarget.consecutiveAbsences = cons;
+
+        const lastPres = studentHistory.find(r => r.status === 'presente' || r.status === 'atraso');
+        if (lastPres) {
+          stTarget.lastAttendanceDate = lastPres.date;
+        }
+
+        const activeCalendar = storageService.getSchoolCalendar(sId);
+        const { attendanceRate, effectiveSchoolDays } = calculateCalendarAttendanceRate(
+          stTarget.totalAbsences,
+          activeCalendar,
+          stTarget.totalSchoolDays
+        );
+        stTarget.totalSchoolDays = effectiveSchoolDays;
+        stTarget.attendanceRate = attendanceRate;
+
+        if (stTarget.status !== 'transferido') {
+          if (stTarget.consecutiveAbsences >= 4 || stTarget.attendanceRate < 75) {
+            stTarget.riskLevel = 'critico';
+            stTarget.status = 'evasao_iminente';
+          } else if (stTarget.consecutiveAbsences >= 2 || stTarget.attendanceRate < 80) {
+            stTarget.riskLevel = 'alto';
+            stTarget.status = 'alerta';
+          } else {
+            stTarget.riskLevel = 'baixo';
+            stTarget.status = 'regular';
+          }
+        }
+
+        updatedStudent = { ...stTarget };
+        setStoredSchool('students', allStudents, sId);
+      }
+    }
+
+    // Remove da fila de cobrança de falta do dia eventuais alertas automáticos pendentes dessa data
+    const allAlerts = storageService.getAlerts(sId);
+    const alertsToRemove = allAlerts.filter(
+      a =>
+        a.studentId === student.id &&
+        isSameDay(a.sentAt, cleanDate) &&
+        a.autoGenerated &&
+        a.status !== 'respondido'
+    );
+    let removedAlertsCount = 0;
+    for (const al of alertsToRemove) {
+      storageService.deleteAlert(al.id);
+      removedAlertsCount++;
+    }
+
+    let cloudSynced = true;
+    if (updatedRecord) {
+      try {
+        await firestoreService.batchSaveAttendance([updatedRecord], sId, activeYear);
+        if (updatedStudent) {
+          await firestoreService.batchSaveStudents([updatedStudent], sId, activeYear);
+        }
+      } catch (err) {
+        cloudSynced = false;
+        console.warn('Falha ao sincronizar atualização de atraso (Portaria -> Chamada) no Firestore:', err);
+      }
+    }
+
+    return { updatedAttendance, removedAlertsCount, cloudSynced };
+  },
+
+  getAttendanceRecords: (classId?: string, date?: string, schoolId?: string, academicYear?: number): AttendanceRecord[] => {
+    const sId = schoolId || storageService.getActiveSchoolId();
+    let records = getStoredSchool<AttendanceRecord[]>('attendance', [], sId, academicYear);
     if (classId) {
       const cleanClassId = classId.trim().toLowerCase();
       records = records.filter(r => (r.classId || '').trim().toLowerCase() === cleanClassId || (r.className || '').trim().toLowerCase() === cleanClassId);
@@ -1304,6 +1969,9 @@ export const storageService = {
   deleteAttendanceByDate: async (dateStr: string, classId?: string): Promise<{ deletedCount: number }> => {
     if (!dateStr) return { deletedCount: 0 };
     const sId = storageService.getActiveSchoolId();
+    if (!assertAcademicYearWritable(sId, getActiveAcademicYear(), 'Excluir chamada')) {
+      return { deletedCount: 0 };
+    }
     const allRecords = storageService.getAttendanceRecords(undefined, undefined, sId);
     const allStudents = storageService.getStudents(undefined, sId);
     const affectedStudentIds = new Set<string>();
@@ -1401,11 +2069,12 @@ export const storageService = {
       setStoredSchool('students', allStudents, sId);
     }
 
-    // Sincroniza exclusão no Firestore (isolada pela unidade escolar ativa)
+    // Sincroniza exclusão no Firestore (isolada pela unidade escolar ativa e ano letivo)
+    const activeYear = getActiveAcademicYear();
     try {
-      await firestoreService.deleteAttendanceByDate(dateStr, classId, sId);
+      await firestoreService.deleteAttendanceByDate(dateStr, classId, sId, activeYear);
       if (updatedStudents.length > 0) {
-        await firestoreService.batchSaveStudents(updatedStudents, sId);
+        await firestoreService.batchSaveStudents(updatedStudents, sId, activeYear);
       }
     } catch (e) {
       console.warn('Erro ao sincronizar exclusão de chamadas no Firestore:', e);
@@ -1415,9 +2084,9 @@ export const storageService = {
   },
 
   // === PORTARIA ===
-  getGateRecords: (date?: string, classId?: string, schoolId?: string): GateRecord[] => {
+  getGateRecords: (date?: string, classId?: string, schoolId?: string, academicYear?: number): GateRecord[] => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    let list = getStoredSchool<GateRecord[]>('gate_records', [], sId);
+    let list = getStoredSchool<GateRecord[]>('gate_records', [], sId, academicYear);
     if (date && date !== 'todas') {
       list = list.filter(r => isSameDay(r.date, date));
     }
@@ -1439,13 +2108,18 @@ export const storageService = {
 
   createGateRecord: (record: GateRecord, schoolId?: string): GateRecord => {
     const sId = schoolId || record.schoolId || storageService.getActiveSchoolId();
+    const activeYear = normalizeAcademicYear(record.anoLetivo ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(sId, activeYear, 'Registrar entrada/saída')) {
+      return record;
+    }
     const list = storageService.getGateRecords(undefined, undefined, sId);
     const normalizedDate = normalizeDateStr(record.date) || record.date || getLocalTodayIso();
     const newRecord: GateRecord = {
       ...record,
       id: record.id || `gate-${Date.now()}`,
       date: normalizedDate,
-      schoolId: sId
+      schoolId: sId,
+      anoLetivo: activeYear,
     };
     const existingIdx = list.findIndex(r => r.id === newRecord.id);
     if (existingIdx >= 0) {
@@ -1453,16 +2127,18 @@ export const storageService = {
     } else {
       list.unshift(newRecord);
     }
-    setStoredSchool('gate_records', list, sId);
+    setStoredSchool('gate_records', list, sId, activeYear);
 
-    // Sincroniza em nuvem no Firestore
-    firestoreService.saveGateRecord(newRecord, sId).catch(err => console.warn('Erro ao salvar registro de portaria no Firestore:', err));
+    firestoreService.saveGateRecord(newRecord, sId, activeYear).catch(err => console.warn('Erro ao salvar registro de portaria no Firestore:', err));
 
     return newRecord;
   },
 
   deleteGateRecord: (id: string, schoolId?: string): void => {
     const sId = schoolId || storageService.getActiveSchoolId();
+    if (!assertAcademicYearWritable(sId, getActiveAcademicYear(), 'Excluir registro de portaria')) {
+      return;
+    }
     const list = storageService.getGateRecords(undefined, undefined, sId).filter(r => r.id !== id);
     setStoredSchool('gate_records', list, sId);
 
@@ -1470,62 +2146,79 @@ export const storageService = {
     firestoreService.deleteGateRecord(id).catch(err => console.warn('Erro ao deletar registro de portaria no Firestore:', err));
   },
 
-  // === ALERTAS ===
-  getAlerts: (schoolId?: string): ParentAlert[] => {
+  // === ALERTAS (Isolados por Escola + Ano Letivo) ===
+  getAlerts: (schoolId?: string, academicYear?: number): ParentAlert[] => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    const fallback = sId === DEFAULT_SCHOOL_ID ? DEFAULT_ALERTS : [];
-    return getStoredSchool<ParentAlert[]>('alerts', fallback, sId);
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    const fallback = year === DEFAULT_ACADEMIC_YEAR && sId === DEFAULT_SCHOOL_ID ? DEFAULT_ALERTS : [];
+    return getStoredSchool<ParentAlert[]>('alerts', fallback, sId, year);
   },
 
-  addAlert: (alert: ParentAlert, schoolId?: string): ParentAlert => {
+  addAlert: (alert: ParentAlert, schoolId?: string, academicYear?: number): ParentAlert => {
     const sId = schoolId || alert.schoolId || storageService.getActiveSchoolId();
-    const list = storageService.getAlerts(sId);
-    const newAlert = {
+    const year = normalizeAcademicYear(alert.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(sId, year, 'Registrar alerta de busca ativa')) {
+      return alert;
+    }
+    const list = storageService.getAlerts(sId, year);
+    const newAlert: ParentAlert = {
       ...alert,
       id: alert.id || `alt-${Date.now()}`,
-      schoolId: sId
+      schoolId: sId,
+      anoLetivo: year,
     };
     list.unshift(newAlert);
-    setStoredSchool('alerts', list, sId);
+    setStoredSchool('alerts', list, sId, year);
 
-    // Sincroniza em nuvem no Firestore
-    firestoreService.saveAlert(newAlert, sId).catch(err => console.warn('Erro ao salvar alerta no Firestore:', err));
+    firestoreService.saveAlert(newAlert, sId, year).catch(err => console.warn('Erro ao salvar alerta no Firestore:', err));
 
     return newAlert;
   },
 
   updateAlertStatus: (alertId: string, status: any, notes?: string, schoolId?: string): void => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    const list = storageService.getAlerts(sId);
+    const year = getActiveAcademicYear();
+    if (!assertAcademicYearWritable(sId, year, 'Atualizar alerta de busca ativa')) {
+      return;
+    }
+    const list = storageService.getAlerts(sId, year);
     const alert = list.find(a => a.id === alertId);
     if (alert) {
       alert.status = status;
       if (notes) alert.guardianFeedback = notes;
-      setStoredSchool('alerts', list, sId);
+      alert.anoLetivo = year;
+      setStoredSchool('alerts', list, sId, year);
 
-      // Sincroniza em nuvem no Firestore
-      firestoreService.saveAlert(alert, sId).catch(err => console.warn('Erro ao atualizar alerta no Firestore:', err));
+      firestoreService.saveAlert(alert, sId, year).catch(err => console.warn('Erro ao atualizar alerta no Firestore:', err));
     }
   },
 
   deleteAlert: (alertId: string, schoolId?: string): void => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    const list = storageService.getAlerts(sId).filter(a => a.id !== alertId);
-    setStoredSchool('alerts', list, sId);
+    const year = getActiveAcademicYear();
+    if (!assertAcademicYearWritable(sId, year, 'Excluir alerta de busca ativa')) {
+      return;
+    }
+    const list = storageService.getAlerts(sId, year).filter(a => a.id !== alertId);
+    setStoredSchool('alerts', list, sId, year);
 
-    // Sincroniza em nuvem no Firestore
     firestoreService.deleteAlert(alertId).catch(err => console.warn('Erro ao excluir alerta no Firestore:', err));
   },
 
-  // === INTERVENÇÕES ===
-  getInterventions: (schoolId?: string): InterventionCase[] => {
+  // === INTERVENÇÕES (Isoladas por Escola + Ano Letivo) ===
+  getInterventions: (schoolId?: string, academicYear?: number): InterventionCase[] => {
     const sId = schoolId || storageService.getActiveSchoolId();
-    const fallback = sId === DEFAULT_SCHOOL_ID ? DEFAULT_INTERVENTIONS : [];
-    return getStoredSchool<InterventionCase[]>('interventions', fallback, sId);
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    const fallback = year === DEFAULT_ACADEMIC_YEAR && sId === DEFAULT_SCHOOL_ID ? DEFAULT_INTERVENTIONS : [];
+    return getStoredSchool<InterventionCase[]>('interventions', fallback, sId, year);
   },
 
   addInterventionAction: (caseId: string, action: any, schoolId?: string): void => {
     const sId = schoolId || storageService.getActiveSchoolId();
+    const activeYear = getActiveAcademicYear();
+    if (!assertAcademicYearWritable(sId, activeYear, 'Registrar ação de busca ativa')) {
+      return;
+    }
     const list = storageService.getInterventions(sId);
     const item = list.find(i => i.id === caseId);
     if (item) {
@@ -1541,22 +2234,31 @@ export const storageService = {
       });
       const nextStage = action.advanceStageTo || action.newStage;
       if (nextStage) {
+        if (item.stage !== nextStage) {
+          item.stageUpdatedAt = today;
+        }
         item.stage = nextStage;
         if (nextStage === 'reintegrado' || nextStage === 'encerrado') {
           item.resolvedDate = today;
         }
       }
+      if (!item.stageUpdatedAt) {
+        item.stageUpdatedAt = item.lastUpdatedAt || item.openedAt || today;
+      }
       item.lastUpdatedAt = today;
       item.schoolId = sId;
-      setStoredSchool('interventions', list, sId);
+      item.anoLetivo = normalizeAcademicYear(item.anoLetivo ?? activeYear);
+      setStoredSchool('interventions', list, sId, item.anoLetivo);
 
-      // Sincroniza em nuvem no Firestore
-      firestoreService.saveIntervention(item, sId).catch(err => console.warn('Erro ao salvar intervenção no Firestore:', err));
+      firestoreService.saveIntervention(item, sId, item.anoLetivo).catch(err => console.warn('Erro ao salvar intervenção no Firestore:', err));
     }
   },
 
   deleteOpenInterventions: (schoolId?: string): void => {
     const sId = schoolId || storageService.getActiveSchoolId();
+    if (!assertAcademicYearWritable(sId, getActiveAcademicYear(), 'Excluir casos de busca ativa')) {
+      return;
+    }
     const all = storageService.getInterventions(sId);
     const toDelete = all.filter(i => i.stage !== 'reintegrado' && i.stage !== 'encerrado');
     const kept = all.filter(i => i.stage === 'reintegrado' || i.stage === 'encerrado');
@@ -1689,6 +2391,10 @@ export const storageService = {
 
   // === RESET TOTAL (Wipe All Data) ===
   wipeAllData: (currentUser?: any): void => {
+    // Blindagem absoluta: em Modo Simulação nunca toca o localStorage real nem os operadores de produção
+    if (isDemoModeActive()) {
+      return;
+    }
     const sId = storageService.getActiveSchoolId();
     memorySchoolCache.clear();
     memoryGlobalCache.clear();
@@ -1706,17 +2412,26 @@ export const storageService = {
       } catch {}
     });
 
-    // Keep only the master admin
+    // Mantém apenas o administrador autenticado via Google (sem criação de PIN legado)
+    const cleanEmail = currentUser?.email ? normalizeEmail(currentUser.email) : undefined;
     const masterAdmin: UserAccount = {
       id: currentUser?.id || 'usr-admin',
       name: currentUser?.name || 'Administrador Geral',
-      username: currentUser?.username || 'admin',
-      role: 'admin',
-      roleLabel: 'Direção Escolar (Administrador)',
-      pin: currentUser?.pin || '1234',
+      username: cleanEmail || currentUser?.username || 'admin',
+      ...(cleanEmail ? { email: cleanEmail } : {}),
+      role: currentUser?.role === 'super_admin' ? 'super_admin' : 'admin_escola',
+      roleLabel: currentUser?.roleLabel || 'Direção Escolar (Administrador)',
+      ...(currentUser?.role === 'super_admin' ? { isUniversal: true } : { schoolId: sId }),
       createdAt: new Date().toISOString(),
       active: true
     };
     setStored('school_users', [masterAdmin]);
   }
 };
+
+registerCalendarReader((schoolId, academicYear) =>
+  storageService.getSchoolCalendar(schoolId, academicYear)
+);
+
+// Garante higienização imediata de estudantes clonados/vazados em 2027 no cache local (2026 intocado)
+storageService.purgeAutoClonedStudents2027FromLocalCache();

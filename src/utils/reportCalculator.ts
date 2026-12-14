@@ -15,6 +15,9 @@ import {
   getCalendarMetricsSummary,
   readCalendarFromLocalStorage
 } from './calendarUtils';
+import { getLocalTodayStr } from './dateUtils';
+
+export { getLocalTodayStr };
 
 export interface ReportCalculationOptions {
   startDate: string; // YYYY-MM-DD
@@ -27,13 +30,7 @@ export interface ReportCalculationOptions {
   calendar?: SchoolCalendarConfig | null;
 }
 
-export function getLocalTodayStr(): string {
-  const d = new Date();
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
+// getLocalTodayStr re-exportada de ./dateUtils no topo.
 
 /**
  * Retorna true se a data informada (YYYY-MM-DD) for um dia letivo conforme o Calendário Escolar configurado.

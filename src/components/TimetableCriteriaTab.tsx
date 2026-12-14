@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Sliders,
   Plus,
@@ -12,9 +12,12 @@ import {
   BookOpen,
   Link2,
   Ban,
+  Sparkles,
+  RefreshCw,
 } from 'lucide-react';
 import {
   AnnualTimetableCriteria,
+  CustomSchoolCriteriaRule,
   ExclusiveGroupCriteria,
   SchoolClass,
   SimultaneityRuleMode,
@@ -22,24 +25,27 @@ import {
 } from '../types';
 import {
   createDefaultAnnualCriteria,
-  getAllCatalogDisciplines,
+  getMatrixDisciplinesWithWeeklyStats,
   groupClassesByGradeSeries,
+  normalizeDisciplineKey,
   normalizeText,
 } from '../utils/timetableEngine';
-
-const STANDARD_STRUCTURAL_FIXED_TERMS = [
-  'INTERVALO',
-  'ALMOÇO',
-  'TUTORIA',
-  'ELETIVA',
-  'CLUBE',
-];
+import {
+  ActiveNotebookInventorySummary,
+  getActiveNotebookInventorySync,
+  summarizeNotebookInventory,
+} from '../utils/equipmentInventoryUtils';
+import { carregarTabletsSeguro } from '../lib/sheetsSyncService';
+import { storageService } from '../data/storageService';
+import { matchesAcademicYear } from '../lib/academicYearState';
+import { InfoTooltip } from './InfoTooltip';
 
 interface TimetableCriteriaTabProps {
   workspace: TimetableWorkspace;
   criteria: AnnualTimetableCriteria;
   classes: SchoolClass[];
   canEdit: boolean;
+  yearSelectorSlot?: React.ReactNode;
   onChangeYear: (year: number) => void;
   onCreateYear: (year: number) => void;
   onSaveCriteria: (updated: AnnualTimetableCriteria) => void;
@@ -51,30 +57,162 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
   criteria,
   classes,
   canEdit,
+  yearSelectorSlot,
   onChangeYear,
   onCreateYear,
   onSaveCriteria,
   onOpenMatrixTab,
 }) => {
-  const [draft, setDraft] = useState<AnnualTimetableCriteria>(criteria);
+  const effectiveSchoolId = workspace.schoolId || storageService.getActiveSchoolId();
+  const [draft, setDraft] = useState<AnnualTimetableCriteria>({
+    ...criteria,
+    khanThirdCartWhenEduProfFree: false,
+  });
   const [newYearInput, setNewYearInput] = useState<string>(
     String((workspace.activeYear || new Date().getFullYear()) + 1)
   );
-  const [newFixedTerm, setNewFixedTerm] = useState('');
-  const [newNotebookCustom, setNewNotebookCustom] = useState('');
-  const [newPlatformKw, setNewPlatformKw] = useState('');
+
+  // Inventário real de Notebooks / Chromebooks (status "Em uso") do Gerenciador Central → Equipamentos
+  const [notebookInventory, setNotebookInventory] = useState<ActiveNotebookInventorySummary>(() =>
+    getActiveNotebookInventorySync(effectiveSchoolId, criteria.year)
+  );
+  const [isSyncingInventory, setIsSyncingInventory] = useState(false);
+  const lastAutoSyncedStockRef = useRef<string>('');
 
   // Formulário de Grupos de Simultaneidade (Exclusividade ou Acontecer Juntas)
   const [newGroupMode, setNewGroupMode] = useState<SimultaneityRuleMode>('exclusive');
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupSelectedDiscs, setNewGroupSelectedDiscs] = useState<string[]>([]);
-  const [newGroupCustomKeyword, setNewGroupCustomKeyword] = useState('');
   const [newGroupMax, setNewGroupMax] = useState(1);
   const [newGroupSeries, setNewGroupSeries] = useState<string[]>([]);
 
-  React.useEffect(() => {
-    setDraft(criteria);
+  // Novo critério personalizado local da unidade escolar
+  const [customTitle, setCustomTitle] = useState('');
+  const [customCategory, setCustomCategory] =
+    useState<CustomSchoolCriteriaRule['category']>('espaco_fisico');
+  const [customShift, setCustomShift] =
+    useState<NonNullable<CustomSchoolCriteriaRule['shift']>>('todos');
+  const [customDiscipline, setCustomDiscipline] = useState('');
+  const [customDescription, setCustomDescription] = useState('');
+
+  useEffect(() => {
+    setDraft({
+      ...criteria,
+      khanThirdCartWhenEduProfFree: false,
+    });
   }, [criteria]);
+
+  // Carrega automaticamente a quantidade real de Notebooks/Chromebooks ativos ("Em uso") do Gerenciador Central
+  useEffect(() => {
+    let cancelled = false;
+    const syncLocal = () => {
+      const summary = getActiveNotebookInventorySync(effectiveSchoolId, draft.year);
+      if (!cancelled) setNotebookInventory(summary);
+    };
+    syncLocal();
+
+    setIsSyncingInventory(true);
+    carregarTabletsSeguro(classes, false, draft.year)
+      .then(res => {
+        if (cancelled) return;
+        const summary = summarizeNotebookInventory(res?.data?.equipamentos || []);
+        setNotebookInventory(summary);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setIsSyncingInventory(false);
+      });
+
+    const onSyncEvent = () => syncLocal();
+    window.addEventListener('sigaescola-data-synced', onSyncEvent);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('sigaescola-data-synced', onSyncEvent);
+    };
+  }, [effectiveSchoolId, draft.year, classes]);
+
+  // Sincroniza automaticamente o limite operacional com o estoque real ativo de Notebooks/Chromebooks
+  useEffect(() => {
+    if (notebookInventory.totalActive <= 0) return;
+    const syncKey = `${effectiveSchoolId}|${draft.year}|${notebookInventory.totalActive}`;
+    if (lastAutoSyncedStockRef.current === syncKey) return;
+    lastAutoSyncedStockRef.current = syncKey;
+    setDraft(prev => {
+      if (prev.maxCartsSimultaneous === notebookInventory.totalActive) return prev;
+      // Atualiza automaticamente quando o limite salvo excede o estoque real ou ainda está no valor padrão inicial
+      if (
+        prev.maxCartsSimultaneous > notebookInventory.totalActive ||
+        prev.maxCartsSimultaneous === 2 ||
+        !prev.updatedAt
+      ) {
+        return {
+          ...prev,
+          maxCartsSimultaneous: notebookInventory.totalActive,
+          khanThirdCartWhenEduProfFree: false,
+        };
+      }
+      return prev;
+    });
+  }, [effectiveSchoolId, draft.year, notebookInventory.totalActive]);
+
+  const masterFieldsSet = useMemo(
+    () => new Set(draft.masterConfiguredFields || []),
+    [draft.masterConfiguredFields]
+  );
+
+  const renderMasterBadge = (fieldKey: string) =>
+    masterFieldsSet.has(fieldKey) ? (
+      <span
+        className="inline-flex items-center px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-200 text-[9px] font-black uppercase ml-1.5"
+        title={
+          draft.masterConfiguredBy
+            ? `Configurado pelo Master (${draft.masterConfiguredBy})`
+            : 'Configurado pelo Master Global'
+        }
+      >
+        Master
+      </span>
+    ) : null;
+
+  const handleAddLocalCustomRule = () => {
+    if (!canEdit || !customTitle.trim() || !customDescription.trim()) return;
+    const rule: CustomSchoolCriteriaRule = {
+      id: `local-rule-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title: customTitle.trim(),
+      category: customCategory,
+      shift: customShift,
+      discipline: customDiscipline.trim() || undefined,
+      description: customDescription.trim(),
+      configuredByMaster: false,
+      active: true,
+      createdAt: new Date().toISOString(),
+    };
+    setDraft(prev => ({
+      ...prev,
+      customRules: [...(prev.customRules || []), rule],
+    }));
+    setCustomTitle('');
+    setCustomDiscipline('');
+    setCustomDescription('');
+  };
+
+  const handleToggleCustomRule = (id: string) => {
+    if (!canEdit) return;
+    setDraft(prev => ({
+      ...prev,
+      customRules: (prev.customRules || []).map(r =>
+        r.id === id ? { ...r, active: !r.active } : r
+      ),
+    }));
+  };
+
+  const handleDeleteCustomRule = (id: string) => {
+    if (!canEdit) return;
+    setDraft(prev => ({
+      ...prev,
+      customRules: (prev.customRules || []).filter(r => r.id !== id),
+    }));
+  };
 
   const availableYears = useMemo(
     () =>
@@ -85,16 +223,22 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
     [workspace.criteriaByYear]
   );
 
-  // Disciplinas cadastradas na Matriz Curricular / Grade da escola
-  const catalogDisciplines = useMemo(
-    () => getAllCatalogDisciplines(workspace),
-    [workspace]
+  // Disciplinas puxadas EXCLUSIVAMENTE da Matriz Curricular do ano letivo ativo (com carga semanal real)
+  const matrixDisciplineStats = useMemo(
+    () => getMatrixDisciplinesWithWeeklyStats(workspace, draft.year),
+    [workspace, draft.year]
   );
 
-  // Anos/Séries detectados a partir das turmas cadastradas na escola
+  // Turmas estritamente do ano letivo ativo para filtro de Anos/Séries
+  const activeYearClasses = useMemo(
+    () => (classes || []).filter(c => matchesAcademicYear(c.anoLetivo, draft.year)),
+    [classes, draft.year]
+  );
+
+  // Anos/Séries detectados a partir das turmas cadastradas no ano letivo ativo
   const schoolGradeSeries = useMemo(
-    () => groupClassesByGradeSeries(classes),
-    [classes]
+    () => groupClassesByGradeSeries(activeYearClasses),
+    [activeYearClasses]
   );
 
   // Helpers para checkboxes de listas (normalização case-insensitive / sem acento)
@@ -103,32 +247,35 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
     return (list || []).some(item => normalizeText(item) === targetNorm);
   };
 
-  const toggleFixedTerm = (term: string) => {
-    if (!canEdit) return;
-    const clean = term.trim().toUpperCase();
-    const targetNorm = normalizeText(clean);
-    setDraft(prev => {
-      const current = prev.preservedFixedTerms || [];
-      const exists = current.some(t => normalizeText(t) === targetNorm);
-      return {
-        ...prev,
-        preservedFixedTerms: exists
-          ? current.filter(t => normalizeText(t) !== targetNorm)
-          : [...current, clean],
-      };
-    });
+  const getWeeklyNotebookLimitForStat = (disc: string, maxWeeklyLessons: number): number => {
+    const targetKey = normalizeDisciplineKey(disc);
+    const limits = draft.noteDisciplineWeeklyLimits || {};
+    let configured = limits[targetKey];
+    if (configured === undefined) {
+      for (const [k, v] of Object.entries(limits)) {
+        if (normalizeDisciplineKey(k) === targetKey) {
+          configured = v;
+          break;
+        }
+      }
+    }
+    if (typeof configured === 'number' && Number.isFinite(configured) && configured >= 1) {
+      return Math.min(maxWeeklyLessons, Math.max(1, Math.round(configured)));
+    }
+    return maxWeeklyLessons;
   };
 
-  const toggleNotebookDiscipline = (disc: string) => {
+  const toggleNotebookDiscipline = (disc: string, maxWeeklyLessons: number) => {
     if (!canEdit) return;
-    const clean = disc.trim().toUpperCase();
+    const clean = disc.trim();
     const targetNorm = normalizeText(clean);
+    const discKey = normalizeDisciplineKey(clean);
     setDraft(prev => {
       const currentNote = prev.noteDisciplines || [];
       const exists = currentNote.some(d => normalizeText(d) === targetNorm);
       const nextNote = exists
         ? currentNote.filter(d => normalizeText(d) !== targetNorm)
-        : [...currentNote, clean];
+        : [...currentNote, clean.toUpperCase()];
 
       // Mantém platformKeywords sincronizado com disciplinas que usam notebook
       const currentPlat = prev.platformKeywords || [];
@@ -136,64 +283,49 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
         ? currentPlat.filter(k => normalizeText(k) !== targetNorm)
         : currentPlat.some(k => normalizeText(k) === targetNorm)
         ? currentPlat
-        : [...currentPlat, clean];
+        : [...currentPlat, clean.toUpperCase()];
+
+      // Atualiza o mapa de limite semanal parcial de aulas com notebook
+      const nextLimits: Record<string, number> = { ...(prev.noteDisciplineWeeklyLimits || {}) };
+      for (const k of Object.keys(nextLimits)) {
+        if (normalizeDisciplineKey(k) === discKey) {
+          delete nextLimits[k];
+        }
+      }
+      if (!exists) {
+        nextLimits[discKey] = Math.max(1, maxWeeklyLessons);
+      }
 
       return {
         ...prev,
         noteDisciplines: nextNote,
         platformKeywords: nextPlat,
+        noteDisciplineWeeklyLimits: nextLimits,
       };
     });
   };
 
-  const togglePlatformKeyword = (kw: string) => {
-    if (!canEdit) return;
-    const clean = kw.trim().toUpperCase();
-    const targetNorm = normalizeText(clean);
-    setDraft(prev => {
-      const current = prev.platformKeywords || [];
-      const exists = current.some(k => normalizeText(k) === targetNorm);
-      return {
-        ...prev,
-        platformKeywords: exists
-          ? current.filter(k => normalizeText(k) !== targetNorm)
-          : [...current, clean],
-      };
-    });
-  };
-
-  const handleAddCustomTag = (
-    field: 'preservedFixedTerms' | 'noteDisciplines' | 'platformKeywords',
-    value: string,
-    clearFn: () => void
+  const handleChangeNotebookWeeklyLimit = (
+    disc: string,
+    nextLessons: number,
+    maxWeeklyLessons: number
   ) => {
-    const clean = value.trim().toUpperCase();
-    if (!clean) return;
-    const targetNorm = normalizeText(clean);
+    if (!canEdit) return;
+    const discKey = normalizeDisciplineKey(disc);
+    const clamped = Math.min(Math.max(1, maxWeeklyLessons), Math.max(1, Math.round(nextLessons)));
     setDraft(prev => {
-      const list = prev[field] || [];
-      if (list.some(t => normalizeText(t) === targetNorm)) return prev;
-      const updated = { ...prev, [field]: [...list, clean] };
-      if (field === 'noteDisciplines') {
-        const platList = prev.platformKeywords || [];
-        if (!platList.some(k => normalizeText(k) === targetNorm)) {
-          updated.platformKeywords = [...platList, clean];
+      const nextLimits: Record<string, number> = { ...(prev.noteDisciplineWeeklyLimits || {}) };
+      for (const k of Object.keys(nextLimits)) {
+        if (normalizeDisciplineKey(k) === discKey && k !== discKey) {
+          delete nextLimits[k];
         }
       }
-      return updated;
+      nextLimits[discKey] = clamped;
+      return {
+        ...prev,
+        noteDisciplineWeeklyLimits: nextLimits,
+      };
     });
-    clearFn();
-  };
-
-  const handleRemoveTag = (
-    field: 'preservedFixedTerms' | 'noteDisciplines' | 'platformKeywords',
-    term: string
-  ) => {
-    const targetNorm = normalizeText(term);
-    setDraft(prev => ({
-      ...prev,
-      [field]: (prev[field] || []).filter(t => normalizeText(t) !== targetNorm),
-    }));
   };
 
   const toggleNewGroupDiscipline = (disc: string) => {
@@ -215,11 +347,7 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
   };
 
   const handleAddSimultaneityGroup = () => {
-    const customKw = newGroupCustomKeyword.trim().toUpperCase();
     const disciplines = [...newGroupSelectedDiscs];
-    if (customKw && !disciplines.some(d => normalizeText(d) === normalizeText(customKw))) {
-      disciplines.push(customKw);
-    }
     if (disciplines.length === 0) return;
 
     const autoName =
@@ -231,7 +359,7 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
     const grp: ExclusiveGroupCriteria = {
       id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       name: autoName,
-      keyword: (customKw || disciplines[0]).toUpperCase(),
+      keyword: disciplines[0].toUpperCase(),
       disciplines,
       mode: newGroupMode,
       maxSimultaneous:
@@ -250,7 +378,6 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
 
     setNewGroupName('');
     setNewGroupSelectedDiscs([]);
-    setNewGroupCustomKeyword('');
     setNewGroupMax(1);
     setNewGroupSeries([]);
   };
@@ -262,54 +389,59 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
     }));
   };
 
-  // Termos fixos extras que não estão nem na lista estrutural nem no catálogo de disciplinas
-  const extraFixedTerms = useMemo(() => {
-    const baseSet = new Set([
-      ...STANDARD_STRUCTURAL_FIXED_TERMS.map(normalizeText),
-      ...catalogDisciplines.map(normalizeText),
-    ]);
-    return (draft.preservedFixedTerms || []).filter(t => !baseSet.has(normalizeText(t)));
-  }, [draft.preservedFixedTerms, catalogDisciplines]);
+  const selectedMatrixNotebookCount = useMemo(
+    () =>
+      matrixDisciplineStats.filter(stat => isTermSelected(draft.noteDisciplines, stat.discipline))
+        .length,
+    [matrixDisciplineStats, draft.noteDisciplines]
+  );
 
-  // Disciplinas extras de notebook que não estão no catálogo
-  const extraNotebookTerms = useMemo(() => {
-    const baseSet = new Set(catalogDisciplines.map(normalizeText));
-    return (draft.noteDisciplines || []).filter(t => !baseSet.has(normalizeText(t)));
-  }, [draft.noteDisciplines, catalogDisciplines]);
-
-  // Palavras-chave extras de plataforma que não estão no catálogo
-  const extraPlatformTerms = useMemo(() => {
-    const baseSet = new Set(catalogDisciplines.map(normalizeText));
-    return (draft.platformKeywords || []).filter(t => !baseSet.has(normalizeText(t)));
-  }, [draft.platformKeywords, catalogDisciplines]);
+  const handleSaveNormalizedCriteria = () => {
+    // Mantém apenas disciplinas da matriz atual em noteDisciplines quando houver matriz cadastrada,
+    // garantindo khanThirdCartWhenEduProfFree sempre desativado e teto respeitando estoque real
+    const maxCap =
+      notebookInventory.totalActive > 0
+        ? Math.min(Math.max(1, draft.maxCartsSimultaneous || 1), notebookInventory.totalActive)
+        : Math.max(1, draft.maxCartsSimultaneous || 1);
+    onSaveCriteria({
+      ...draft,
+      maxCartsSimultaneous: maxCap,
+      khanThirdCartWhenEduProfFree: false,
+    });
+  };
 
   return (
     <div className="space-y-5">
       {/* Cabeçalho e Seletor de Ano Letivo / Legislação */}
       <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 pb-4 border-b border-slate-100">
-          <div>
+          <div className="flex items-center gap-2">
             <h3 className="text-base font-black text-slate-900 flex items-center gap-2">
               <Sliders className="w-5 h-5 text-indigo-600" />
               <span>Critérios Anuais de Distribuição de Aulas ({draft.year})</span>
             </h3>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Configure as regras de distribuição conforme a realidade e legislação da escola para cada ano letivo: limites diários, carrinhos de notebooks, simultaneidade (exclusivas ou conjuntas) e horários fixos.
-            </p>
+            <InfoTooltip
+              title={`Critérios Anuais (${draft.year})`}
+              content="Configure as regras de distribuição conforme a realidade e legislação da escola para cada ano letivo: limites diários, carrinhos de notebooks, simultaneidade (exclusivas ou conjuntas) e horários fixos."
+            />
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={workspace.activeYear}
-              onChange={e => onChangeYear(Number(e.target.value))}
-              className="px-3 py-2 text-xs font-bold border border-slate-300 rounded-lg bg-slate-50 text-slate-800 cursor-pointer"
-            >
-              {availableYears.map(y => (
-                <option key={y} value={y}>
-                  Critérios {y}
-                </option>
-              ))}
-            </select>
+            {yearSelectorSlot ? (
+              yearSelectorSlot
+            ) : (
+              <select
+                value={workspace.activeYear}
+                onChange={e => onChangeYear(Number(e.target.value))}
+                className="px-3 py-2 text-xs font-bold border border-slate-300 rounded-lg bg-slate-50 text-slate-800 cursor-pointer"
+              >
+                {availableYears.map(y => (
+                  <option key={y} value={y}>
+                    Critérios {y}
+                  </option>
+                ))}
+              </select>
+            )}
 
             {canEdit && (
               <>
@@ -338,7 +470,14 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => setDraft(createDefaultAnnualCriteria(draft.year))}
+                  onClick={() =>
+                    setDraft({
+                      ...createDefaultAnnualCriteria(draft.year),
+                      maxCartsSimultaneous:
+                        notebookInventory.totalActive > 0 ? notebookInventory.totalActive : 2,
+                      khanThirdCartWhenEduProfFree: false,
+                    })
+                  }
                   className="px-3 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                   title="Restaurar critérios padrão para este ano"
                 >
@@ -348,7 +487,7 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => onSaveCriteria(draft)}
+                  onClick={handleSaveNormalizedCriteria}
                   className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-lg shadow-xs flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                 >
                   <Save className="w-4 h-4" />
@@ -390,6 +529,22 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
             />
           </div>
         </div>
+
+        {draft.masterConfiguredAt && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-950 text-xs flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="w-4 h-4 text-indigo-600 shrink-0" />
+              <span>
+                Critérios base definidos pelo <strong>Painel Master</strong>
+                {draft.masterConfiguredBy ? ` (${draft.masterConfiguredBy})` : ''}. Os itens com selo{' '}
+                <span className="px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-200 text-indigo-800 text-[10px] font-black uppercase">
+                  Master
+                </span>{' '}
+                podem ser ajustados operacionalmente pela Direção/Admin local.
+              </span>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Regras Numéricas & Grupos de Simultaneidade + Checkboxes de Disciplinas */}
@@ -403,33 +558,97 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
               <span>Limites Operacionais, Carrinhos e Logística AOE</span>
             </h4>
 
+            {/* Estoque Real Automático de Notebooks / Chromebooks (Gerenciador Central → Equipamentos) */}
+            <div
+              className={`p-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
+                notebookInventory.totalActive > 0
+                  ? 'bg-teal-50/70 border-teal-200 text-teal-950'
+                  : 'bg-amber-50/80 border-amber-200 text-amber-950'
+              }`}
+            >
+              <div className="space-y-0.5 min-w-0">
+                <div className="flex items-center gap-1.5 font-black">
+                  <Laptop className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                  <span>
+                    Inventário Real (Gerenciador Central → Equipamentos):{' '}
+                    <strong className="tabular-nums">{notebookInventory.totalActive}</strong>{' '}
+                    {notebookInventory.totalActive === 1 ? 'unidade ativa' : 'unidades ativas'} (Em uso)
+                  </span>
+                </div>
+                <p className="text-[11px] opacity-85">
+                  {notebookInventory.totalActive > 0 ? (
+                    <>
+                      {notebookInventory.byType
+                        .filter(t => t.active > 0)
+                        .map(t => `${t.tipo}: ${t.active}`)
+                        .join(' · ')}
+                      {notebookInventory.inRepairCount > 0 || notebookInventory.brokenCount > 0
+                        ? ` (${notebookInventory.inRepairCount} em reparo, ${notebookInventory.brokenCount} avariado(s))`
+                        : ''}
+                    </>
+                  ) : (
+                    'Nenhum Notebook ou Chromebook com status "Em uso" encontrado no inventário central.'
+                  )}
+                </p>
+              </div>
+              {isSyncingInventory && (
+                <RefreshCw className="w-3.5 h-3.5 text-teal-600 animate-spin shrink-0" />
+              )}
+            </div>
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
-                <label className="text-[11px] font-bold text-slate-700 block">
-                  Máx. Carrinhos de Notebooks Simultâneos
-                </label>
+                <div className="flex items-center justify-between gap-1">
+                  <label className="text-[11px] font-bold text-slate-700 block">
+                    Máx. Uso Simultâneo de Notebooks / Chromebooks
+                  </label>
+                  {canEdit &&
+                    notebookInventory.totalActive > 0 &&
+                    draft.maxCartsSimultaneous !== notebookInventory.totalActive && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft(prev => ({
+                            ...prev,
+                            maxCartsSimultaneous: notebookInventory.totalActive,
+                          }))
+                        }
+                        className="text-[10px] font-bold text-teal-700 hover:underline cursor-pointer shrink-0"
+                      >
+                        Usar {notebookInventory.totalActive}
+                      </button>
+                    )}
+                </div>
                 <p className="text-[10px] text-slate-500 mb-1.5">
-                  Quantas turmas podem usar Notebooks/Tablets na mesma aula
+                  {notebookInventory.totalActive > 0
+                    ? `Limitado automaticamente ao estoque real ativo (máx. ${notebookInventory.totalActive} Em uso)`
+                    : 'Quantas turmas podem usar Notebooks/Chromebooks na mesma aula'}
                 </p>
                 <input
                   type="number"
                   min={1}
-                  max={20}
+                  max={notebookInventory.totalActive > 0 ? notebookInventory.totalActive : 20}
                   disabled={!canEdit}
                   value={draft.maxCartsSimultaneous}
-                  onChange={e =>
+                  onChange={e => {
+                    const raw = Math.max(1, Number(e.target.value) || 1);
+                    const capped =
+                      notebookInventory.totalActive > 0
+                        ? Math.min(raw, notebookInventory.totalActive)
+                        : raw;
                     setDraft(prev => ({
                       ...prev,
-                      maxCartsSimultaneous: Math.max(1, Number(e.target.value) || 1),
-                    }))
-                  }
+                      maxCartsSimultaneous: capped,
+                    }));
+                  }}
                   className="w-full px-3 py-1.5 text-sm font-black border border-slate-300 rounded-lg bg-white tabular-nums"
                 />
               </div>
 
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
-                <label className="text-[11px] font-bold text-slate-700 block">
-                  Máx. Aulas da Mesma Disciplina/Dia
+                <label className="text-[11px] font-bold text-slate-700 flex items-center flex-wrap">
+                  <span>Máx. Aulas da Mesma Disciplina/Dia</span>
+                  {renderMasterBadge('maxSameSubjectPerDay')}
                 </label>
                 <p className="text-[10px] text-slate-500 mb-1.5">
                   Limite diário por turma na grade curricular (padrão: 2)
@@ -451,8 +670,33 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
               </div>
 
               <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
-                <label className="text-[11px] font-bold text-slate-700 block">
-                  Limite Padrão de Aulas/Dia por Professor
+                <label className="text-[11px] font-bold text-slate-700 flex items-center flex-wrap">
+                  <span>Máx. Aulas Seguidas (Mesma Disc.)</span>
+                  {renderMasterBadge('maxConsecutiveSameSubject')}
+                </label>
+                <p className="text-[10px] text-slate-500 mb-1.5">
+                  Limite de aulas consecutivas da mesma disciplina (padrão: 2)
+                </p>
+                <input
+                  type="number"
+                  min={1}
+                  max={6}
+                  disabled={!canEdit}
+                  value={draft.maxConsecutiveSameSubject ?? 2}
+                  onChange={e =>
+                    setDraft(prev => ({
+                      ...prev,
+                      maxConsecutiveSameSubject: Math.max(1, Number(e.target.value) || 2),
+                    }))
+                  }
+                  className="w-full px-3 py-1.5 text-sm font-black border border-slate-300 rounded-lg bg-white tabular-nums"
+                />
+              </div>
+
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+                <label className="text-[11px] font-bold text-slate-700 flex items-center flex-wrap">
+                  <span>Limite Padrão de Aulas/Dia por Professor</span>
+                  {renderMasterBadge('defaultTeacherDailyLimit')}
                 </label>
                 <p className="text-[10px] text-slate-500 mb-1.5">
                   Teto diário docente padrão na escola (padrão: 7)
@@ -473,7 +717,7 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
                 />
               </div>
 
-              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+              <div className="p-3 bg-slate-50 rounded-xl border border-slate-200 sm:col-span-2">
                 <label className="text-[11px] font-bold text-slate-700 flex items-center gap-1">
                   <Users className="w-3.5 h-3.5 text-indigo-600" />
                   <span>Agentes AOE no Corredor</span>
@@ -493,7 +737,7 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
                       availableAoeAgents: Math.max(1, Number(e.target.value) || 2),
                     }))
                   }
-                  className="w-full px-3 py-1.5 text-sm font-black border border-slate-300 rounded-lg bg-white tabular-nums"
+                  className="w-full sm:w-40 px-3 py-1.5 text-sm font-black border border-slate-300 rounded-lg bg-white tabular-nums"
                 />
               </div>
             </div>
@@ -514,8 +758,9 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
                   className="mt-0.5 rounded text-indigo-600"
                 />
                 <div className="text-xs">
-                  <strong className="text-indigo-950 block">
-                    Priorizar Aulas Geminadas (Uso de Notebooks / Equipamentos)
+                  <strong className="text-indigo-950 flex items-center flex-wrap">
+                    <span>Priorizar Aulas Geminadas (Uso de Notebooks / Equipamentos)</span>
+                    {renderMasterBadge('preferDoubleLessonsNote')}
                   </strong>
                   <span className="text-[11px] text-indigo-800">
                     Aloca 2 aulas consecutivas no mesmo dia para disciplinas marcadas com uso de notebooks/carrinhos sempre que possível.
@@ -537,8 +782,9 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
                   className="mt-0.5 rounded text-emerald-600"
                 />
                 <div className="text-xs">
-                  <strong className="text-emerald-950 block">
-                    Priorizar Aulas Geminadas (Grupos de Simultaneidade)
+                  <strong className="text-emerald-950 flex items-center flex-wrap">
+                    <span>Priorizar Aulas Geminadas (Grupos de Simultaneidade)</span>
+                    {renderMasterBadge('preferDoubleLessonsEma')}
                   </strong>
                   <span className="text-[11px] text-emerald-800">
                     Aloca blocos geminados para disciplinas cadastradas nos grupos de simultaneidade exclusiva ou conjunta.
@@ -560,8 +806,9 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
                   className="mt-0.5 rounded text-amber-600"
                 />
                 <div className="text-xs">
-                  <strong className="text-amber-950 block">
-                    Trava de Continuidade (Pré-Multiplica / ATPCA)
+                  <strong className="text-amber-950 flex items-center flex-wrap">
+                    <span>Trava de Continuidade (Pré-Multiplica / ATPCA)</span>
+                    {renderMasterBadge('enablePreBlockContinuityLock')}
                   </strong>
                   <span className="text-[11px] text-amber-800">
                     Evita alocar 1 aula isolada imediatamente antes de um horário de Multiplica ou ATPCA do professor.
@@ -569,52 +816,30 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
                 </div>
               </label>
 
-              <label className="flex items-start gap-2.5 p-2.5 rounded-xl bg-teal-50/60 border border-teal-200 cursor-pointer">
-                <input
-                  type="checkbox"
-                  disabled={!canEdit}
-                  checked={draft.khanThirdCartWhenEduProfFree}
-                  onChange={e =>
-                    setDraft(prev => ({
-                      ...prev,
-                      khanThirdCartWhenEduProfFree: e.target.checked,
-                    }))
-                  }
-                  className="mt-0.5 rounded text-teal-600"
-                />
-                <div className="text-xs">
-                  <strong className="text-teal-950 block">
-                    Permitir +1 Carrinho Extra quando houver disponibilidade
-                  </strong>
-                  <span className="text-[11px] text-teal-800">
-                    Autoriza flexibilizar +1 carrinho simultâneo em horários com folga de equipamentos na escola.
-                  </span>
-                </div>
-              </label>
             </div>
           </div>
 
-          {/* Card 2: Disciplinas que usam Notebook (Checkboxes da Grade Curricular) */}
+          {/* Card 2: Disciplinas que usam Notebook (exclusivamente da Matriz Curricular do ano ativo, com seletor parcial de aulas) */}
           <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
             <div className="flex items-start justify-between gap-2">
               <div>
                 <h4 className="text-sm font-black text-slate-900 flex items-center gap-2">
                   <Laptop className="w-4 h-4 text-teal-600" />
-                  <span>Disciplinas que usam Notebook / Carrinhos</span>
+                  <span>Disciplinas que usam Notebooks / Chromebooks</span>
                 </h4>
                 <p className="text-[11px] text-slate-500 mt-0.5">
-                  Marque abaixo as disciplinas cadastradas na Matriz Curricular que consomem carrinhos de notebooks/tablets na distribuição e ativam trava automática no Agendamento de Equipamentos.
+                  Selecione exclusivamente disciplinas da Matriz Curricular ({draft.year}) e defina quantas aulas semanais exigem Notebook/Chromebook.
                 </p>
               </div>
               <span className="text-[11px] font-black text-teal-700 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded-md tabular-nums shrink-0">
-                {(draft.noteDisciplines || []).length} marcada(s)
+                {selectedMatrixNotebookCount} marcada(s)
               </span>
             </div>
 
-            {catalogDisciplines.length === 0 ? (
+            {matrixDisciplineStats.length === 0 ? (
               <div className="p-4 rounded-xl border border-dashed border-slate-300 bg-slate-50 text-center space-y-2">
                 <p className="text-xs text-slate-600 font-medium">
-                  Nenhuma disciplina cadastrada ainda na Matriz Curricular.
+                  Nenhuma disciplina cadastrada na Matriz Curricular de {draft.year}.
                 </p>
                 {onOpenMatrixTab && (
                   <button
@@ -623,162 +848,83 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
                     className="px-3 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <BookOpen className="w-3.5 h-3.5" />
-                    <span>Ir para Matriz Curricular</span>
+                    <span>Ir para 1. Matriz</span>
                   </button>
                 )}
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
-                {catalogDisciplines.map(disc => {
-                  const checked = isTermSelected(draft.noteDisciplines, disc);
+              <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+                {matrixDisciplineStats.map(stat => {
+                  const checked = isTermSelected(draft.noteDisciplines, stat.discipline);
+                  const chosenWeeklyLimit = getWeeklyNotebookLimitForStat(
+                    stat.discipline,
+                    stat.maxWeeklyLessons
+                  );
+                  const lessonRange = Array.from(
+                    { length: Math.max(1, stat.maxWeeklyLessons) },
+                    (_, idx) => idx + 1
+                  );
+
                   return (
-                    <label
-                      key={disc}
-                      className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-semibold transition-colors ${
+                    <div
+                      key={stat.normalizedKey}
+                      className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs transition-colors ${
                         checked
                           ? 'bg-teal-50 border-teal-300 text-teal-950'
                           : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
-                      } ${canEdit ? 'cursor-pointer' : 'opacity-75'}`}
+                      }`}
                     >
-                      <input
-                        type="checkbox"
-                        disabled={!canEdit}
-                        checked={checked}
-                        onChange={() => toggleNotebookDiscipline(disc)}
-                        className="rounded text-teal-600"
-                      />
-                      <span className="truncate">{disc}</span>
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-
-            {extraNotebookTerms.length > 0 && (
-              <div className="space-y-1.5 pt-2 border-t border-slate-100">
-                <span className="text-[10px] font-bold uppercase text-slate-500 block">
-                  Outros termos configurados:
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {extraNotebookTerms.map(term => (
-                    <span
-                      key={term}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-50 border border-teal-200 text-teal-900 text-[11px] font-bold"
-                    >
-                      <span>{term}</span>
-                      {canEdit && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveTag('noteDisciplines', term)}
-                          className="text-teal-500 hover:text-rose-600 cursor-pointer"
-                        >
-                          ×
-                        </button>
-                      )}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {canEdit && (
-              <div className="flex gap-2 pt-1">
-                <input
-                  type="text"
-                  value={newNotebookCustom}
-                  onChange={e => setNewNotebookCustom(e.target.value)}
-                  placeholder="Adicionar disciplina/termo extra de notebook..."
-                  className="flex-1 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleAddCustomTag('noteDisciplines', newNotebookCustom, () =>
-                      setNewNotebookCustom('')
-                    )
-                  }
-                  className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white text-xs font-bold rounded-lg cursor-pointer whitespace-nowrap"
-                >
-                  Adicionar
-                </button>
-              </div>
-            )}
-
-            {/* Trava de Plataformas Digitais (Equipamentos) */}
-            <div className="pt-3 border-t border-slate-100 space-y-2">
-              <h5 className="text-[11px] font-black text-sky-900 uppercase tracking-wider">
-                Disciplinas / Termos com Trava de Plataforma (Agendamento de Equipamentos)
-              </h5>
-              {catalogDisciplines.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {catalogDisciplines.map(disc => {
-                    const checked = isTermSelected(draft.platformKeywords, disc);
-                    return (
                       <label
-                        key={`plat-${disc}`}
-                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-colors ${
-                          checked
-                            ? 'bg-sky-50 border-sky-300 text-sky-900'
-                            : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
-                        } ${canEdit ? 'cursor-pointer' : 'opacity-75'}`}
+                        className={`flex items-center gap-2 min-w-0 flex-1 font-semibold ${
+                          canEdit ? 'cursor-pointer' : 'opacity-75'
+                        }`}
                       >
                         <input
                           type="checkbox"
                           disabled={!canEdit}
                           checked={checked}
-                          onChange={() => togglePlatformKeyword(disc)}
-                          className="rounded text-sky-600"
+                          onChange={() =>
+                            toggleNotebookDiscipline(stat.discipline, stat.maxWeeklyLessons)
+                          }
+                          className="rounded text-teal-600 shrink-0"
                         />
-                        <span>{disc}</span>
+                        <span className="truncate">{stat.discipline}</span>
+                        <span className="text-[10px] font-bold text-slate-400 tabular-nums shrink-0">
+                          ({stat.maxWeeklyLessons} aula{stat.maxWeeklyLessons > 1 ? 's' : ''}/sem)
+                        </span>
                       </label>
-                    );
-                  })}
-                </div>
-              )}
-              {extraPlatformTerms.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {extraPlatformTerms.map(k => (
-                    <span
-                      key={k}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-50 border border-sky-200 text-sky-900 text-[11px] font-bold"
-                    >
-                      <span>{k}</span>
-                      {canEdit && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveTag('platformKeywords', k)}
-                          className="text-sky-500 hover:text-rose-600 cursor-pointer"
-                        >
-                          ×
-                        </button>
+
+                      {checked && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-[10px] font-bold text-teal-800 whitespace-nowrap">
+                            Com notebook:
+                          </span>
+                          <select
+                            disabled={!canEdit}
+                            value={chosenWeeklyLimit}
+                            onChange={e =>
+                              handleChangeNotebookWeeklyLimit(
+                                stat.discipline,
+                                Number(e.target.value),
+                                stat.maxWeeklyLessons
+                              )
+                            }
+                            aria-label={`Aulas com notebook para ${stat.discipline}`}
+                            className="px-2 py-1 rounded-lg border border-teal-300 bg-white text-teal-950 text-[11px] font-black tabular-nums cursor-pointer"
+                          >
+                            {lessonRange.map(n => (
+                              <option key={n} value={n}>
+                                {n} de {stat.maxWeeklyLessons} aula{n > 1 ? 's' : ''}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
                       )}
-                    </span>
-                  ))}
-                </div>
-              )}
-              {canEdit && (
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={newPlatformKw}
-                    onChange={e => setNewPlatformKw(e.target.value)}
-                    placeholder="Outro termo de plataforma (ex: LEIA SP, ALURA...)"
-                    className="flex-1 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg uppercase"
-                  />
-                  <button
-                    type="button"
-                    onClick={() =>
-                      handleAddCustomTag('platformKeywords', newPlatformKw, () =>
-                        setNewPlatformKw('')
-                      )
-                    }
-                    className="px-3 py-1.5 bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold rounded-lg cursor-pointer whitespace-nowrap"
-                  >
-                    Adicionar
-                  </button>
-                </div>
-              )}
-            </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
 
@@ -941,20 +1087,20 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
                   )}
                 </div>
 
-                {/* Seleção de Disciplinas da Matriz Curricular */}
+                {/* Seleção de Disciplinas exclusivamente da Matriz Curricular do ano ativo */}
                 <div className="space-y-1.5">
                   <label className="text-[10px] font-bold uppercase text-slate-600 block">
-                    Selecione as Disciplinas da Matriz Curricular:
+                    Selecione as Disciplinas da Matriz Curricular ({draft.year}):
                   </label>
-                  {catalogDisciplines.length > 0 ? (
-                    <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto p-2 rounded-lg bg-white border border-slate-200">
-                      {catalogDisciplines.map(disc => {
+                  {matrixDisciplineStats.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5 max-h-40 overflow-y-auto p-2 rounded-lg bg-white border border-slate-200">
+                      {matrixDisciplineStats.map(stat => {
                         const checked = newGroupSelectedDiscs.some(
-                          d => normalizeText(d) === normalizeText(disc)
+                          d => normalizeText(d) === normalizeText(stat.discipline)
                         );
                         return (
                           <label
-                            key={`grp-disc-${disc}`}
+                            key={`grp-disc-${stat.normalizedKey}`}
                             className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-semibold cursor-pointer ${
                               checked
                                 ? newGroupMode === 'together'
@@ -966,27 +1112,31 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
                             <input
                               type="checkbox"
                               checked={checked}
-                              onChange={() => toggleNewGroupDiscipline(disc)}
+                              onChange={() => toggleNewGroupDiscipline(stat.discipline)}
                               className="rounded"
                             />
-                            <span>{disc}</span>
+                            <span>{stat.discipline}</span>
                           </label>
                         );
                       })}
                     </div>
                   ) : (
-                    <p className="text-[11px] text-slate-500 italic">
-                      Cadastre disciplinas na Matriz Curricular ou informe uma palavra-chave abaixo.
-                    </p>
+                    <div className="p-3 rounded-lg border border-dashed border-slate-300 bg-white text-center space-y-1.5">
+                      <p className="text-[11px] text-slate-500">
+                        Nenhuma disciplina cadastrada na Matriz Curricular de {draft.year}.
+                      </p>
+                      {onOpenMatrixTab && (
+                        <button
+                          type="button"
+                          onClick={onOpenMatrixTab}
+                          className="px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-900 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <BookOpen className="w-3 h-3" />
+                          <span>Ir para 1. Matriz</span>
+                        </button>
+                      )}
+                    </div>
                   )}
-
-                  <input
-                    type="text"
-                    placeholder="Ou digite uma palavra-chave / disciplina adicional (opcional)"
-                    value={newGroupCustomKeyword}
-                    onChange={e => setNewGroupCustomKeyword(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
-                  />
                 </div>
 
                 {/* Opcional para "Acontecer Juntas": filtrar Anos/Séries específicos */}
@@ -1027,9 +1177,7 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
 
                 <button
                   type="button"
-                  disabled={
-                    newGroupSelectedDiscs.length === 0 && !newGroupCustomKeyword.trim()
-                  }
+                  disabled={newGroupSelectedDiscs.length === 0}
                   onClick={handleAddSimultaneityGroup}
                   className={`w-full py-2 px-3 rounded-xl text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                     newGroupMode === 'together'
@@ -1047,155 +1195,162 @@ export const TimetableCriteriaTab: React.FC<TimetableCriteriaTabProps> = ({
               </div>
             )}
           </div>
+        </div>
+      </div>
 
-          {/* Card 4: Termos Fixos Preservados (Checkboxes das Disciplinas da Grade + Horários Estruturais) */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h4 className="text-sm font-black text-slate-900 flex items-center gap-2">
-                  <ShieldCheck className="w-4 h-4 text-slate-700" />
-                  <span>Termos Fixos Preservados</span>
-                </h4>
-                <p className="text-[11px] text-slate-500 mt-0.5">
-                  Marque os horários fixos e as disciplinas da grade curricular que nunca devem ser apagados na limpeza seletiva da grade.
-                </p>
-              </div>
-              <span className="text-[11px] font-black text-slate-700 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md tabular-nums shrink-0">
-                {(draft.preservedFixedTerms || []).length} marcado(s)
-              </span>
-            </div>
+      {/* Seção: Critérios Personalizados da Unidade Escolar (Master + Ajustes Locais) */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h4 className="text-sm font-black text-slate-900 flex items-center gap-2">
+              <Sparkles className="w-4 h-4 text-indigo-600" />
+              <span>Critérios Personalizados da Unidade Escolar</span>
+              {renderMasterBadge('customRules')}
+            </h4>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Regras específicas da escola (espaço físico, quadra, laboratório por turno ou componente curricular). Regras com selo Master foram definidas pelo Painel Master.
+            </p>
+          </div>
+          <span className="text-[11px] font-black text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-0.5 rounded-md tabular-nums">
+            {(draft.customRules || []).filter(r => r.active).length} ativa(s)
+          </span>
+        </div>
 
-            {/* Horários Estruturais Fixos */}
-            <div className="space-y-1.5">
-              <span className="text-[10px] font-bold uppercase text-slate-500 block">
-                Horários Estruturais da Escola:
-              </span>
-              <div className="flex flex-wrap gap-1.5">
-                {STANDARD_STRUCTURAL_FIXED_TERMS.map(term => {
-                  const checked = isTermSelected(draft.preservedFixedTerms, term);
-                  return (
-                    <label
-                      key={term}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-bold transition-colors ${
-                        checked
-                          ? 'bg-slate-800 border-slate-900 text-white'
-                          : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
-                      } ${canEdit ? 'cursor-pointer' : 'opacity-75'}`}
-                    >
-                      <input
-                        type="checkbox"
-                        disabled={!canEdit}
-                        checked={checked}
-                        onChange={() => toggleFixedTerm(term)}
-                        className="rounded"
-                      />
-                      <span>{term}</span>
-                    </label>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Disciplinas Cadastradas na Matriz Curricular */}
-            <div className="space-y-1.5 pt-2 border-t border-slate-100">
-              <span className="text-[10px] font-bold uppercase text-slate-500 block">
-                Disciplinas da Grade Curricular:
-              </span>
-              {catalogDisciplines.length === 0 ? (
-                <div className="p-3.5 rounded-xl border border-dashed border-slate-300 bg-slate-50 text-center space-y-2">
-                  <p className="text-xs text-slate-600">
-                    Cadastre disciplinas na Matriz Curricular para selecioná-las como fixas aqui.
-                  </p>
-                  {onOpenMatrixTab && (
+        {(draft.customRules || []).length === 0 ? (
+          <div className="p-4 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-xs text-slate-500 text-center">
+            Nenhum critério personalizado cadastrado para esta unidade escolar.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            {(draft.customRules || []).map(rule => (
+              <div
+                key={rule.id}
+                className={`p-3.5 rounded-xl border text-xs flex items-start justify-between gap-3 ${
+                  rule.active
+                    ? rule.configuredByMaster
+                      ? 'bg-indigo-50/40 border-indigo-200'
+                      : 'bg-slate-50 border-slate-200'
+                    : 'bg-slate-50 border-slate-200 opacity-60'
+                }`}
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-black text-slate-900">{rule.title}</span>
+                    {rule.configuredByMaster && (
+                      <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-200 text-[9px] font-black uppercase">
+                        Definido pelo Master
+                      </span>
+                    )}
+                    {rule.shift && rule.shift !== 'todos' && (
+                      <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200 text-[10px] font-bold uppercase">
+                        {rule.shift}
+                      </span>
+                    )}
+                    {rule.discipline && (
+                      <span className="px-1.5 py-0.5 rounded bg-teal-50 text-teal-800 border border-teal-200 text-[10px] font-bold">
+                        {rule.discipline}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-slate-600">{rule.description}</p>
+                </div>
+                {canEdit && (
+                  <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
-                      onClick={onOpenMatrixTab}
-                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                      onClick={() => handleToggleCustomRule(rule.id)}
+                      className={`px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer border ${
+                        rule.active
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-white border-slate-200 text-slate-500'
+                      }`}
                     >
-                      <BookOpen className="w-3.5 h-3.5" />
-                      <span>Abrir Matriz Curricular</span>
+                      {rule.active ? 'Ativa' : 'Inativa'}
                     </button>
-                  )}
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
-                  {catalogDisciplines.map(disc => {
-                    const checked = isTermSelected(draft.preservedFixedTerms, disc);
-                    return (
-                      <label
-                        key={`fixed-${disc}`}
-                        className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-semibold transition-colors ${
-                          checked
-                            ? 'bg-slate-100 border-slate-400 text-slate-950'
-                            : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
-                        } ${canEdit ? 'cursor-pointer' : 'opacity-75'}`}
+                    {!rule.configuredByMaster && (
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteCustomRule(rule.id)}
+                        className="p-1 rounded-lg text-slate-400 hover:text-rose-600 cursor-pointer"
+                        title="Remover regra local"
                       >
-                        <input
-                          type="checkbox"
-                          disabled={!canEdit}
-                          checked={checked}
-                          onChange={() => toggleFixedTerm(disc)}
-                          className="rounded text-slate-800"
-                        />
-                        <span className="truncate">{disc}</span>
-                      </label>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-
-            {extraFixedTerms.length > 0 && (
-              <div className="space-y-1.5 pt-2 border-t border-slate-100">
-                <span className="text-[10px] font-bold uppercase text-slate-500 block">
-                  Outros termos fixos personalizados:
-                </span>
-                <div className="flex flex-wrap gap-1.5">
-                  {extraFixedTerms.map(term => (
-                    <span
-                      key={term}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 border border-slate-300 text-slate-800 text-[11px] font-bold"
-                    >
-                      <span>{term}</span>
-                      {canEdit && (
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveTag('preservedFixedTerms', term)}
-                          className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                        >
-                          ×
-                        </button>
-                      )}
-                    </span>
-                  ))}
-                </div>
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
-            )}
-
-            {canEdit && (
-              <div className="flex gap-2 pt-1">
-                <input
-                  type="text"
-                  value={newFixedTerm}
-                  onChange={e => setNewFixedTerm(e.target.value)}
-                  placeholder="Adicionar outro termo fixo (ex: NIVELAMENTO)..."
-                  className="flex-1 px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg uppercase"
-                />
-                <button
-                  type="button"
-                  onClick={() =>
-                    handleAddCustomTag('preservedFixedTerms', newFixedTerm, () =>
-                      setNewFixedTerm('')
-                    )
-                  }
-                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold rounded-lg cursor-pointer whitespace-nowrap"
-                >
-                  Adicionar
-                </button>
-              </div>
-            )}
+            ))}
           </div>
-        </div>
+        )}
+
+        {canEdit && (
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5 text-xs">
+            <span className="text-[10px] font-black uppercase text-slate-600 block">
+              Adicionar Critério Operacional Local
+            </span>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <input
+                type="text"
+                value={customTitle}
+                onChange={e => setCustomTitle(e.target.value)}
+                placeholder="Título (ex: Laboratório de Ciências)"
+                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white font-semibold"
+              />
+              <select
+                value={customCategory}
+                onChange={e =>
+                  setCustomCategory(e.target.value as CustomSchoolCriteriaRule['category'])
+                }
+                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white font-semibold"
+              >
+                <option value="espaco_fisico">Espaço Físico (Quadra / Lab.)</option>
+                <option value="componente_curricular">Componente Curricular</option>
+                <option value="turno">Restrição por Turno</option>
+                <option value="pedagogico">Regra Pedagógica</option>
+                <option value="outro">Outro</option>
+              </select>
+              <select
+                value={customShift}
+                onChange={e =>
+                  setCustomShift(e.target.value as NonNullable<CustomSchoolCriteriaRule['shift']>)
+                }
+                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white font-semibold"
+              >
+                <option value="todos">Todos os Turnos</option>
+                <option value="manha">Manhã</option>
+                <option value="tarde">Tarde</option>
+                <option value="integral">Integral (PEI)</option>
+                <option value="noite">Noturno</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              <input
+                type="text"
+                value={customDiscipline}
+                onChange={e => setCustomDiscipline(e.target.value)}
+                placeholder="Componente (opcional)"
+                className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white"
+              />
+              <input
+                type="text"
+                value={customDescription}
+                onChange={e => setCustomDescription(e.target.value)}
+                placeholder="Descrição da regra operacional..."
+                className="sm:col-span-2 px-3 py-1.5 rounded-lg border border-slate-200 bg-white"
+              />
+            </div>
+            <button
+              type="button"
+              disabled={!customTitle.trim() || !customDescription.trim()}
+              onClick={handleAddLocalCustomRule}
+              className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Adicionar Critério Local</span>
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

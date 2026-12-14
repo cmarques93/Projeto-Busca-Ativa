@@ -186,8 +186,8 @@ export const NewAlertModal: React.FC<NewAlertModalProps> = ({
                       : 'bg-slate-50 text-slate-700 border-slate-300'
                   }`}
                 >
-                  <Smartphone className="w-3.5 h-3.5" />
-                  <span>WhatsApp</span>
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>Mensagem Direta</span>
                 </button>
 
                 <button
@@ -261,10 +261,10 @@ export const NewAlertModal: React.FC<NewAlertModalProps> = ({
                       target="_blank"
                       rel="noopener noreferrer"
                       className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg flex items-center gap-1.5 cursor-pointer shadow-xs transition-colors"
-                      title={`Abrir conversa no WhatsApp (${p.formatted})`}
+                      title={`Abrir mensagem direta (${p.formatted})`}
                     >
-                      <Smartphone className="w-3.5 h-3.5" />
-                      <span>WhatsApp {phones.length > 1 ? `(Nº ${idx + 1})` : ''}</span>
+                      <MessageSquare className="w-3.5 h-3.5" />
+                      <span>Enviar Mensagem {phones.length > 1 ? `(Nº ${idx + 1})` : ''}</span>
                     </a>
                   ))}
                 </div>

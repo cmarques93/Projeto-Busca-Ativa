@@ -35,7 +35,7 @@ export const AutomatedAlertTriggerModal: React.FC<AutomatedAlertTriggerModalProp
                 </h3>
                 <InfoTooltip
                   title="Mecanismo de Proteção Busca Ativa"
-                  content="O sistema detectou infrequência crítica e emitiu notificações automáticas aos responsáveis legais via WhatsApp para assegurar resposta rápida e prevenir o abandono escolar."
+                  content="O sistema detectou infrequência crítica e preparou comunicados automáticos aos responsáveis legais para assegurar resposta rápida e prevenir o abandono escolar."
                 />
               </div>
               <p className="text-xs text-amber-100 font-medium mt-0.5">
@@ -79,7 +79,7 @@ export const AutomatedAlertTriggerModal: React.FC<AutomatedAlertTriggerModalProp
                       <span>Destinatário: <strong>{alt.guardianName}</strong></span>
                       <span>•</span>
                       <div className="flex flex-wrap items-center gap-1">
-                        <span className="text-slate-500 font-medium">WhatsApp:</span>
+                        <span className="text-slate-500 font-medium">Contato:</span>
                         {phones.map((p, idx) => (
                           <span
                             key={idx}
@@ -92,7 +92,7 @@ export const AutomatedAlertTriggerModal: React.FC<AutomatedAlertTriggerModalProp
                       </div>
                       <span>•</span>
                       <span className="text-emerald-700 font-semibold flex items-center gap-1">
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Disparo Realizado
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Comunicado Registrado
                       </span>
                       <div className="flex items-center gap-1 ml-auto">
                         {phones.map((p, idx) => (
@@ -102,10 +102,10 @@ export const AutomatedAlertTriggerModal: React.FC<AutomatedAlertTriggerModalProp
                             target="_blank"
                             rel="noopener noreferrer"
                             className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 hover:text-emerald-800 bg-emerald-50 px-2 py-1 rounded border border-emerald-200"
-                            title={`Abrir no WhatsApp (${p.formatted})`}
+                            title={`Enviar mensagem direta (${p.formatted})`}
                           >
-                            <Smartphone className="w-3 h-3" />
-                            <span>WhatsApp {phones.length > 1 ? `#${idx + 1}` : ''}</span>
+                            <Send className="w-3 h-3" />
+                            <span>Enviar Mensagem {phones.length > 1 ? `#${idx + 1}` : ''}</span>
                           </a>
                         ))}
                       </div>

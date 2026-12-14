@@ -1,4 +1,5 @@
-import { GateRecord, Student, TeacherScheduleSlot } from '../types';
+import { GateRecord, SchoolClass, Student, TeacherScheduleSlot } from '../types';
+import { normalizeNameForMatch as sharedNormalizeNameForMatch } from './sharedCurriculumUtils';
 
 export interface SchoolPeriod {
   id: string;
@@ -29,12 +30,36 @@ export function timeToMinutes(hhmm: string): number {
   return h * 60 + m;
 }
 
+const CENTRAL_PERIODS_CACHE_KEY = 'SIGAESCOLA_CENTRAL_PERIODS_CACHE';
+
 /**
- * Carrega a grade de horários configurada para a escola (de CACHE_OCORRENCIAS_APP) ou usa a grade padrão.
+ * Atualiza o cache local centralizado de horários de aulas/intervalos da unidade ativa
+ * para consumo imediato em Ocorrências, Portaria, Equipamentos e Frequência.
+ */
+export function syncCentralSchoolPeriodsCache(periods: SchoolPeriod[]): void {
+  try {
+    if (typeof window !== 'undefined' && Array.isArray(periods) && periods.length > 0) {
+      localStorage.setItem(CENTRAL_PERIODS_CACHE_KEY, JSON.stringify(periods));
+    }
+  } catch {
+    // Ignora falha de quota em navegadores restritos
+  }
+}
+
+/**
+ * Carrega a grade de horários configurada para a escola (priorizando o Gerenciador Central -> Horários & PEI,
+ * com fallback para CACHE_OCORRENCIAS_APP e grade padrão).
  */
 export function getSchoolSchedulePeriods(): SchoolPeriod[] {
   try {
     if (typeof window !== 'undefined') {
+      const centralRaw = localStorage.getItem(CENTRAL_PERIODS_CACHE_KEY);
+      if (centralRaw) {
+        const parsedCentral = JSON.parse(centralRaw);
+        if (Array.isArray(parsedCentral) && parsedCentral.length > 0) {
+          return parsedCentral;
+        }
+      }
       const raw = localStorage.getItem('CACHE_OCORRENCIAS_APP');
       if (raw) {
         const parsed = JSON.parse(raw);
@@ -98,13 +123,7 @@ export function formatPeriodLabel(period: SchoolPeriod | null | undefined): stri
 }
 
 export function normalizeNameForMatch(value?: string): string {
-  return (value || '')
-    .toLowerCase()
-    .trim()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/\bprof[aª]?\.?\s*/g, '')
-    .replace(/\s+/g, ' ');
+  return sharedNormalizeNameForMatch(value, { stripTeacherTitle: true });
 }
 
 export function isStudentTutorMatch(student: Pick<Student, 'tutor'>, teacherName: string): boolean {
@@ -132,9 +151,68 @@ export function getDayOfWeekFromDateStr(dateStr: string): number {
   return d.getDay(); // 0 = Dom, 1 = Seg ... 6 = Sáb
 }
 
+export function isSameTeacherName(a?: string, b?: string): boolean {
+  const na = normalizeNameForMatch(a);
+  const nb = normalizeNameForMatch(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  if (na.includes(nb) || nb.includes(na)) return true;
+
+  const aParts = na.split(' ').filter(Boolean);
+  const bParts = nb.split(' ').filter(Boolean);
+  if (aParts.length >= 2 && bParts.length >= 2) {
+    return aParts[0] === bParts[0] && aParts[aParts.length - 1] === bParts[bParts.length - 1];
+  }
+  return false;
+}
+
+function normalizeClassKey(value?: string): string {
+  return (value || '')
+    .toLowerCase()
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[ºª°]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function doesSlotMatchClass(
+  slot: Pick<TeacherScheduleSlot, 'classId' | 'className'>,
+  targetClassId?: string,
+  targetClassName?: string
+): boolean {
+  const sId = normalizeClassKey(slot.classId);
+  const sName = normalizeClassKey(slot.className);
+  const tId = normalizeClassKey(targetClassId);
+  const tName = normalizeClassKey(targetClassName);
+
+  if (tId && (sId === tId || sName === tId)) return true;
+  if (tName && (sName === tName || sId === tName)) return true;
+  return false;
+}
+
+/**
+ * Verifica se o professor leciona em uma turma específica (considerando toda a grade semanal).
+ */
+export function isTeacherAssignedToClass(params: {
+  cls: Pick<SchoolClass, 'id' | 'name'>;
+  teacherName: string;
+  teacherSchedules: TeacherScheduleSlot[];
+}): boolean {
+  const { cls, teacherName, teacherSchedules } = params;
+  if (!normalizeNameForMatch(teacherName)) return false;
+
+  return teacherSchedules.some(
+    slot =>
+      isSameTeacherName(slot.teacherName, teacherName) &&
+      doesSlotMatchClass(slot, cls.id, cls.name)
+  );
+}
+
 export interface AbsenceTeacherMatchResult {
   allowed: boolean;
   isTutorado: boolean;
+  teachesClass: boolean;
   hasScheduledClassAbsence: boolean;
   matchedSlots: TeacherScheduleSlot[];
   matchReasonLabel: string;
@@ -142,8 +220,9 @@ export interface AbsenceTeacherMatchResult {
 
 /**
  * Avalia se uma ausência/justificativa deve ser exibida para um professor específico:
- * Regra: Somente aparece para o professor que teve a ausência do estudante na sua aula
- * (de acordo com a sincronia da grade horária) E/OU para seus tutorados.
+ * - Quando `includeTaughtClassesAnyDay` é verdadeiro: libera para estudantes de qualquer turma em que o
+ *   professor leciona (em qualquer dia da grade ou como docente vinculado) E/OU seus tutorados.
+ * - Caso contrário: restringe às aulas do professor no dia exato da ausência E/OU seus tutorados.
  */
 export function evaluateTeacherAbsenceVisibility(params: {
   student: Pick<Student, 'id' | 'tutor' | 'classId' | 'className'>;
@@ -152,6 +231,8 @@ export function evaluateTeacherAbsenceVisibility(params: {
   teacherSchedules: TeacherScheduleSlot[];
   gateRecordsForDate: GateRecord[];
   schoolPeriods?: SchoolPeriod[];
+  classes?: SchoolClass[];
+  includeTaughtClassesAnyDay?: boolean;
 }): AbsenceTeacherMatchResult {
   const {
     student,
@@ -160,33 +241,34 @@ export function evaluateTeacherAbsenceVisibility(params: {
     teacherSchedules,
     gateRecordsForDate,
     schoolPeriods = getSchoolSchedulePeriods(),
+    classes = [],
+    includeTaughtClassesAnyDay = false,
   } = params;
 
   const isTutorado = isStudentTutorMatch(student, teacherName);
-  const teacherNorm = normalizeNameForMatch(teacherName);
   const dayOfWeek = getDayOfWeekFromDateStr(dateStr);
 
-  // Localiza horários do professor nesta turma e dia da semana
-  const sClassIdNorm = (student.classId || '').trim().toLowerCase();
-  const sClassNameNorm = (student.className || '').trim().toLowerCase();
+  // Resolve a turma correspondente (se informada) para cruzar ID e Nome com segurança
+  const matchedClassObj = classes.find(c =>
+    doesSlotMatchClass({ classId: c.id, className: c.name }, student.classId, student.className)
+  );
+  const resolvedClassId = matchedClassObj?.id || student.classId;
+  const resolvedClassName = matchedClassObj?.name || student.className;
 
-  const teacherSlotsForClassAndDay = teacherSchedules.filter(slot => {
-    const slotTeacherNorm = normalizeNameForMatch(slot.teacherName);
-    const sameTeacher =
-      slotTeacherNorm === teacherNorm ||
-      slotTeacherNorm.includes(teacherNorm) ||
-      teacherNorm.includes(slotTeacherNorm);
-    if (!sameTeacher) return false;
+  // Todos os horários do professor nesta turma (ao longo da semana inteira)
+  const teacherSlotsForClassAnyDay = teacherSchedules.filter(
+    slot =>
+      isSameTeacherName(slot.teacherName, teacherName) &&
+      (doesSlotMatchClass(slot, student.classId, student.className) ||
+        doesSlotMatchClass(slot, resolvedClassId, resolvedClassName))
+  );
 
-    if (dayOfWeek >= 0 && slot.dayOfWeek !== dayOfWeek) return false;
+  const teachesClass = teacherSlotsForClassAnyDay.length > 0;
 
-    const slotClassIdNorm = (slot.classId || '').trim().toLowerCase();
-    const slotClassNameNorm = (slot.className || '').trim().toLowerCase();
-    return (
-      (sClassIdNorm && (slotClassIdNorm === sClassIdNorm || slotClassNameNorm === sClassIdNorm)) ||
-      (sClassNameNorm && (slotClassNameNorm === sClassNameNorm || slotClassIdNorm === sClassNameNorm))
-    );
-  });
+  // Localiza horários do professor nesta turma e dia exato da semana
+  const teacherSlotsForClassAndDay = teacherSlotsForClassAnyDay.filter(
+    slot => dayOfWeek < 0 || slot.dayOfWeek === dayOfWeek
+  );
 
   // Verifica se há movimentação parcial na portaria para este estudante nesta data
   const studentGateToday = gateRecordsForDate.filter(g => g.studentId === student.id);
@@ -224,20 +306,32 @@ export function evaluateTeacherAbsenceVisibility(params: {
   }
 
   const hasScheduledClassAbsence = matchedSlots.length > 0;
-  const allowed = isTutorado || hasScheduledClassAbsence;
+  const allowed = includeTaughtClassesAnyDay
+    ? isTutorado || teachesClass || hasScheduledClassAbsence
+    : isTutorado || hasScheduledClassAbsence;
+
+  const uniqueSubjects = Array.from(
+    new Set(teacherSlotsForClassAnyDay.map(s => (s.subject || '').trim()).filter(Boolean))
+  );
+  const subjectsSuffix = uniqueSubjects.length > 0 ? ` • ${uniqueSubjects.join(', ')}` : '';
 
   let matchReasonLabel = '';
   if (isTutorado && hasScheduledClassAbsence) {
     matchReasonLabel = `Tutorado + Aula na Grade (${matchedSlots.map(s => s.periodName).join(', ')})`;
+  } else if (isTutorado && teachesClass) {
+    matchReasonLabel = `Meu Tutorado + Turma que leciona${subjectsSuffix}`;
   } else if (isTutorado) {
     matchReasonLabel = 'Meu Tutorado';
   } else if (hasScheduledClassAbsence) {
     matchReasonLabel = `Ausência na sua aula (${matchedSlots.map(s => `${s.periodName}${s.subject ? ` • ${s.subject}` : ''}`).join(', ')})`;
+  } else if (teachesClass) {
+    matchReasonLabel = `Turma que leciona${subjectsSuffix}`;
   }
 
   return {
     allowed,
     isTutorado,
+    teachesClass,
     hasScheduledClassAbsence,
     matchedSlots,
     matchReasonLabel,

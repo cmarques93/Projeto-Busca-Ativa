@@ -3,7 +3,7 @@ import {
   Users,
   Search,
   Printer,
-  UserCheck,
+  FileDown,
   AlertTriangle,
   CheckCircle2,
   Calendar,
@@ -19,7 +19,8 @@ import {
   SchoolClass,
   TimetableGridCell,
   TimetablePeriodDef,
-  TimetableWorkspace
+  TimetableWorkspace,
+  UserSession
 } from '../types';
 import {
   DEFAULT_AREA_OPTIONS,
@@ -27,8 +28,10 @@ import {
   TeacherTimetableRow,
   UnassignedLessonGroup,
   buildTeacherTimetableView,
+  formatPeriodDurationMinutes,
   getCellColorHex,
   getCellKey,
+  getEffectiveSchoolPeriods,
   hasPlatformKeyword,
   inferDisciplineArea,
   isExclusiveGroupDiscipline,
@@ -36,12 +39,24 @@ import {
   normalizeTeacherKey,
   normalizeText
 } from '../utils/timetableEngine';
+import {
+  exportTeacherTimetablePdf,
+  printTeacherTimetable
+} from '../utils/timetablePdfUtils';
+import { isTeacherMatchingUser } from '../utils/substitutionNotifications';
+import { resolveEffectiveWeekdayForDate } from '../utils/calendarUtils';
+import { getLocalTodayStr } from '../utils/reportCalculator';
+import { InfoTooltip } from './InfoTooltip';
 
 interface TimetableByTeacherTabProps {
   workspace: TimetableWorkspace;
   criteria: AnnualTimetableCriteria;
   classes: SchoolClass[];
+  schoolName?: string;
   canEdit: boolean;
+  currentUser?: UserSession;
+  readOnlyOwnTeacher?: boolean;
+  yearSelectorSlot?: React.ReactNode;
   onUpdateWorkspace: (nextWorkspace: TimetableWorkspace, message: string, undoLabel: string) => void;
   onOpenSubstitutions: (subTab?: 'escalar' | 'areas') => void;
 }
@@ -50,10 +65,15 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
   workspace,
   criteria,
   classes,
-  canEdit,
+  schoolName = 'Unidade Escolar',
+  canEdit: rawCanEdit,
+  currentUser,
+  readOnlyOwnTeacher = false,
+  yearSelectorSlot,
   onUpdateWorkspace,
   onOpenSubstitutions,
 }) => {
+  const canEdit = rawCanEdit && !readOnlyOwnTeacher;
   const [viewMode, setViewMode] = useState<'semanal' | 'radar_dia'>('semanal');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [areaFilter, setAreaFilter] = useState<string>('todas');
@@ -78,9 +98,14 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
     [workspace, classes]
   );
 
+  const effectivePeriods = useMemo(
+    () => getEffectiveSchoolPeriods(workspace),
+    [workspace]
+  );
+
   const teachingPeriods = useMemo(
-    () => (workspace.periods || []).filter(p => !p.isBreak && p.number > 0),
-    [workspace.periods]
+    () => effectivePeriods.filter(p => !p.isBreak && p.number > 0),
+    [effectivePeriods]
   );
 
   const allTeacherNamesForDatalist = useMemo(() => {
@@ -96,6 +121,25 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
   }, [teacherGrid.teachers, workspace.teachers]);
 
   const filteredTeachers = useMemo(() => {
+    if (readOnlyOwnTeacher && currentUser) {
+      const normalizedUserName = normalizeTeacherKey(currentUser.name || '');
+      const matchedProfiles = (workspace.teachers || []).filter(
+        tp =>
+          (currentUser.id && (tp.id === currentUser.id || tp.userId === currentUser.id)) ||
+          (normalizedUserName && normalizeTeacherKey(tp.name) === normalizedUserName)
+      );
+      const profileNameKeys = new Set(
+        matchedProfiles.map(tp => normalizeTeacherKey(tp.name)).filter(Boolean)
+      );
+
+      const ownRows = teacherGrid.teachers.filter(t => {
+        if (profileNameKeys.has(t.teacherKey)) return true;
+        if (normalizedUserName && t.teacherKey === normalizedUserName) return true;
+        return isTeacherMatchingUser(t.teacherName, currentUser, workspace);
+      });
+      return ownRows.slice(0, 1);
+    }
+
     const q = searchQuery.trim().toLowerCase();
     return teacherGrid.teachers.filter(t => {
       if (selectedTeacherKey !== 'todos' && t.teacherKey !== selectedTeacherKey) return false;
@@ -106,7 +150,15 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
       }
       return true;
     });
-  }, [teacherGrid.teachers, selectedTeacherKey, areaFilter, searchQuery]);
+  }, [
+    readOnlyOwnTeacher,
+    currentUser,
+    workspace,
+    teacherGrid.teachers,
+    selectedTeacherKey,
+    areaFilter,
+    searchQuery,
+  ]);
 
   // Atribui professor a um grupo de aulas sem docente (ex.: 6º A - Projeto de Vida)
   const handleAssignTeacherToGroup = (group: UnassignedLessonGroup) => {
@@ -115,30 +167,33 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
     const chosenTeacher = (unassignedSelections[gKey] || '').trim();
     if (!chosenTeacher) return;
 
-    const targetCellIds = new Set(group.cellIds);
-    const nextCells = (workspace.cells || []).map(cell => {
-      if (!targetCellIds.has(cell.id)) return cell;
-      return {
-        ...cell,
-        fixedLabel: undefined,
-        teacherName: chosenTeacher,
-      };
-    });
-
-    // Garante cadastro do docente em workspace.teachers caso seja novo
     const nextTeachers = [...(workspace.teachers || [])];
     const tKey = normalizeTeacherKey(chosenTeacher);
-    if (!nextTeachers.some(t => normalizeTeacherKey(t.name) === tKey)) {
+    let teacherProfile = nextTeachers.find(t => normalizeTeacherKey(t.name) === tKey);
+    if (!teacherProfile) {
       const inferredArea = inferDisciplineArea(group.discipline, criteria);
-      nextTeachers.push({
+      teacherProfile = {
         id: `prof_assign_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
         name: chosenTeacher,
         area: inferredArea || 'OUTROS',
         areas: inferredArea && inferredArea !== 'OUTROS' ? [inferredArea] : undefined,
         multiplicaPeriods: [],
         dailyLimit: criteria.defaultTeacherDailyLimit || 7,
-      });
+      };
+      nextTeachers.push(teacherProfile);
     }
+
+    const targetCellIds = new Set(group.cellIds);
+    const nextCells = (workspace.cells || []).map(cell => {
+      if (!targetCellIds.has(cell.id)) return cell;
+      return {
+        ...cell,
+        fixedLabel: undefined,
+        teacherId: teacherProfile?.id || null,
+        teacherName: chosenTeacher,
+        awaitingTeacher: false,
+      };
+    });
 
     setUnassignedSelections(prev => {
       const copy = { ...prev };
@@ -177,6 +232,9 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
       : 'rest';
     const isPlat = inferredCat === 'note' || hasPlatformKeyword(disc, criteria);
 
+    const matchedProfile = (workspace.teachers || []).find(
+      t => normalizeTeacherKey(t.name) === normalizeTeacherKey(teacherName)
+    );
     const nextCell: TimetableGridCell = {
       id: newCellId,
       dayOfWeek,
@@ -185,7 +243,9 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
       periodLabel: period.label,
       classId,
       className,
+      teacherId: matchedProfile?.id || null,
       teacherName: teacherName.trim(),
+      awaitingTeacher: false,
       discipline: disc,
       category: inferredCat,
       hasPlatform: isPlat,
@@ -254,17 +314,51 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
               <strong>{prof.weeklyLessonsCount} aulas/sem</strong>
             </p>
           </div>
-          {canEdit && (
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() => onOpenSubstitutions('areas')}
-              className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-bold text-white flex items-center gap-1 cursor-pointer"
-              title="Editar áreas de atuação deste professor nas configurações de Substituições"
+              onClick={() =>
+                exportTeacherTimetablePdf(
+                  prof,
+                  effectivePeriods,
+                  schoolName,
+                  workspace.activeYear
+                )
+              }
+              className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/30 text-[10px] font-bold text-emerald-100 flex items-center gap-1 cursor-pointer"
+              title={`Gerar PDF individual do horário de ${prof.teacherName}`}
             >
-              <Tags className="w-3 h-3" />
-              <span>Editar Áreas</span>
+              <FileDown className="w-3 h-3" />
+              <span>PDF</span>
             </button>
-          )}
+            <button
+              type="button"
+              onClick={() =>
+                printTeacherTimetable(
+                  prof,
+                  effectivePeriods,
+                  schoolName,
+                  workspace.activeYear
+                )
+              }
+              className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 border border-white/20 text-[10px] font-bold text-white flex items-center gap-1 cursor-pointer"
+              title={`Imprimir horário individual de ${prof.teacherName}`}
+            >
+              <Printer className="w-3 h-3" />
+              <span>Imprimir</span>
+            </button>
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => onOpenSubstitutions('areas')}
+                className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-bold text-white flex items-center gap-1 cursor-pointer"
+                title="Editar áreas de atuação deste professor"
+              >
+                <Tags className="w-3 h-3" />
+                <span>Áreas</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="overflow-x-auto">
@@ -286,15 +380,26 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200">
-              {teachingPeriods.map(p => (
-                <tr key={p.id}>
+              {effectivePeriods.map(p => {
+                const breakMinutes = p.isBreak ? formatPeriodDurationMinutes(p.start, p.end) : null;
+                return (
+                <tr key={p.id} className={p.isBreak ? 'bg-amber-50/60' : ''}>
                   <td className="py-1.5 px-2.5 font-bold text-slate-700 whitespace-nowrap bg-slate-50/70">
-                    <div>{p.label}</div>
+                    <div>{p.isBreak ? 'Intervalo' : p.label}</div>
                     <div className="text-[9px] font-mono text-slate-400">
                       {p.start}-{p.end}
                     </div>
                   </td>
-                  {WEEKDAYS.map(w => {
+                  {p.isBreak ? (
+                    <td
+                      colSpan={5}
+                      className="py-1.5 px-2 text-center text-[10px] font-bold uppercase tracking-wider text-amber-900 border-l border-slate-200"
+                    >
+                      {p.label}
+                      {breakMinutes ? ` • ${breakMinutes} min` : ''}
+                    </td>
+                  ) : (
+                  WEEKDAYS.map(w => {
                     const slot = prof.slotsByDay[w.id]?.[p.id];
                     if (!slot) {
                       return (
@@ -383,16 +488,18 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
                         }`}
                         title={
                           canEdit
-                            ? 'Professor fora de aula (disponível para substituição). Clique para atribuir uma aula regular neste horário.'
-                            : 'Fora de aula — disponível para substituição'
+                            ? 'Momento de Estudo - (HE) (disponível para substituição). Clique para atribuir uma aula regular neste horário.'
+                            : 'Momento de Estudo - (HE) — disponível para substituição'
                         }
                       >
-                        Livre
+                        Momento de Estudo - (HE)
                       </td>
                     );
-                  })}
+                  })
+                  )}
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -400,63 +507,112 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
     );
   };
 
+  const todayEffectiveWeekday = useMemo(
+    () => resolveEffectiveWeekdayForDate(getLocalTodayStr()),
+    [workspace.updatedAt]
+  );
+
   return (
     <div className="space-y-4">
-      {/* Banner Explicativo da Fonte Oficial para Substituições */}
-      <div className="bg-white rounded-2xl border border-indigo-200 p-4 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
+      {todayEffectiveWeekday.equivalentWeekdayLabel &&
+        (todayEffectiveWeekday.isSaturdayLetivo ||
+          Boolean(todayEffectiveWeekday.equivalentWeekday)) && (
+          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-900 text-xs font-bold">
+            <Calendar className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <span>
+              Hoje segue horário de {todayEffectiveWeekday.equivalentWeekdayLabel}
+            </span>
+          </div>
+        )}
+      {/* Cabeçalho Grade por Professor / Meu Horário */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-indigo-50 border border-indigo-100 text-indigo-600 flex items-center justify-center shrink-0">
             <Users className="w-5 h-5" />
           </div>
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h3 className="text-sm font-black text-slate-900">
-                Grade Curricular por Professor ({teacherGrid.teachers.length} docentes)
-              </h3>
-              <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase">
-                Fonte Oficial das Substituições PEI
+          <div className="flex items-center gap-2 flex-wrap">
+            <h3 className="text-sm font-black text-slate-900">
+              {readOnlyOwnTeacher
+                ? `Meu Horário — ${filteredTeachers[0]?.teacherName || currentUser?.name || 'Docente'}`
+                : `Grade Curricular por Professor (${teacherGrid.teachers.length} docentes)`}
+            </h3>
+            <InfoTooltip
+              title={readOnlyOwnTeacher ? 'Meu Horário Semanal' : 'Grade por Professor'}
+              content={
+                readOnlyOwnTeacher
+                  ? 'Visualize suas aulas semanais, janelas de Momento de Estudo (HE), ATPCA e horários Multiplica. Utilize os botões ao lado para gerar PDF ou imprimir.'
+                  : 'Fonte oficial das Substituições PEI: identifica quem está em sala de aula, em ATPCA/Multiplica ou em Momento de Estudo - (HE) em cada horário. Selecione um docente para gerar PDF ou imprimir.'
+              }
+            />
+            {readOnlyOwnTeacher ? (
+              <span className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 text-slate-700 text-[10px] font-bold uppercase">
+                Somente Leitura
               </span>
-            </div>
-            <p className="text-xs text-slate-600 mt-0.5">
-              O sistema de <strong>Substituições PEI</strong> consulta diretamente esta aba para identificar quem está <strong>em sala de aula</strong>, quem está em <strong>ATPCA/Multiplica</strong> e quem está <strong>Livre (Fora de Aula)</strong> em cada horário.
-            </p>
+            ) : (
+              <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold uppercase">
+                Fonte Oficial Substituições
+              </span>
+            )}
+            {workspace.publishedAt && (
+              <span className="px-2 py-0.5 rounded-md bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-bold uppercase">
+                Grade Oficial{workspace.publishedProtocol ? ` • ${workspace.publishedProtocol}` : ''}
+              </span>
+            )}
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => onOpenSubstitutions('escalar')}
-            className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs cursor-pointer"
-          >
-            <UserCheck className="w-4 h-4" />
-            <span>Ir para Substituições PEI</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => window.print()}
-            className="px-3 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-          >
-            <Printer className="w-3.5 h-3.5" />
-            <span>Imprimir</span>
-          </button>
+          {yearSelectorSlot}
+          {(readOnlyOwnTeacher || selectedTeacherKey !== 'todos') && filteredTeachers.length === 1 && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  exportTeacherTimetablePdf(
+                    filteredTeachers[0],
+                    effectivePeriods,
+                    schoolName,
+                    workspace.activeYear
+                  )
+                }
+                className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs cursor-pointer"
+              >
+                <FileDown className="w-4 h-4" />
+                <span>{readOnlyOwnTeacher ? 'Gerar PDF' : 'Gerar PDF Individual'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  printTeacherTimetable(
+                    filteredTeachers[0],
+                    effectivePeriods,
+                    schoolName,
+                    workspace.activeYear
+                  )
+                }
+                className="px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>{readOnlyOwnTeacher ? 'Imprimir' : 'Imprimir Individual'}</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
 
       {/* ALERTA & CORREÇÃO RÁPIDA: Aulas sem Nome do Professor (ex: Projeto de Vida, Arte) */}
-      {teacherGrid.unassignedCellCount > 0 && (
+      {!readOnlyOwnTeacher && teacherGrid.unassignedCellCount > 0 && (
         <div className="bg-amber-50 rounded-2xl border border-amber-300 shadow-xs overflow-hidden">
           <div className="px-4 py-3 bg-amber-100/80 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
-              <div>
-                <h4 className="text-xs font-black text-amber-950 uppercase">
-                  Aulas somente com Disciplina (sem Nome do Professor): {teacherGrid.unassignedCellCount} aula(s)
-                </h4>
-                <p className="text-[11px] text-amber-900">
-                  Vincule o professor responsável abaixo para que o <strong>nome do professor sempre apareça</strong> na grade e entre automaticamente na Grade por Professor e nas Substituições.
-                </p>
-              </div>
+              <h4 className="text-xs font-black text-amber-950 uppercase">
+                Aulas sem Nome do Professor: {teacherGrid.unassignedCellCount} aula(s)
+              </h4>
+              <InfoTooltip
+                title="Aulas sem Professor Vinculado"
+                content="Vincule o professor responsável abaixo para que o nome do docente apareça na grade completa, na Grade por Professor e nas Substituições PEI."
+              />
             </div>
           </div>
 
@@ -520,95 +676,97 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
         </div>
       )}
 
-      {/* Barra de Modo de Visualização e Filtros */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-3 shadow-xs flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setViewMode('semanal')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
-              viewMode === 'semanal'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200'
-            }`}
-          >
-            <LayoutGrid className="w-3.5 h-3.5" />
-            <span>Por Professor (Semanal Seg–Sex)</span>
-          </button>
+      {/* Barra de Modo de Visualização e Filtros (exclusiva para Gestão/Admin) */}
+      {!readOnlyOwnTeacher && (
+        <div className="bg-white rounded-2xl border border-slate-200 p-3 shadow-xs flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setViewMode('semanal')}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                viewMode === 'semanal'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
+              <span>Por Professor (Semanal Seg–Sex)</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => setViewMode('radar_dia')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
-              viewMode === 'radar_dia'
-                ? 'bg-emerald-600 text-white shadow-xs'
-                : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200'
-            }`}
-          >
-            <TableProperties className="w-3.5 h-3.5" />
-            <span>Radar do Dia (Todos × 1ª–9ª Aula)</span>
-          </button>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
-              placeholder="Buscar professor ou disciplina..."
-              className="pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50 w-52"
-            />
+            <button
+              type="button"
+              onClick={() => setViewMode('radar_dia')}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                viewMode === 'radar_dia'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'bg-slate-50 text-slate-700 hover:bg-slate-100 border border-slate-200'
+              }`}
+            >
+              <TableProperties className="w-3.5 h-3.5" />
+              <span>Radar do Dia (Todos × 1ª–9ª Aula)</span>
+            </button>
           </div>
 
-          <select
-            value={areaFilter}
-            onChange={e => setAreaFilter(e.target.value)}
-            className="px-2.5 py-1.5 text-xs font-bold border border-slate-200 rounded-lg bg-slate-50"
-          >
-            <option value="todas">Todas as Áreas</option>
-            {DEFAULT_AREA_OPTIONS.map(a => (
-              <option key={a.code} value={a.code}>
-                {a.label}
-              </option>
-            ))}
-          </select>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={e => setSearchQuery(e.target.value)}
+                placeholder="Buscar professor ou disciplina..."
+                className="pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-slate-50 w-52"
+              />
+            </div>
 
-          {viewMode === 'semanal' ? (
             <select
-              value={selectedTeacherKey}
-              onChange={e => setSelectedTeacherKey(e.target.value)}
+              value={areaFilter}
+              onChange={e => setAreaFilter(e.target.value)}
               className="px-2.5 py-1.5 text-xs font-bold border border-slate-200 rounded-lg bg-slate-50"
             >
-              <option value="todos">Todos os Professores ({teacherGrid.teachers.length})</option>
-              {teacherGrid.teachers.map(t => (
-                <option key={t.teacherKey} value={t.teacherKey}>
-                  {t.teacherName} [{t.areas.join(', ')}]
+              <option value="todas">Todas as Áreas</option>
+              {DEFAULT_AREA_OPTIONS.map(a => (
+                <option key={a.code} value={a.code}>
+                  {a.label}
                 </option>
               ))}
             </select>
-          ) : (
-            <div className="flex items-center gap-1">
-              <Calendar className="w-3.5 h-3.5 text-slate-400" />
-              {WEEKDAYS.map(w => (
-                <button
-                  key={w.id}
-                  type="button"
-                  onClick={() => setRadarDay(w.id)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer ${
-                    radarDay === w.id
-                      ? 'bg-slate-900 text-white'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                  }`}
-                >
-                  {w.short}
-                </button>
-              ))}
-            </div>
-          )}
+
+            {viewMode === 'semanal' ? (
+              <select
+                value={selectedTeacherKey}
+                onChange={e => setSelectedTeacherKey(e.target.value)}
+                className="px-2.5 py-1.5 text-xs font-bold border border-slate-200 rounded-lg bg-slate-50"
+              >
+                <option value="todos">Todos os Professores ({teacherGrid.teachers.length})</option>
+                {teacherGrid.teachers.map(t => (
+                  <option key={t.teacherKey} value={t.teacherKey}>
+                    {t.teacherName} [{t.areas.join(', ')}]
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <div className="flex items-center gap-1">
+                <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                {WEEKDAYS.map(w => (
+                  <button
+                    key={w.id}
+                    type="button"
+                    onClick={() => setRadarDay(w.id)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-black cursor-pointer ${
+                      radarDay === w.id
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                    }`}
+                  >
+                    {w.short}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* CONTEÚDO PRINCIPAL */}
       {teacherGrid.teachers.length === 0 ? (
@@ -618,16 +776,33 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
             Nenhum professor encontrado na grade horária atual.
           </p>
           <p className="text-xs text-slate-500">
-            Importe a planilha/PDF do horário ou atribua aulas na aba "Grade Completa & Distribuição" para preencher automaticamente a Grade por Professor.
+            {readOnlyOwnTeacher
+              ? 'Ainda não há aulas alocadas na grade semanal.'
+              : 'Importe a planilha/PDF do horário ou atribua aulas na aba "Grade Completa & Distribuição" para preencher automaticamente a Grade por Professor.'}
           </p>
         </div>
-      ) : viewMode === 'semanal' ? (
+      ) : readOnlyOwnTeacher || viewMode === 'semanal' ? (
         filteredTeachers.length === 0 ? (
-          <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center text-xs text-slate-400">
-            Nenhum professor corresponde aos filtros selecionados.
+          <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-1.5">
+            <p className="text-sm font-bold text-slate-700">
+              {readOnlyOwnTeacher
+                ? `Nenhuma aula regular alocada na grade semanal para ${currentUser?.name || 'este docente'}.`
+                : 'Nenhum professor corresponde aos filtros selecionados.'}
+            </p>
+            {readOnlyOwnTeacher && (
+              <p className="text-xs text-slate-500">
+                Caso atue em atendimentos especializados (AEE) ou atribuição recente, consulte a gestão escolar.
+              </p>
+            )}
           </div>
         ) : (
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          <div
+            className={
+              readOnlyOwnTeacher
+                ? 'grid grid-cols-1 gap-4'
+                : 'grid grid-cols-1 xl:grid-cols-2 gap-4'
+            }
+          >
             {filteredTeachers.map(renderTeacherWeeklyCard)}
           </div>
         )
@@ -640,13 +815,13 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
                 Radar de Disponibilidade — {WEEKDAYS.find(w => w.id === radarDay)?.label} ({filteredTeachers.length} professores)
               </h4>
               <p className="text-[11px] text-slate-500">
-                Células em <strong className="text-emerald-700">verde (LIVRE)</strong> indicam os professores fora de sala que o sistema escala para substituições naquele horário.
+                Células em <strong className="text-emerald-700">verde (Momento de Estudo - HE)</strong> indicam os professores fora de sala que o sistema escala para substituições naquele horário.
               </p>
             </div>
             <div className="flex items-center gap-3 text-[10px] font-bold">
               <span className="inline-flex items-center gap-1 text-emerald-800">
                 <span className="w-2.5 h-2.5 rounded bg-emerald-200 border border-emerald-400" />
-                Livre (Substituto)
+                Momento de Estudo - (HE)
               </span>
               <span className="inline-flex items-center gap-1 text-indigo-800">
                 <span className="w-2.5 h-2.5 rounded bg-indigo-100 border border-indigo-300" />
@@ -654,7 +829,7 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
               </span>
               <span className="inline-flex items-center gap-1 text-rose-800">
                 <span className="w-2.5 h-2.5 rounded bg-rose-200 border border-rose-400" />
-                ATPCA / Multiplica
+                ATPCA / ATPCG / Multiplica
               </span>
             </div>
           </div>
@@ -765,11 +940,11 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
                               discipline: prof.disciplines[0] || '',
                             });
                           }}
-                          className={`p-1.5 text-center border-l border-slate-200 bg-emerald-50 text-emerald-800 font-black text-[10px] ${
+                          className={`p-1.5 text-center border-l border-slate-200 bg-emerald-50 text-emerald-800 font-bold text-[10px] leading-tight ${
                             canEdit ? 'cursor-pointer hover:bg-emerald-100' : ''
                           }`}
                         >
-                          LIVRE
+                          Momento de Estudo - (HE)
                         </td>
                       );
                     })}
@@ -794,7 +969,7 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
                         key={p.id}
                         className="py-2 px-1.5 text-center border-l border-slate-200"
                       >
-                        <div className="text-emerald-700">{free} livre(s)</div>
+                        <div className="text-emerald-700">{free} em HE</div>
                         <div className="text-slate-500 font-semibold">{inClass} em sala</div>
                       </td>
                     );
@@ -815,7 +990,7 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
                 <h4 className="text-sm font-black text-slate-900">
                   {editingTeacherSlot.existingCellId
                     ? 'Editar Aula do Professor'
-                    : 'Atribuir Aula neste Horário Livre'}
+                    : 'Atribuir Aula neste Momento de Estudo - (HE)'}
                 </h4>
                 <p className="text-[11px] text-slate-500">
                   <strong>{editingTeacherSlot.teacherName}</strong> •{' '}
@@ -877,7 +1052,7 @@ export const TimetableByTeacherTab: React.FC<TimetableByTeacherTabProps> = ({
                     className="px-3 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold flex items-center gap-1 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>Deixar Livre</span>
+                    <span>Deixar em Momento de Estudo - (HE)</span>
                   </button>
                 ) : (
                   <div />

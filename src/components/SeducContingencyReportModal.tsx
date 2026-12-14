@@ -32,6 +32,7 @@ import { firestoreService, isSameDay } from '../lib/firestoreService';
 import { lerCacheOcorrencias } from '../lib/sheetsSyncService';
 import { formatDateBR, getLocalTodayStr } from '../utils/reportCalculator';
 import { findActiveAbsenceForDate } from '../utils/atestadoUtils';
+import { registrarAuditoria } from '../lib/auditService';
 
 interface SeducContingencyReportModalProps {
   isOpen: boolean;
@@ -314,6 +315,14 @@ export const SeducContingencyReportModal: React.FC<SeducContingencyReportModalPr
   if (!isOpen) return null;
 
   const handlePrint = () => {
+    void registrarAuditoria(
+      'EXPORTOU_PDF',
+      'relatorio_acompanhamento',
+      viewMode === 'individual' && currentStudent ? currentStudent.id : `coletivo_${todayStr}`,
+      viewMode === 'individual' && currentStudent
+        ? `Impressão/Exportação em PDF do Relatório Oficial Individual de ${currentStudent.name} (${currentStudent.className || currentStudent.classId}).`
+        : `Impressão/Exportação em PDF do Relatório Oficial Coletivo de Acompanhamento (${todayStr}).`
+    );
     window.print();
   };
 
@@ -392,6 +401,14 @@ export const SeducContingencyReportModal: React.FC<SeducContingencyReportModalPr
   };
 
   const handleDownloadCSV = () => {
+    void registrarAuditoria(
+      'EXPORTOU_EXCEL',
+      'relatorio_acompanhamento',
+      viewMode === 'individual' && currentStudent ? currentStudent.id : `coletivo_${todayStr}`,
+      viewMode === 'individual' && currentStudent
+        ? `Exportação CSV/Excel do Relatório Oficial Individual de ${currentStudent.name} (${currentStudent.className || currentStudent.classId}).`
+        : `Exportação CSV/Excel do Relatório Oficial Coletivo de Acompanhamento (${todayStr}).`
+    );
     if (viewMode === 'individual' && currentStudent && studentData) {
       const lines = [
         `EduScope 360 - Relatório Oficial de Acompanhamento do Estudante`,
@@ -798,7 +815,7 @@ export const SeducContingencyReportModal: React.FC<SeducContingencyReportModalPr
 
                   {studentData.entradasTardias.length > 0 && (
                     <div className="p-3 bg-blue-50/50 rounded-xl border border-blue-200 text-xs space-y-1">
-                      <span className="font-bold text-blue-900 block">Anotações da Portaria Escolar:</span>
+                      <span className="font-bold text-blue-900 block">Anotações de Entradas &amp; Saídas:</span>
                       {studentData.entradasTardias.map((et, i) => (
                         <div key={i} className="text-slate-700">
                           • {formatDateBR(et.date)} às {et.time}: Motivo apresentado: <em>{et.reason}</em> (Autorizado por: {et.guardianOrAuthorizedPerson})

@@ -11,7 +11,8 @@ import {
   RefreshCw,
   ArrowRight,
   Layers,
-  Users
+  Users,
+  BookOpen,
 } from 'lucide-react';
 import {
   AnnualTimetableCriteria,
@@ -24,23 +25,119 @@ import {
   TimetableTeacherProfile,
   TimetableWorkspace
 } from '../types';
+import { storageService } from '../data/storageService';
 import {
   WEEKDAYS,
+  getAllCatalogDisciplines,
   getCellKey,
   hasPlatformKeyword,
   inferDisciplineArea,
   isExclusiveGroupDiscipline,
   isNoteDiscipline,
   normalizeAndEnrichTimetableCells,
+  normalizeKnowledgeAreaCode,
   normalizeTeacherKey,
   normalizeText
 } from '../utils/timetableEngine';
 import {
   TimetableImportResult,
   downloadTimetableExcelTemplate,
+  isNonTeacherSystemText,
   matchClassNameToSchoolClass,
-  parseTimetableExcelFile
+  parseTimetableExcelFile,
+  stripOuterParentheses
 } from '../utils/timetableImportParser';
+
+// Abreviações e grafias comuns -> nome padronizado (evita duplicações por acento/abreviação)
+const DISCIPLINE_ALIASES: Record<string, string> = {
+  'LP': 'Língua Portuguesa',
+  'L PORTUGUESA': 'Língua Portuguesa',
+  'LING PORTUGUESA': 'Língua Portuguesa',
+  'LINGUA PORTUGUESA': 'Língua Portuguesa',
+  'PORT': 'Língua Portuguesa',
+  'PORTUGUES': 'Língua Portuguesa',
+  'MAT': 'Matemática',
+  'MATEMATICA': 'Matemática',
+  'HIST': 'História',
+  'HISTORIA': 'História',
+  'GEO': 'Geografia',
+  'GEOGRAFIA': 'Geografia',
+  'CIEN': 'Ciências',
+  'CIENC': 'Ciências',
+  'CIENCIAS': 'Ciências',
+  'BIO': 'Biologia',
+  'BIOLOGIA': 'Biologia',
+  'FIS': 'Física',
+  'FISICA': 'Física',
+  'QUI': 'Química',
+  'QUIM': 'Química',
+  'QUIMICA': 'Química',
+  'ING': 'Língua Inglesa',
+  'INGLES': 'Língua Inglesa',
+  'LEM': 'Língua Inglesa',
+  'LINGUA INGLESA': 'Língua Inglesa',
+  'ART': 'Arte',
+  'ARTE': 'Arte',
+  'ARTES': 'Arte',
+  'EF': 'Educação Física',
+  'EDF': 'Educação Física',
+  'ED FIS': 'Educação Física',
+  'ED FISICA': 'Educação Física',
+  'EDUC FISICA': 'Educação Física',
+  'EDUCACAO FISICA': 'Educação Física',
+  'FIL': 'Filosofia',
+  'FILO': 'Filosofia',
+  'FILOSOFIA': 'Filosofia',
+  'SOC': 'Sociologia',
+  'SOCIO': 'Sociologia',
+  'SOCIOLOGIA': 'Sociologia',
+  'RED': 'Redação e Leitura',
+  'REDACAO': 'Redação e Leitura',
+  'REDACAO E LEITURA': 'Redação e Leitura',
+  'OE': 'Orientação de Estudos',
+  'ORIENTACAO DE ESTUDOS': 'Orientação de Estudos',
+  'ORIENTACAO ESTUDOS': 'Orientação de Estudos',
+  'TEC': 'Tecnologia e Inovação',
+  'TECH': 'Tecnologia e Inovação',
+  'TECNOLOGIA': 'Tecnologia e Inovação',
+  'TECNOLOGIA E INOVACAO': 'Tecnologia e Inovação',
+  'PV': 'Projeto de Vida',
+  'PROJETO DE VIDA': 'Projeto de Vida',
+  'PRATICAS': 'Práticas Experimentais',
+  'PRATICAS EXPERIMENTAIS': 'Práticas Experimentais',
+  'ED FIN': 'Educação Financeira',
+  'ED FINANC': 'Educação Financeira',
+  'ED FINANCEIRA': 'Educação Financeira',
+  'EDUC FINANCEIRA': 'Educação Financeira',
+  'EDUCACAO FINANCEIRA': 'Educação Financeira',
+  'FINANCEIRA': 'Educação Financeira',
+  'ED PROF': 'Educação Profissional',
+  'EDU PROF': 'Educação Profissional',
+  'ED PROFISSIONAL': 'Educação Profissional',
+  'EDU PROFISSIONAL': 'Educação Profissional',
+  'EDUCACAO PROFISSIONAL': 'Educação Profissional',
+  'ELETIVA': 'Eletiva',
+  'ELETIVAS': 'Eletiva',
+  'TUTORIA': 'Tutoria',
+};
+
+function cleanDisciplineCompareKey(raw?: string): string {
+  return normalizeText(stripOuterParentheses(raw || ''))
+    .replace(/[()./\-_]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getFirstNameToken(raw?: string): string {
+  const norm = normalizeTeacherKey(raw);
+  if (!norm) return '';
+  return norm.split(/\s+/)[0] || '';
+}
+
+interface TeacherMatchMeta {
+  status: 'exact' | 'first_name' | 'ambiguous' | 'unmatched';
+  candidates: string[];
+}
 
 interface TimetableImportModalProps {
   workspace: TimetableWorkspace;
@@ -64,7 +161,14 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const [parsedResult, setParsedResult] = useState<TimetableImportResult | null>(null);
+  const [uploadedFile, setUploadedFile] = useState<File | null>(null);
+  const [selectedSheetOption, setSelectedSheetOption] = useState<string>('__AUTO__');
+  const [isSwitchingSheet, setIsSwitchingSheet] = useState(false);
   const [classMapping, setClassMapping] = useState<Record<string, string>>({});
+  const [teacherMapping, setTeacherMapping] = useState<Record<string, string>>({});
+  const [teacherMatchMeta, setTeacherMatchMeta] = useState<Record<string, TeacherMatchMeta>>({});
+  const [disciplineMapping, setDisciplineMapping] = useState<Record<string, string>>({});
+
   const [importMode, setImportMode] = useState<'replace' | 'merge'>('replace');
   const [autoRegisterTeachers, setAutoRegisterTeachers] = useState<boolean>(true);
   const [importAuxSheets, setImportAuxSheets] = useState<boolean>(true);
@@ -75,6 +179,34 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
   // Filtros da prévia
   const [previewDayFilter, setPreviewDayFilter] = useState<string>('todos');
   const [previewClassFilter, setPreviewClassFilter] = useState<string>('todas');
+
+  // Professores cadastrados na escola (usuários Professor/PAAC + perfis da Equipe)
+  const registeredTeacherNames = useMemo<string[]>(() => {
+    const map = new Map<string, string>();
+    const sId = workspace.schoolId || storageService.getActiveSchoolId();
+    const users = storageService
+      .getUsers(sId)
+      .filter(u => u.active !== false && (u.role === 'professor' || u.role === 'gestao_paac'));
+    for (const u of users) {
+      const key = normalizeTeacherKey(u.name);
+      if (key && !map.has(key)) map.set(key, u.name.trim());
+    }
+    for (const t of workspace.teachers || []) {
+      const key = normalizeTeacherKey(t.name);
+      if (key && !map.has(key)) map.set(key, t.name.trim());
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [workspace.schoolId, workspace.teachers]);
+
+  // Disciplinas já existentes no catálogo / Matriz Curricular
+  const existingCatalogDisciplines = useMemo<string[]>(() => {
+    const map = new Map<string, string>();
+    for (const d of getAllCatalogDisciplines(workspace)) {
+      const k = cleanDisciplineCompareKey(d);
+      if (k && !map.has(k)) map.set(k, d.trim());
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [workspace]);
 
   const readFileAsBase64 = (file: File): Promise<string> => {
     return new Promise((resolve, reject) => {
@@ -88,18 +220,143 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
     });
   };
 
-  const initializeClassMapping = (rawNames: string[]) => {
-    const map: Record<string, string> = {};
-    for (const raw of rawNames) {
+  // Inicializa mapeamento de Turmas, Professores (por nome completo OU primeiro nome) e Disciplinas (sem duplicação por acento)
+  const initializeAllMappings = (result: TimetableImportResult) => {
+    // 1. Turmas
+    const clsMap: Record<string, string> = {};
+    for (const raw of result.rawClassNames) {
       const matched = matchClassNameToSchoolClass(raw, classes);
-      map[raw] = matched ? matched.id : '';
+      clsMap[raw] = matched ? matched.id : '';
     }
-    setClassMapping(map);
+    setClassMapping(clsMap);
+
+    // 2. Professores (coleta todos os nomes brutos válidos encontrados nas células, matriz e DB-PROF)
+    const rawTeacherSet = new Set<string>();
+    for (const e of result.entries) {
+      const t = stripOuterParentheses((e.teacherName || '').trim());
+      if (!e.fixedLabel && t && !isNonTeacherSystemText(t)) rawTeacherSet.add(t);
+    }
+    for (const m of result.matrixItems || []) {
+      const t = stripOuterParentheses((m.teacherName || '').trim());
+      if (t && !isNonTeacherSystemText(t)) rawTeacherSet.add(t);
+    }
+    for (const pt of result.teachers || []) {
+      const t = stripOuterParentheses((pt.name || '').trim());
+      if (t && !isNonTeacherSystemText(t)) rawTeacherSet.add(t);
+    }
+
+    const regByFullKey = new Map<string, string>();
+    const regByFirstName = new Map<string, string[]>();
+    for (const regName of registeredTeacherNames) {
+      const fullKey = normalizeTeacherKey(regName);
+      if (fullKey) regByFullKey.set(fullKey, regName);
+      const first = getFirstNameToken(regName);
+      if (first) {
+        const arr = regByFirstName.get(first) || [];
+        arr.push(regName);
+        regByFirstName.set(first, arr);
+      }
+    }
+
+    const tMap: Record<string, string> = {};
+    const tMeta: Record<string, TeacherMatchMeta> = {};
+
+    for (const rawName of Array.from(rawTeacherSet)) {
+      const fullKey = normalizeTeacherKey(rawName);
+      const exactMatch = regByFullKey.get(fullKey);
+      if (exactMatch) {
+        tMap[rawName] = exactMatch;
+        tMeta[rawName] = { status: 'exact', candidates: [exactMatch] };
+        continue;
+      }
+
+      // Tenta corresponder pelo primeiro nome (ignorando acentos/caixa)
+      const firstToken = getFirstNameToken(rawName);
+      const firstCandidates = firstToken ? regByFirstName.get(firstToken) || [] : [];
+
+      if (firstCandidates.length === 1) {
+        tMap[rawName] = firstCandidates[0];
+        tMeta[rawName] = { status: 'first_name', candidates: firstCandidates };
+      } else if (firstCandidates.length > 1) {
+        // Homônimos de primeiro nome (ex.: dois "Carlos"): solicita seleção explícita do usuário!
+        tMap[rawName] = '';
+        tMeta[rawName] = { status: 'ambiguous', candidates: firstCandidates };
+      } else {
+        // Também tenta match por substring de sobrenome/nome se houver 1 candidato único
+        const partialCandidates = registeredTeacherNames.filter(reg => {
+          const rk = normalizeTeacherKey(reg);
+          return fullKey.length >= 3 && (rk.includes(fullKey) || fullKey.includes(rk));
+        });
+        if (partialCandidates.length === 1) {
+          tMap[rawName] = partialCandidates[0];
+          tMeta[rawName] = { status: 'first_name', candidates: partialCandidates };
+        } else if (partialCandidates.length > 1) {
+          tMap[rawName] = '';
+          tMeta[rawName] = { status: 'ambiguous', candidates: partialCandidates };
+        } else {
+          // Sem correspondência: solicita que selecione o professor da escola (ou mantenha como novo)
+          tMap[rawName] = '';
+          tMeta[rawName] = { status: 'unmatched', candidates: [] };
+        }
+      }
+    }
+    setTeacherMapping(tMap);
+    setTeacherMatchMeta(tMeta);
+
+    // 3. Disciplinas (unifica acentos, caixa e abreviações contra o catálogo da escola)
+    const rawDiscSet = new Set<string>();
+    for (const e of result.entries) {
+      const d = (e.discipline || '').trim();
+      if (!e.fixedLabel && d) rawDiscSet.add(d);
+    }
+    for (const m of result.matrixItems || []) {
+      const d = (m.discipline || '').trim();
+      if (d) rawDiscSet.add(d);
+    }
+
+    const catalogByKey = new Map<string, string>();
+    for (const cat of existingCatalogDisciplines) {
+      const k = cleanDisciplineCompareKey(cat);
+      if (k) catalogByKey.set(k, cat);
+    }
+
+    const dMap: Record<string, string> = {};
+    // Também garante que grafias diferentes dentro do próprio arquivo (ex: "Matematica" e "Matemática") converjam para a mesma chave
+    const seenCanonicalByKey = new Map<string, string>();
+
+    for (const rawDisc of Array.from(rawDiscSet)) {
+      const cleanDisplay = stripOuterParentheses(rawDisc);
+      const cleanKey = cleanDisciplineCompareKey(cleanDisplay);
+      if (!cleanKey) continue;
+      // 3a. Já existe no catálogo da escola (ignorando acentos/caixa/pontuação)?
+      if (catalogByKey.has(cleanKey)) {
+        dMap[rawDisc] = catalogByKey.get(cleanKey)!;
+        continue;
+      }
+      // 3b. Abreviação ou grafia sem acento conhecida -> verifica se a forma canônica está no catálogo
+      const aliasCanonical = DISCIPLINE_ALIASES[cleanKey];
+      if (aliasCanonical) {
+        const aliasKey = cleanDisciplineCompareKey(aliasCanonical);
+        dMap[rawDisc] = catalogByKey.get(aliasKey) || aliasCanonical;
+        continue;
+      }
+      // 3c. Outra variação com mesmo texto sem acento dentro do arquivo?
+      if (seenCanonicalByKey.has(cleanKey)) {
+        dMap[rawDisc] = seenCanonicalByKey.get(cleanKey)!;
+        continue;
+      }
+      // Prefere a grafia limpa (sem parênteses externos residuais)
+      seenCanonicalByKey.set(cleanKey, cleanDisplay);
+      dMap[rawDisc] = cleanDisplay;
+    }
+    setDisciplineMapping(dMap);
   };
 
   const handleFile = async (file: File) => {
     setErrorMsg(null);
     setParsedResult(null);
+    setUploadedFile(file);
+    setSelectedSheetOption('__AUTO__');
 
     const lower = file.name.toLowerCase();
     const isPdf = lower.endsWith('.pdf') || file.type === 'application/pdf';
@@ -127,10 +384,11 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
           classes,
           workspace.periods || [],
           criteria,
-          (workspace.teachers || []).map(t => t.name)
+          registeredTeacherNames,
+          '__AUTO__'
         );
         setParsedResult(result);
-        initializeClassMapping(result.rawClassNames);
+        initializeAllMappings(result);
         if (result.matrixItems.length > 0) {
           setImportAuxSheets(true);
           setGenerateMatrixFromCells(false);
@@ -154,7 +412,19 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
           throw new Error(data?.error || 'Não foi possível interpretar o PDF enviado.');
         }
 
-        const entries = Array.isArray(data.entries) ? data.entries : [];
+        const rawEntries = Array.isArray(data.entries) ? data.entries : [];
+        const entries = rawEntries
+          .map((e: any) => {
+            const disc = stripOuterParentheses(String(e.discipline || '').trim());
+            const rawProf = stripOuterParentheses(String(e.teacherName || '').trim());
+            const prof = isNonTeacherSystemText(rawProf) ? '' : rawProf;
+            return {
+              ...e,
+              discipline: isNonTeacherSystemText(disc) ? '' : disc,
+              teacherName: prof,
+            };
+          })
+          .filter((e: any) => Boolean(e.fixedLabel) || Boolean(e.discipline));
         const rawClassNames = Array.from(
           new Set<string>(entries.map((e: any) => String(e.rawClassName || '').trim()).filter(Boolean))
         );
@@ -176,7 +446,7 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
           );
         }
         setParsedResult(result);
-        initializeClassMapping(rawClassNames);
+        initializeAllMappings(result);
       }
     } catch (err: any) {
       setErrorMsg(err?.message || 'Erro ao processar o arquivo selecionado.');
@@ -186,6 +456,87 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
     }
   };
 
+  // Reprocessa a planilha lendo APENAS a aba escolhida pelo usuário (ou volta para o modo automático)
+  const handleSelectSheet = async (sheetChoice: string) => {
+    if (!uploadedFile) return;
+    setErrorMsg(null);
+    setSelectedSheetOption(sheetChoice);
+    setIsSwitchingSheet(true);
+    try {
+      const result = await parseTimetableExcelFile(
+        uploadedFile,
+        classes,
+        workspace.periods || [],
+        criteria,
+        registeredTeacherNames,
+        sheetChoice
+      );
+      setParsedResult(result);
+      initializeAllMappings(result);
+      if (sheetChoice !== '__AUTO__') {
+        setImportAuxSheets(false);
+      } else if (result.matrixItems.length > 0) {
+        setImportAuxSheets(true);
+        setGenerateMatrixFromCells(false);
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || 'Erro ao ler a aba selecionada.');
+    } finally {
+      setIsSwitchingSheet(false);
+    }
+  };
+
+  // Resolve nome final do professor com base no mapeamento do usuário
+  const resolveTeacherName = (raw?: string): string => {
+    const clean = stripOuterParentheses((raw || '').trim());
+    if (!clean || isNonTeacherSystemText(clean)) return '';
+    const mapped = teacherMapping[clean] || teacherMapping[(raw || '').trim()];
+    if (!mapped) return '';
+    if (mapped.startsWith('__NEW__:')) return mapped.slice('__NEW__:'.length);
+    if (mapped === '__IGNORE__') return '';
+    return mapped;
+  };
+
+  // Resolve nome final da disciplina com base no mapeamento do usuário
+  const resolveDisciplineName = (raw?: string): string => {
+    const clean = (raw || '').trim();
+    if (!clean) return '';
+    return stripOuterParentheses((disciplineMapping[clean] || clean).trim());
+  };
+
+  const rawTeachersList = useMemo(
+    () =>
+      Object.keys(teacherMatchMeta).sort((a, b) => {
+        // Coloca os que precisam de atenção (ambiguous / unmatched) no topo!
+        const aUnresolved = !teacherMapping[a] ? 0 : 1;
+        const bUnresolved = !teacherMapping[b] ? 0 : 1;
+        if (aUnresolved !== bUnresolved) return aUnresolved - bUnresolved;
+        return a.localeCompare(b, 'pt-BR');
+      }),
+    [teacherMatchMeta, teacherMapping]
+  );
+
+  const unresolvedTeachersCount = useMemo(
+    () => rawTeachersList.filter(raw => !teacherMapping[raw]).length,
+    [rawTeachersList, teacherMapping]
+  );
+
+  const rawDisciplinesList = useMemo(
+    () => Object.keys(disciplineMapping).sort((a, b) => a.localeCompare(b, 'pt-BR')),
+    [disciplineMapping]
+  );
+
+  const disciplineOptionsForSelect = useMemo(() => {
+    const set = new Set<string>([
+      ...existingCatalogDisciplines,
+      ...Object.values(DISCIPLINE_ALIASES),
+      ...Object.values(disciplineMapping),
+    ]);
+    return Array.from(set)
+      .filter(Boolean)
+      .sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [existingCatalogDisciplines, disciplineMapping]);
+
   const mappedEntries = useMemo(() => {
     if (!parsedResult) return [];
     const classById = new Map<string, SchoolClass>(classes.map(c => [c.id, c]));
@@ -193,14 +544,18 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
       .map(entry => {
         const targetClassId = classMapping[entry.rawClassName];
         const targetClass = targetClassId ? classById.get(targetClassId) : undefined;
+        const resolvedProf = entry.fixedLabel ? '' : resolveTeacherName(entry.teacherName);
+        const resolvedDisc = entry.fixedLabel ? '' : resolveDisciplineName(entry.discipline);
         return {
           ...entry,
+          teacherName: resolvedProf,
+          discipline: resolvedDisc,
           targetClassId: targetClass?.id || '',
           targetClassName: targetClass?.name || '',
         };
       })
       .filter(e => Boolean(e.targetClassId));
-  }, [parsedResult, classMapping, classes]);
+  }, [parsedResult, classMapping, teacherMapping, disciplineMapping, classes]);
 
   const detectedUniqueTeachers = useMemo(() => {
     const map = new Map<string, string>();
@@ -213,12 +568,13 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
     }
     if (parsedResult) {
       for (const t of parsedResult.teachers) {
-        const key = normalizeTeacherKey(t.name);
-        if (key && !map.has(key)) map.set(key, t.name);
+        const resolved = resolveTeacherName(t.name);
+        const key = normalizeTeacherKey(resolved);
+        if (key && !map.has(key)) map.set(key, resolved);
       }
     }
     return Array.from(map.values());
-  }, [mappedEntries, parsedResult]);
+  }, [mappedEntries, parsedResult, teacherMapping]);
 
   const filteredPreviewEntries = useMemo(() => {
     return mappedEntries.filter(e => {
@@ -235,7 +591,7 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
 
   const regularCount = mappedEntries.length - fixedCount;
 
-  const unmappedCount = useMemo(() => {
+  const unmappedClassCount = useMemo(() => {
     if (!parsedResult) return 0;
     return parsedResult.rawClassNames.filter(raw => !classMapping[raw]).length;
   }, [parsedResult, classMapping]);
@@ -247,13 +603,20 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
       return;
     }
 
+    if (unresolvedTeachersCount > 0) {
+      setErrorMsg(
+        `Ainda há ${unresolvedTeachersCount} professor(es) sem correspondência selecionada. Selecione o professor correspondente na lista (ou escolha "Manter como novo") antes de confirmar.`
+      );
+      return;
+    }
+
     const teachingPeriods = (workspace.periods || []).filter(p => !p.isBreak && p.number > 0);
     const periodByNumber = new Map<number, TimetablePeriodDef>(
       teachingPeriods.map(p => [p.number, p])
     );
     const classById = new Map<string, SchoolClass>(classes.map(c => [c.id, c]));
 
-    // 1. Construir células da grade
+    // 1. Construir células da grade já com nomes de Professores e Disciplinas padronizados
     const nextCellMap = new Map<string, TimetableGridCell>();
     if (importMode === 'merge') {
       for (const existing of workspace.cells || []) {
@@ -307,19 +670,22 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
 
     const nextCells = Array.from(nextCellMap.values());
 
-    // 2. Professores (DB-PROF)
+    // 2. Professores (sem duplicação — respeita 100% o vínculo feito no mapeamento)
     let nextTeachers: TimetableTeacherProfile[] = [...(workspace.teachers || [])];
     const existingTeacherKeys = new Set(nextTeachers.map(t => normalizeTeacherKey(t.name)));
 
     if (importAuxSheets && parsedResult.teachers.length > 0) {
       for (const pt of parsedResult.teachers) {
-        const key = normalizeTeacherKey(pt.name);
+        const resolvedName = resolveTeacherName(pt.name);
+        const key = normalizeTeacherKey(resolvedName);
         if (!key || existingTeacherKeys.has(key)) continue;
         existingTeacherKeys.add(key);
+        const normArea = normalizeKnowledgeAreaCode(pt.area) || 'LGG';
         nextTeachers.push({
           id: `prof_imp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          name: pt.name,
-          area: pt.area || 'LGG',
+          name: resolvedName,
+          area: normArea,
+          areas: [normArea],
           multiplicaDay: pt.multiplicaDay,
           multiplicaPeriods: pt.multiplicaPeriods || [],
           dailyLimit: pt.dailyLimit || criteria.defaultTeacherDailyLimit || 7,
@@ -333,16 +699,15 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
         if (!key || existingTeacherKeys.has(key)) continue;
         existingTeacherKeys.add(key);
 
-        // Infere áreas iniciais a partir das disciplinas reais ministradas por este docente
         const areaSet = new Set<string>();
         for (const c of nextCells) {
           if (!c.fixedLabel && normalizeTeacherKey(c.teacherName) === key) {
-            const a = inferDisciplineArea(c.discipline, criteria);
-            if (a && a !== 'OUTROS') areaSet.add(a);
+            const a = normalizeKnowledgeAreaCode(inferDisciplineArea(c.discipline, criteria));
+            if (a) areaSet.add(a);
           }
         }
         const inferredAreas = Array.from(areaSet);
-        const primaryArea = inferredAreas[0] || 'OUTROS';
+        const primaryArea = inferredAreas[0] || 'LGG';
 
         nextTeachers.push({
           id: `prof_imp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -355,19 +720,20 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
       }
     }
 
-    // 3. ATPCA (se vieram nas abas da planilha Excel)
+    // 3. ATPCA
     let nextAtpca: AtpcaBlockRule[] = [...(workspace.atpcaRules || [])];
     if (importAuxSheets && parsedResult.atpcaRules.length > 0) {
       const existingAtpcaSig = new Set(
         nextAtpca.map(a => `${normalizeText(a.area)}__${a.dayOfWeek}__${(a.periodNumbers || []).join(',')}`)
       );
       for (const r of parsedResult.atpcaRules) {
-        const sig = `${normalizeText(r.area)}__${r.dayOfWeek}__${r.periods.join(',')}`;
+        const normArea = normalizeKnowledgeAreaCode(r.area) || r.area;
+        const sig = `${normalizeText(normArea)}__${r.dayOfWeek}__${r.periods.join(',')}`;
         if (existingAtpcaSig.has(sig)) continue;
         existingAtpcaSig.add(sig);
         nextAtpca.push({
           id: `atpca_imp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          area: r.area,
+          area: normArea,
           dayOfWeek: r.dayOfWeek,
           periodNumbers: r.periods,
           label: r.label,
@@ -375,7 +741,7 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
       }
     }
 
-    // 4. Matrizes Curriculares
+    // 4. Matrizes Curriculares (com professores e disciplinas já unificados)
     let nextMatrix: CurriculumMatrixItem[] = [...(workspace.matrix || [])];
     if (importAuxSheets && parsedResult.matrixItems.length > 0) {
       const importedMatrix: CurriculumMatrixItem[] = [];
@@ -383,22 +749,23 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
         const clsId = classMapping[m.rawClassName];
         const cls = clsId ? classById.get(clsId) : undefined;
         if (!cls) continue;
+        const resolvedDisc = resolveDisciplineName(m.discipline);
+        const resolvedProf = resolveTeacherName(m.teacherName);
         importedMatrix.push({
           id: `mat_imp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           category: m.category,
           classId: cls.id,
           className: cls.name,
-          discipline: m.discipline,
-          teacherName: m.teacherName,
+          discipline: resolvedDisc,
+          teacherName: resolvedProf,
           weeklyLessons: m.weeklyLessons,
-          hasPlatform: m.category === 'note' || hasPlatformKeyword(m.discipline, criteria),
+          hasPlatform: m.category === 'note' || hasPlatformKeyword(resolvedDisc, criteria),
         });
       }
       if (importedMatrix.length > 0) {
         nextMatrix = importMode === 'replace' ? importedMatrix : [...nextMatrix, ...importedMatrix];
       }
     } else if (generateMatrixFromCells) {
-      // Agrega contagem real das aulas regulares importadas por (turma + disciplina + professor)
       const countMap = new Map<
         string,
         {
@@ -466,7 +833,7 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden">
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden">
         {/* Header */}
         <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2.5">
@@ -476,7 +843,7 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
             <div>
               <h3 className="text-sm font-black">Importar Horário Atual (Excel ou PDF)</h3>
               <p className="text-[11px] text-slate-300">
-                Carregue sua planilha (.xlsx, .xls, .csv) ou PDF do horário atual para testar e gerenciar direto no sistema.
+                Vincula automaticamente turmas, disciplinas (ignorando acentos) e professores pelo primeiro nome para evitar duplicações.
               </p>
             </div>
           </div>
@@ -551,20 +918,20 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
                 <div className="p-4 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-1.5">
                   <h4 className="text-xs font-black text-emerald-950 flex items-center gap-1.5">
                     <FileSpreadsheet className="w-4 h-4 text-emerald-700" />
-                    <span>Leitura de Planilha Excel / Google Sheets</span>
+                    <span>Vínculo Inteligente (Zero Duplicação)</span>
                   </h4>
                   <p className="text-[11px] text-emerald-900 leading-relaxed">
-                    Reconhece automaticamente sua planilha no formato <strong>GRADE COMPLETA</strong> (turmas nas colunas), <strong>Painel por Turma</strong> (dias nas colunas) ou <strong>Lista Tabular</strong>. Se a planilha contiver abas de <strong>Matrizes, DB-PROF ou ATPCA</strong>, também permite importar tudo junto!
+                    Mesmo que a planilha contenha apenas o <strong>primeiro nome do professor</strong> ou matérias sem acento/abreviadas, o sistema vincula automaticamente ao cadastro da escola e solicita confirmação caso haja homônimos ou nomes novos.
                   </p>
                 </div>
 
                 <div className="p-4 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-1.5">
                   <h4 className="text-xs font-black text-indigo-950 flex items-center gap-1.5">
                     <FileText className="w-4 h-4 text-indigo-700" />
-                    <span>Leitura de Horário em PDF</span>
+                    <span>Leitura de Excel, CSV ou PDF</span>
                   </h4>
                   <p className="text-[11px] text-indigo-900 leading-relaxed">
-                    Extrai exatamente as aulas, disciplinas, professores e atividades fixas presentes nas tabelas do PDF, apresentando a prévia completa e o mapeamento de turmas para sua revisão antes de gravar.
+                    Extrai aulas, disciplinas, professores e atividades fixas, exibindo o mapeamento de turmas, professores e disciplinas para conferência antes de gravar.
                   </p>
                 </div>
               </div>
@@ -596,7 +963,7 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
             </div>
           )}
 
-          {/* ETAPA 2: PRÉVIA & MAPEAMENTO */}
+          {/* ETAPA 2: PRÉVIA & MAPEAMENTOS (TURMAS, PROFESSORES E DISCIPLINAS) */}
           {parsedResult && !isLoading && (
             <div className="space-y-4">
               {/* Arquivo carregado + botão trocar */}
@@ -618,6 +985,8 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
                   type="button"
                   onClick={() => {
                     setParsedResult(null);
+                    setUploadedFile(null);
+                    setSelectedSheetOption('__AUTO__');
                     setErrorMsg(null);
                   }}
                   className="px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-xs font-bold text-slate-700 flex items-center gap-1.5 cursor-pointer"
@@ -626,6 +995,85 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
                   <span>Enviar Outro Arquivo</span>
                 </button>
               </div>
+
+              {/* Seletor de Aba Única da Planilha Excel */}
+              {parsedResult.sourceType === 'excel' && parsedResult.sheetsDetected.length > 0 && (
+                <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-black text-indigo-950 uppercase flex items-center gap-1.5">
+                        <FileSpreadsheet className="w-4 h-4 text-indigo-600" />
+                        <span>
+                          Aba da Planilha para Importar ({parsedResult.sheetsDetected.length}{' '}
+                          {parsedResult.sheetsDetected.length === 1 ? 'aba encontrada' : 'abas encontradas'})
+                        </span>
+                      </p>
+                      <p className="text-[11px] text-indigo-800/80 mt-0.5">
+                        {selectedSheetOption === '__AUTO__'
+                          ? `Modo automático ativo${parsedResult.selectedSheet ? ` (lendo grade de "${parsedResult.selectedSheet}")` : ''}. Clique em uma aba abaixo para importar apenas ela.`
+                          : `Importando exclusivamente a aba "${selectedSheetOption}" (todas as demais abas são ignoradas).`}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {isSwitchingSheet && (
+                        <Loader2 className="w-4 h-4 text-indigo-600 animate-spin" />
+                      )}
+                      <select
+                        value={selectedSheetOption}
+                        onChange={e => handleSelectSheet(e.target.value)}
+                        disabled={isSwitchingSheet}
+                        className="px-2.5 py-1.5 rounded-lg border border-indigo-300 bg-white text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                      >
+                        <option value="__AUTO__">Automático (aba principal detectada)</option>
+                        {parsedResult.sheetsDetected.map(sheetName => (
+                          <option key={sheetName} value={sheetName}>
+                            Importar apenas a aba: {sheetName}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {/* Lista visual de todas as abas detectadas para seleção em 1 clique */}
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isSwitchingSheet}
+                      onClick={() => handleSelectSheet('__AUTO__')}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                        selectedSheetOption === '__AUTO__'
+                          ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-400 hover:text-indigo-700'
+                      }`}
+                    >
+                      Automático
+                    </button>
+                    {parsedResult.sheetsDetected.map(sheetName => {
+                      const isActive = selectedSheetOption === sheetName;
+                      const isAutoPicked =
+                        selectedSheetOption === '__AUTO__' && parsedResult.selectedSheet === sheetName;
+                      return (
+                        <button
+                          key={sheetName}
+                          type="button"
+                          disabled={isSwitchingSheet}
+                          onClick={() => handleSelectSheet(sheetName)}
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer ${
+                            isActive
+                              ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                              : isAutoPicked
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:border-indigo-400'
+                              : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-400 hover:text-indigo-700'
+                          }`}
+                        >
+                          {sheetName}
+                          {isAutoPicked ? ' (detectada)' : ''}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {/* Avisos */}
               {parsedResult.warnings.length > 0 && (
@@ -653,12 +1101,30 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
                 <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200">
                   <p className="text-[10px] font-bold uppercase text-emerald-700">Turmas Mapeadas</p>
                   <p className="text-xl font-black text-emerald-950">
-                    {parsedResult.rawClassNames.length - unmappedCount}/{parsedResult.rawClassNames.length}
+                    {parsedResult.rawClassNames.length - unmappedClassCount}/{parsedResult.rawClassNames.length}
                   </p>
                 </div>
-                <div className="p-3 rounded-xl bg-purple-50 border border-purple-200">
-                  <p className="text-[10px] font-bold uppercase text-purple-700">Professores</p>
-                  <p className="text-xl font-black text-purple-950">{detectedUniqueTeachers.length}</p>
+                <div
+                  className={`p-3 rounded-xl border ${
+                    unresolvedTeachersCount > 0
+                      ? 'bg-amber-50 border-amber-300'
+                      : 'bg-purple-50 border-purple-200'
+                  }`}
+                >
+                  <p
+                    className={`text-[10px] font-bold uppercase ${
+                      unresolvedTeachersCount > 0 ? 'text-amber-800' : 'text-purple-700'
+                    }`}
+                  >
+                    Professores Vinculados
+                  </p>
+                  <p
+                    className={`text-xl font-black ${
+                      unresolvedTeachersCount > 0 ? 'text-amber-950' : 'text-purple-950'
+                    }`}
+                  >
+                    {rawTeachersList.length - unresolvedTeachersCount}/{rawTeachersList.length}
+                  </p>
                 </div>
               </div>
 
@@ -687,16 +1153,181 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
                 </div>
               )}
 
-              {/* Mapeamento de Turmas */}
+              {/* 1. Mapeamento de Professores (Primeiro Nome -> Nome Completo da Escola) */}
+              {rawTeachersList.length > 0 && (
+                <div
+                  className={`rounded-xl border overflow-hidden ${
+                    unresolvedTeachersCount > 0 ? 'border-amber-300' : 'border-slate-200'
+                  }`}
+                >
+                  <div
+                    className={`px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2 ${
+                      unresolvedTeachersCount > 0
+                        ? 'bg-amber-50 border-amber-200'
+                        : 'bg-slate-50 border-slate-200'
+                    }`}
+                  >
+                    <h4 className="text-xs font-black text-slate-800 uppercase flex items-center gap-1.5">
+                      <Users className="w-4 h-4 text-indigo-600" />
+                      <span>Mapeamento de Professores (Planilha → Equipe da Escola)</span>
+                    </h4>
+                    {unresolvedTeachersCount > 0 ? (
+                      <span className="text-[11px] font-black text-amber-800 flex items-center gap-1">
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        <span>
+                          {unresolvedTeachersCount} professor(es) aguardando seleção
+                        </span>
+                      </span>
+                    ) : (
+                      <span className="text-[11px] font-bold text-emerald-700 flex items-center gap-1">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Todos vinculados sem duplicação
+                      </span>
+                    )}
+                  </div>
+                  <div className="p-3 grid grid-cols-1 md:grid-cols-2 gap-2.5 max-h-60 overflow-y-auto">
+                    {rawTeachersList.map(raw => {
+                      const selectedVal = teacherMapping[raw] || '';
+                      const meta = teacherMatchMeta[raw];
+                      const needsAction = !selectedVal;
+                      return (
+                        <div
+                          key={raw}
+                          className={`p-2.5 rounded-lg border space-y-1.5 text-xs ${
+                            needsAction
+                              ? 'bg-amber-50/80 border-amber-300'
+                              : 'bg-emerald-50/30 border-emerald-200'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-black text-slate-900 truncate" title={raw}>
+                              {raw}
+                            </span>
+                            {meta?.status === 'first_name' && selectedVal && !selectedVal.startsWith('__NEW__:') && (
+                              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded">
+                                Vinculado pelo 1º nome
+                              </span>
+                            )}
+                            {meta?.status === 'ambiguous' && needsAction && (
+                              <span className="text-[10px] font-bold text-amber-900 bg-amber-200 px-1.5 py-0.5 rounded">
+                                Mais de 1 com este nome — selecione
+                              </span>
+                            )}
+                            {meta?.status === 'unmatched' && needsAction && (
+                              <span className="text-[10px] font-bold text-rose-800 bg-rose-100 px-1.5 py-0.5 rounded">
+                                Não encontrado — selecione
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <ArrowRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <select
+                              value={selectedVal}
+                              onChange={e =>
+                                setTeacherMapping(prev => ({ ...prev, [raw]: e.target.value }))
+                              }
+                              className={`flex-1 min-w-0 px-2 py-1 text-[11px] font-semibold bg-white border rounded-md ${
+                                needsAction ? 'border-amber-400 text-amber-950' : 'border-slate-200 text-slate-800'
+                              }`}
+                            >
+                              <option value="">— Selecione o professor da escola —</option>
+                              {meta?.candidates && meta.candidates.length > 1 && (
+                                <optgroup label="Sugestões com mesmo primeiro nome">
+                                  {meta.candidates.map(cand => (
+                                    <option key={`cand-${cand}`} value={cand}>
+                                      {cand}
+                                    </option>
+                                  ))}
+                                </optgroup>
+                              )}
+                              <optgroup label="Professores cadastrados na escola">
+                                {registeredTeacherNames.map(regName => (
+                                  <option key={regName} value={regName}>
+                                    {regName}
+                                  </option>
+                                ))}
+                              </optgroup>
+                              <optgroup label="Outras opções">
+                                <option value={`__NEW__:${raw}`}>
+                                  Manter como novo professor: "{raw}"
+                                </option>
+                                <option value="__IGNORE__">Deixar sem professor</option>
+                              </optgroup>
+                            </select>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* 2. Mapeamento de Disciplinas (Evita Duplicações por Acento/Grafia) */}
+              {rawDisciplinesList.length > 0 && (
+                <div className="rounded-xl border border-slate-200 overflow-hidden">
+                  <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs font-black text-slate-800 uppercase flex items-center gap-1.5">
+                      <BookOpen className="w-4 h-4 text-teal-600" />
+                      <span>Padronização de Disciplinas ({rawDisciplinesList.length} detectadas)</span>
+                    </h4>
+                    <span className="text-[11px] font-semibold text-teal-700">
+                      Acentos e abreviações unificados automaticamente
+                    </span>
+                  </div>
+                  <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-48 overflow-y-auto">
+                    {rawDisciplinesList.map(rawDisc => {
+                      const mappedDisc = disciplineMapping[rawDisc] || rawDisc;
+                      const wasNormalized = rawDisc !== mappedDisc;
+                      return (
+                        <div
+                          key={rawDisc}
+                          className={`p-2 rounded-lg border flex items-center gap-1.5 text-xs ${
+                            wasNormalized
+                              ? 'bg-teal-50/50 border-teal-200'
+                              : 'bg-slate-50/60 border-slate-200'
+                          }`}
+                        >
+                          <span
+                            className="font-bold text-slate-700 truncate min-w-[70px] max-w-[100px]"
+                            title={rawDisc}
+                          >
+                            {rawDisc}
+                          </span>
+                          <ArrowRight className="w-3 h-3 text-slate-400 shrink-0" />
+                          <select
+                            value={mappedDisc}
+                            onChange={e =>
+                              setDisciplineMapping(prev => ({ ...prev, [rawDisc]: e.target.value }))
+                            }
+                            className="flex-1 min-w-0 px-2 py-1 text-[11px] font-semibold bg-white border border-slate-200 rounded-md"
+                          >
+                            {!disciplineOptionsForSelect.includes(rawDisc) && (
+                              <option value={rawDisc}>{rawDisc} (original)</option>
+                            )}
+                            {disciplineOptionsForSelect.map(opt => (
+                              <option key={opt} value={opt}>
+                                {opt}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* 3. Mapeamento de Turmas */}
               {parsedResult.rawClassNames.length > 0 && (
                 <div className="rounded-xl border border-slate-200 overflow-hidden">
                   <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
                     <h4 className="text-xs font-black text-slate-800 uppercase">
                       Mapeamento de Turmas (Arquivo → Sistema)
                     </h4>
-                    {unmappedCount > 0 ? (
+                    {unmappedClassCount > 0 ? (
                       <span className="text-[11px] font-bold text-amber-700">
-                        {unmappedCount} turma(s) sem vínculo automático
+                        {unmappedClassCount} turma(s) sem vínculo automático
                       </span>
                     ) : (
                       <span className="text-[11px] font-bold text-emerald-700 flex items-center gap-1">
@@ -705,7 +1336,7 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
                       </span>
                     )}
                   </div>
-                  <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-48 overflow-y-auto">
+                  <div className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-44 overflow-y-auto">
                     {parsedResult.rawClassNames.map(raw => {
                       const mappedId = classMapping[raw] || '';
                       return (
@@ -789,7 +1420,7 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
                         checked={generateMatrixFromCells}
                         onChange={e => setGenerateMatrixFromCells(e.target.checked)}
                       />
-                      <span>Gerar cargas semanais nas Matrizes a partir deste horário (ativa Conferências e Dominó)</span>
+                      <span>Gerar cargas semanais nas Matrizes a partir deste horário (ativa Conferências)</span>
                     </label>
                   )}
                 </div>
@@ -879,25 +1510,38 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-xs font-bold text-slate-700 cursor-pointer"
-          >
-            Cancelar
-          </button>
-          {parsedResult && !isLoading && (
+        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2 shrink-0">
+          <div className="text-[11px] font-semibold text-amber-800">
+            {parsedResult && unresolvedTeachersCount > 0 && (
+              <span className="flex items-center gap-1">
+                <AlertTriangle className="w-3.5 h-3.5" />
+                Selecione o nome correspondente para os {unresolvedTeachersCount} professor(es) pendente(s) acima.
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={handleConfirm}
-              disabled={mappedEntries.length === 0 && (!importAuxSheets || parsedResult.matrixItems.length === 0)}
-              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
+              onClick={onClose}
+              className="px-4 py-2 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 text-xs font-bold text-slate-700 cursor-pointer"
             >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>Confirmar e Importar Horário ({mappedEntries.length})</span>
+              Cancelar
             </button>
-          )}
+            {parsedResult && !isLoading && (
+              <button
+                type="button"
+                onClick={handleConfirm}
+                disabled={
+                  unresolvedTeachersCount > 0 ||
+                  (mappedEntries.length === 0 && (!importAuxSheets || parsedResult.matrixItems.length === 0))
+                }
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs cursor-pointer disabled:opacity-50"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Confirmar e Importar Horário ({mappedEntries.length})</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
     </div>

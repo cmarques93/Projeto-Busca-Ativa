@@ -187,6 +187,32 @@ export function generateJustifiedAbsenceSequence(params: {
   return records;
 }
 
+// Índice em WeakMap (O(1) por estudante) para evitar varredura O(N*M) em todos os registros de chamada
+const absenceIndexByRecordsRef = new WeakMap<AttendanceRecord[], Map<string, AttendanceRecord[]>>();
+
+function getStudentAbsenceRecords(
+  records: AttendanceRecord[],
+  studentId: string
+): AttendanceRecord[] | undefined {
+  let index = absenceIndexByRecordsRef.get(records);
+  if (!index) {
+    index = new Map<string, AttendanceRecord[]>();
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      if (!r || !r.studentId) continue;
+      if (r.status !== 'atestado_medico' && r.status !== 'falta_justificada') continue;
+      let bucket = index.get(r.studentId);
+      if (!bucket) {
+        bucket = [];
+        index.set(r.studentId, bucket);
+      }
+      bucket.push(r);
+    }
+    absenceIndexByRecordsRef.set(records, index);
+  }
+  return index.get(studentId);
+}
+
 /**
  * Localiza se o estudante possui atestado médico ou falta justificada em vigência na data informada.
  * Suporta busca por data exata ou por intervalo de vigência (startDate até endDate).
@@ -198,12 +224,11 @@ export function findActiveAbsenceForDate(
 ): AttendanceRecord | undefined {
   if (!records || !studentId || !targetDate) return undefined;
 
+  const studentAbsences = getStudentAbsenceRecords(records, studentId);
+  if (!studentAbsences || studentAbsences.length === 0) return undefined;
+
   // 1. Prioriza correspondência de data exata
-  const exact = records.find(r => 
-    r.studentId === studentId &&
-    (r.status === 'atestado_medico' || r.status === 'falta_justificada') &&
-    r.date === targetDate
-  );
+  const exact = studentAbsences.find(r => r.date === targetDate);
   if (exact) {
     if (exact.status === 'atestado_medico') {
       const total = exact.medicalDays || exact.durationDays || 1;
@@ -245,9 +270,7 @@ export function findActiveAbsenceForDate(
   }
 
   // 2. Procura em registros com intervalo de vigência que englobem a targetDate
-  for (const r of records) {
-    if (r.studentId !== studentId) continue;
-    
+  for (const r of studentAbsences) {
     if (r.status === 'atestado_medico' && r.medicalStartDate && r.medicalEndDate) {
       if (targetDate >= r.medicalStartDate && targetDate <= r.medicalEndDate) {
         const total = r.medicalDays || r.durationDays || 1;

@@ -15,29 +15,38 @@
         "directorName": { "type": "string" },
         "active": { "type": "boolean" },
         "modules": { "type": "object" },
+        "anoVigente": { "type": "number" },
+        "ano2027Liberado": { "type": "boolean" },
+        "perfilAcesso2027": { "type": "string", "enum": ["apenas_gestao_master", "toda_escola"] },
+        "ciclo2026EncerradoEm": { "type": "string" },
         "createdAt": { "type": "string" }
       },
       "required": ["id", "name", "active"]
     },
     "UserAccount": {
       "title": "UserAccount",
-      "description": "Operador escolar vinculado a uma unidade escolar ou administrador global.",
+      "description": "Operador escolar autenticado exclusivamente por E-mail Google e vinculado ao UID do Firebase Auth.",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
+        "uid": { "type": "string" },
+        "linkedFromId": { "type": "string" },
         "name": { "type": "string" },
+        "email": { "type": "string" },
         "username": { "type": "string" },
-        "role": { "type": "string" },
+        "role": { "type": "string", "enum": ["super_admin", "admin_escola", "admin", "gestao_paac", "aoe", "professor"] },
         "roleLabel": { "type": "string" },
-        "pin": { "type": "string" },
         "active": { "type": "boolean" },
         "schoolId": { "type": "string" },
+        "defaultSchoolId": { "type": "string" },
         "isUniversal": { "type": "boolean" },
+        "isAeeSpecialist": { "type": "boolean" },
+        "anoLetivo": { "type": "number" },
         "notes": { "type": "string" },
         "createdAt": { "type": "string" },
         "lastLogin": { "type": "string" }
       },
-      "required": ["id", "name", "role", "active"]
+      "required": ["id", "name", "email", "role", "active"]
     },
     "SchoolClass": {
       "title": "SchoolClass",
@@ -51,6 +60,7 @@
         "shift": { "type": "string" },
         "teacher": { "type": "string" },
         "totalStudents": { "type": "number" },
+        "anoLetivo": { "type": "number" },
         "active": { "type": "boolean" }
       },
       "required": ["id", "schoolId", "name"]
@@ -62,6 +72,7 @@
       "properties": {
         "id": { "type": "string" },
         "schoolId": { "type": "string" },
+        "anoLetivo": { "type": "number" },
         "name": { "type": "string" },
         "ra": { "type": "string" },
         "classId": { "type": "string" },
@@ -80,6 +91,7 @@
       "properties": {
         "id": { "type": "string" },
         "schoolId": { "type": "string" },
+        "anoLetivo": { "type": "number" },
         "studentId": { "type": "string" },
         "classId": { "type": "string" },
         "date": { "type": "string" },
@@ -95,6 +107,7 @@
       "properties": {
         "id": { "type": "string" },
         "schoolId": { "type": "string" },
+        "anoLetivo": { "type": "number" },
         "studentId": { "type": "string" },
         "studentName": { "type": "string" },
         "channel": { "type": "string" },
@@ -111,6 +124,7 @@
       "properties": {
         "id": { "type": "string" },
         "schoolId": { "type": "string" },
+        "anoLetivo": { "type": "number" },
         "studentId": { "type": "string" },
         "studentName": { "type": "string" },
         "priority": { "type": "string" },
@@ -127,6 +141,7 @@
       "properties": {
         "id": { "type": "string" },
         "schoolId": { "type": "string" },
+        "anoLetivo": { "type": "number" },
         "studentId": { "type": "string" },
         "studentName": { "type": "string" },
         "type": { "type": "string" },
@@ -143,6 +158,7 @@
       "properties": {
         "id": { "type": "string" },
         "schoolId": { "type": "string" },
+        "anoLetivo": { "type": "number" },
         "data": { "type": "string" },
         "aula": { "type": "string" },
         "turma": { "type": "string" },
@@ -162,6 +178,7 @@
       "properties": {
         "id": { "type": "string" },
         "schoolId": { "type": "string" },
+        "anoLetivo": { "type": "number" },
         "estudante": { "type": "string" },
         "data": { "type": "string" },
         "relato": { "type": "string" }
@@ -212,6 +229,297 @@
         "role": { "type": "string" }
       },
       "required": ["email", "role"]
+    },
+    "PrioritizedCurriculumEntry": {
+      "title": "PrioritizedCurriculumEntry",
+      "description": "Guia do Currículo Priorizado carregado pelo perfil Master com Aprendizagens Essenciais, Habilidades, Aulas, SARESP e Prova Paulista.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "anoLetivo": { "type": "number" },
+        "bimestre": { "type": "string", "enum": ["1B", "2B", "3B", "4B"] },
+        "anoSerie": { "type": "string", "maxLength": 80 },
+        "componenteCurricular": { "type": "string", "maxLength": 120 },
+        "arquivoOrigem": { "type": "string", "maxLength": 240 },
+        "publicadoPor": { "type": "string", "maxLength": 200 },
+        "atualizadoEm": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["id", "schoolId", "anoLetivo", "bimestre", "anoSerie", "componenteCurricular"]
+    },
+    "PlanningDeadline": {
+      "title": "PlanningDeadline",
+      "description": "Prazo de entrega configurado pela Coordenação Pedagógica para Plano de Ensino, Guia de Aprendizagem ou Plano de Aula Quinzenal.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "anoLetivo": { "type": "number" },
+        "bimestre": { "type": "string", "enum": ["1B", "2B", "3B", "4B"] },
+        "tipoDocumento": { "type": "string", "enum": ["plano_ensino", "guia_aprendizagem", "plano_aula_quinzenal"] },
+        "titulo": { "type": "string", "maxLength": 200 },
+        "dataLimiteEntrega": { "type": "string", "maxLength": 40 },
+        "ativo": { "type": "boolean" },
+        "atualizadoEm": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["id", "schoolId", "bimestre", "tipoDocumento", "titulo", "dataLimiteEntrega"]
+    },
+    "PlanningDocument": {
+      "title": "PlanningDocument",
+      "description": "Documento pedagógico docente (Plano de Ensino, Guia de Aprendizagem ou Plano de Aula Quinzenal) com fluxo de validação pela Coordenação.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "tipo": { "type": "string", "enum": ["plano_ensino", "guia_aprendizagem", "plano_aula_quinzenal"] },
+        "anoLetivo": { "type": "number" },
+        "bimestre": { "type": "string", "enum": ["1B", "2B", "3B", "4B"] },
+        "componenteCurricular": { "type": "string", "maxLength": 120 },
+        "anoSerie": { "type": "string", "maxLength": 80 },
+        "turmaNome": { "type": "string", "maxLength": 120 },
+        "professorNome": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["rascunho", "enviado", "ajuste_solicitado", "validado"] },
+        "comentarioCoordenacao": { "type": "string", "maxLength": 4000 },
+        "atualizadoEm": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["id", "schoolId", "tipo", "bimestre", "componenteCurricular", "professorNome", "status"]
+    },
+    "TeacherAgendaEntry": {
+      "title": "TeacherAgendaEntry",
+      "description": "Registro livre na Agenda Docente indicando a atividade/função realizada pelo professor.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "anoLetivo": { "type": "number" },
+        "professorNome": { "type": "string", "maxLength": 200 },
+        "data": { "type": "string", "maxLength": 40 },
+        "horaInicio": { "type": "string", "maxLength": 20 },
+        "horaFim": { "type": "string", "maxLength": 20 },
+        "periodoLabel": { "type": "string", "maxLength": 80 },
+        "descricaoLivre": { "type": "string", "maxLength": 2000 },
+        "local": { "type": "string", "maxLength": 160 },
+        "recorrente": { "type": "boolean" },
+        "concluido": { "type": "boolean" },
+        "atualizadoEm": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["id", "schoolId", "professorNome", "data", "descricaoLivre"]
+    },
+    "BimesterSynthesisSheet": {
+      "title": "BimesterSynthesisSheet",
+      "description": "Planilha colaborativa de Síntese Bimestral por turma e bimestre (médias por componente, controle de lançamento na Sala do Futuro e notas do Conselho de Classe).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "anoLetivo": { "type": "number" },
+        "bimestre": { "type": "string", "enum": ["1B", "2B", "3B", "4B"] },
+        "classId": { "type": "string", "maxLength": 128 },
+        "className": { "type": "string", "maxLength": 120 },
+        "gradeSeries": { "type": "string", "maxLength": 80 },
+        "mediaCorte": { "type": "number" },
+        "fechado": { "type": "boolean" },
+        "atualizadoPor": { "type": "string", "maxLength": 200 },
+        "atualizadoEm": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["id", "schoolId", "anoLetivo", "bimestre", "classId", "className", "mediaCorte"]
+    },
+    "SchoolNotification": {
+      "title": "SchoolNotification",
+      "description": "Notificação em tempo real entre perfis da unidade escolar (ocorrências, mediações, substituições, prazos de planejamento, busca ativa, portaria, equipamentos e síntese bimestral).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "category": {
+          "type": "string",
+          "enum": [
+            "ocorrencia",
+            "mediacao",
+            "substituicao",
+            "planejamento",
+            "busca_ativa",
+            "portaria",
+            "equipamentos",
+            "sintese",
+            "comunicado"
+          ]
+        },
+        "priority": { "type": "string", "enum": ["alta", "media", "baixa"] },
+        "title": { "type": "string", "maxLength": 200 },
+        "message": { "type": "string", "maxLength": 1200 },
+        "createdBy": { "type": "string", "maxLength": 200 },
+        "createdByRole": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "maxLength": 60 },
+        "actionModule": { "type": "string", "maxLength": 60 },
+        "actionSubTab": { "type": "string", "maxLength": 60 },
+        "actionLabel": { "type": "string", "maxLength": 80 },
+        "referenceId": { "type": "string", "maxLength": 140 }
+      },
+      "required": ["id", "schoolId", "category", "priority", "title", "message", "createdBy", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Registro imutável de auditoria LGPD (visualização de dossiês, vulnerabilidades, atestados, Conselho Tutelar, ocorrências e exportações).",
+      "type": "object",
+      "properties": {
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userEmail": { "type": "string", "maxLength": 200 },
+        "userRole": {
+          "type": "string",
+          "enum": ["super_admin", "admin_escola", "admin", "gestao_paac", "aoe", "professor"]
+        },
+        "acao": { "type": "string", "maxLength": 80 },
+        "modulo": { "type": "string", "maxLength": 80 },
+        "registroId": { "type": "string", "maxLength": 160 },
+        "detalhes": { "type": "string", "maxLength": 1000 },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schoolId", "userId", "userEmail", "userRole", "acao", "modulo", "registroId", "detalhes", "timestamp"]
+    },
+    "InternalAnnouncement": {
+      "title": "InternalAnnouncement",
+      "description": "Comunicado interno publicado no Mural do Painel Inicial, isolado por unidade escolar (schoolId).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "title": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 3000 },
+        "category": { "type": "string", "enum": ["urgente", "pedagogico", "administrativo"] },
+        "audience": { "type": "string", "enum": ["todos", "professores", "gestao_secretaria"] },
+        "expiresAt": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "maxLength": 60 },
+        "createdByUid": { "type": "string", "maxLength": 128 },
+        "createdByOperatorId": { "type": "string", "maxLength": 128 },
+        "createdByName": { "type": "string", "maxLength": 200 },
+        "createdByRole": {
+          "type": "string",
+          "enum": ["super_admin", "admin_escola", "admin", "gestao_paac", "aoe", "professor"]
+        },
+        "active": { "type": "boolean" }
+      },
+      "required": ["id", "schoolId", "title", "message", "category", "audience", "expiresAt", "createdAt", "createdByUid", "createdByName", "createdByRole", "active"]
+    },
+    "AnnouncementReadReceipt": {
+      "title": "AnnouncementReadReceipt",
+      "description": "Registro individual de confirmação de ciência ('Li e estou ciente') de um servidor em um comunicado interno.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "announcementId": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "operatorId": { "type": "string", "maxLength": 128 },
+        "nome": { "type": "string", "maxLength": 200 },
+        "perfil": {
+          "type": "string",
+          "enum": ["super_admin", "admin_escola", "admin", "gestao_paac", "aoe", "professor"]
+        },
+        "roleLabel": { "type": "string", "maxLength": 120 },
+        "confirmedAt": { "type": "string", "maxLength": 60 }
+      },
+      "required": ["id", "announcementId", "schoolId", "uid", "nome", "perfil", "confirmedAt"]
+    },
+    "TutoriaRegistro": {
+      "title": "TutoriaRegistro",
+      "description": "Registro de atendimento de Tutoria PEI por estudante e ano letivo.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "anoLetivo": { "type": "number" },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 200 },
+        "classId": { "type": "string", "maxLength": 128 },
+        "className": { "type": "string", "maxLength": 120 },
+        "tutorId": { "type": "string", "maxLength": 128 },
+        "tutorName": { "type": "string", "maxLength": 200 },
+        "data": { "type": "string", "maxLength": 40 },
+        "dimensao": { "type": "string", "maxLength": 80 },
+        "resumo": { "type": "string", "maxLength": 4000 },
+        "sigiloso": { "type": "boolean" }
+      },
+      "required": ["id", "schoolId", "anoLetivo", "studentId", "data", "dimensao"]
+    },
+    "TutoriaVaga": {
+      "title": "TutoriaVaga",
+      "description": "Configuração de vagas por tutor no Dia da Escolha (Tutoria PEI).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "anoLetivo": { "type": "number" },
+        "tutorId": { "type": "string", "maxLength": 128 },
+        "tutorName": { "type": "string", "maxLength": 200 },
+        "limiteVagas": { "type": "number" },
+        "vagasOcupadas": { "type": "number" },
+        "ativo": { "type": "boolean" }
+      },
+      "required": ["id", "schoolId", "anoLetivo", "tutorId", "tutorName", "limiteVagas", "ativo"]
+    },
+    "TutoriaEscolha": {
+      "title": "TutoriaEscolha",
+      "description": "Escolha de professor tutor registrada no Dia da Escolha e auditada pela gestão.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "anoLetivo": { "type": "number" },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 200 },
+        "tutorId": { "type": "string", "maxLength": 128 },
+        "tutorName": { "type": "string", "maxLength": 200 },
+        "status": { "type": "string", "enum": ["pendente_auditoria", "validado", "ajustado"] }
+      },
+      "required": ["id", "schoolId", "anoLetivo", "studentId", "tutorId", "status"]
+    },
+    "EducacaoEspecialPlano": {
+      "title": "EducacaoEspecialPlano",
+      "description": "Plano PAEE sigiloso (pode conter observacoesSigilosas / dados clínicos — acesso restrito LGPD).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "anoLetivo": { "type": "number" },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 200 },
+        "className": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["ativo", "em_revisao", "concluido"] },
+        "observacoesSigilosas": { "type": "string", "maxLength": 8000 }
+      },
+      "required": ["id", "schoolId", "anoLetivo", "studentId", "status"]
+    },
+    "EducacaoEspecialGuiaDua": {
+      "title": "EducacaoEspecialGuiaDua",
+      "description": "Projeção pedagógica sanitizada do Guia DUA (proibidos dados clínicos ou observacoesSigilosas) legível por docentes da escola.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "anoLetivo": { "type": "number" },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "studentName": { "type": "string", "maxLength": 200 },
+        "className": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["ativo", "em_revisao", "concluido"] }
+      },
+      "required": ["id", "schoolId", "anoLetivo", "studentId", "status"]
+    },
+    "EducacaoEspecialAtendimento": {
+      "title": "EducacaoEspecialAtendimento",
+      "description": "Registro sigiloso de Diário AEE, Devolutiva Familiar ou Rede de Apoio (acesso restrito LGPD).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "schoolId": { "type": "string", "maxLength": 100 },
+        "anoLetivo": { "type": "number" },
+        "studentId": { "type": "string", "maxLength": 128 },
+        "tipo": { "type": "string", "enum": ["aee_sala_recursos", "devolutiva_familia", "rede_apoio", "articulacao_docente"] },
+        "data": { "type": "string", "maxLength": 40 },
+        "sigiloso": { "type": "boolean" }
+      },
+      "required": ["id", "schoolId", "anoLetivo", "studentId", "tipo", "data"]
     }
   },
   "firestore": {
@@ -234,6 +542,62 @@
     "/schools/{schoolId}/tablets_agendamentos/{agendamentoId}": {
       "schema": { "$ref": "#/entities/TabletAgendamento" },
       "description": "Subcoleção escalável de reservas de equipamentos por escola."
+    },
+    "/schools/{schoolId}/curriculo_priorizado/{entryId}": {
+      "schema": { "$ref": "#/entities/PrioritizedCurriculumEntry" },
+      "description": "Subcoleção da base oficial do Guia do Currículo Priorizado publicada pelo perfil Master por escola."
+    },
+    "/schools/{schoolId}/planejamento_prazos/{deadlineId}": {
+      "schema": { "$ref": "#/entities/PlanningDeadline" },
+      "description": "Subcoleção de prazos de entrega de planejamento configurados pela Coordenação por escola."
+    },
+    "/schools/{schoolId}/planejamento_docs/{docId}": {
+      "schema": { "$ref": "#/entities/PlanningDocument" },
+      "description": "Subcoleção de Planos de Ensino, Guias de Aprendizagem e Planos de Aula Quinzenais por escola."
+    },
+    "/schools/{schoolId}/agenda_docente/{entryId}": {
+      "schema": { "$ref": "#/entities/TeacherAgendaEntry" },
+      "description": "Subcoleção de registros livres da Agenda Docente por escola."
+    },
+    "/schools/{schoolId}/sintese_bimestral/{sheetId}": {
+      "schema": { "$ref": "#/entities/BimesterSynthesisSheet" },
+      "description": "Subcoleção de planilhas de Síntese Bimestral (médias por turma/bimestre, Sala do Futuro e Conselho de Classe) isolada por escola."
+    },
+    "/schools/{schoolId}/notificacoes/{notificationId}": {
+      "schema": { "$ref": "#/entities/SchoolNotification" },
+      "description": "Subcoleção de alertas e notificações em tempo real entre Gestão, Professores e AOE isolada por escola."
+    },
+    "/schools/{schoolId}/comunicados/{announcementId}": {
+      "schema": { "$ref": "#/entities/InternalAnnouncement" },
+      "description": "Subcoleção de comunicados internos do Mural do Painel Inicial isolada por escola."
+    },
+    "/schools/{schoolId}/comunicados/{announcementId}/leituras/{ackId}": {
+      "schema": { "$ref": "#/entities/AnnouncementReadReceipt" },
+      "description": "Subcoleção de confirmações individuais de leitura ('Li e estou ciente') por comunicado."
+    },
+    "/schools/{schoolId}/tutoria_registros/{recordId}": {
+      "schema": { "$ref": "#/entities/TutoriaRegistro" },
+      "description": "Subcoleção de registros de atendimento de Tutoria PEI isolada por escola."
+    },
+    "/schools/{schoolId}/tutoria_vagas/{vagaId}": {
+      "schema": { "$ref": "#/entities/TutoriaVaga" },
+      "description": "Subcoleção de vagas de tutores no Dia da Escolha isolada por escola."
+    },
+    "/schools/{schoolId}/tutoria_escolhas/{escolhaId}": {
+      "schema": { "$ref": "#/entities/TutoriaEscolha" },
+      "description": "Subcoleção de escolhas de tutoria do Dia da Escolha isolada por escola."
+    },
+    "/schools/{schoolId}/educacao_especial_planos/{planoId}": {
+      "schema": { "$ref": "#/entities/EducacaoEspecialPlano" },
+      "description": "Subcoleção sigilosa LGPD de Planos PAEE (acesso restrito a Master, Direção/Admin, Gestão/PAAC e Especialista AEE)."
+    },
+    "/schools/{schoolId}/educacao_especial_atendimentos/{atendimentoId}": {
+      "schema": { "$ref": "#/entities/EducacaoEspecialAtendimento" },
+      "description": "Subcoleção sigilosa LGPD de Diário AEE e devolutivas (acesso restrito a Master, Direção/Admin, Gestão/PAAC e Especialista AEE)."
+    },
+    "/schools/{schoolId}/educacao_especial_guia_dua/{guiaId}": {
+      "schema": { "$ref": "#/entities/EducacaoEspecialGuiaDua" },
+      "description": "Subcoleção sanitizada (sem dados clínicos/sigilosos) do Guia DUA legível por professores regulares da escola."
     },
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserAccount" },
@@ -270,6 +634,10 @@
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminMember" },
       "description": "Tabela de administradores globais verificados via Firebase Auth UID."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Coleção append-only (imutável) de auditoria de acessos e exportações para conformidade LGPD."
     }
   }
 }

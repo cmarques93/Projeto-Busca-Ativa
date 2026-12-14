@@ -13,20 +13,113 @@ import {
   Calendar,
   AlertCircle,
   History,
-  BookOpen
+  BookOpen,
+  ShieldAlert,
+  ShieldCheck,
+  Users,
+  SlidersHorizontal,
+  ChevronDown
 } from 'lucide-react';
 import { GateRecord, GateMovementType, Student, SchoolClass } from '../types';
 import { InfoTooltip } from './InfoTooltip';
 import { storageService } from '../data/storageService';
 import { firestoreService, isSameDay, normalizeDateStr } from '../lib/firestoreService';
+import { GESTAO_ADMIN_ROLES, publishSchoolNotification } from '../lib/notificationService';
 import { formatDateBR, getLocalTodayStr } from '../utils/reportCalculator';
 import { getSchoolSchedulePeriods, findPeriodByTime, formatPeriodLabel, SchoolPeriod } from '../utils/scheduleUtils';
+import { useAcademicYear } from '../contexts/AcademicYearContext';
+
+interface AuthorizedGuardianEntry {
+  name: string;
+  relationship: string;
+  phone?: string;
+  isPrimary?: boolean;
+}
+
+function normalizePersonNameForMatch(raw: string): string {
+  return String(raw || '')
+    .replace(/\([^)]*\)/g, ' ')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getStudentAuthorizedGuardians(student: Student | undefined | null): AuthorizedGuardianEntry[] {
+  if (!student) return [];
+  const entries: AuthorizedGuardianEntry[] = [];
+  const seen = new Set<string>();
+
+  const pushEntry = (name: string, relationship: string, phone?: string, isPrimary = false) => {
+    const cleanName = String(name || '').trim();
+    if (!cleanName || cleanName.toLowerCase() === 'responsável' || cleanName.toLowerCase() === 'não informado') {
+      return;
+    }
+    const key = normalizePersonNameForMatch(cleanName);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    entries.push({
+      name: cleanName,
+      relationship: String(relationship || 'Responsável Legal').trim(),
+      phone: phone?.trim() || undefined,
+      isPrimary,
+    });
+  };
+
+  if (student.guardianName) {
+    // Suporta nomes múltiplos separados por "/" ou ";" no campo principal
+    const parts = student.guardianName
+      .split(/\s*[\/;]\s*/)
+      .map(p => p.trim())
+      .filter(Boolean);
+    parts.forEach((part, idx) => {
+      pushEntry(
+        part,
+        idx === 0 ? student.guardianRelationship || 'Responsável Legal' : 'Responsável Autorizado',
+        student.guardianPhone,
+        idx === 0
+      );
+    });
+  }
+
+  if (Array.isArray(student.authorizedGuardians)) {
+    student.authorizedGuardians.forEach(ag => {
+      pushEntry(ag.name, ag.relationship || 'Autorizado(a)', ag.phone, false);
+    });
+  }
+
+  return entries;
+}
+
+function isAccompanistAuthorized(input: string, authorizedList: AuthorizedGuardianEntry[]): boolean {
+  const normInput = normalizePersonNameForMatch(input);
+  if (!normInput || authorizedList.length === 0) return false;
+  const inputTokens = normInput.split(' ').filter(t => t.length >= 3);
+
+  return authorizedList.some(entry => {
+    const normAuth = normalizePersonNameForMatch(entry.name);
+    if (!normAuth) return false;
+    if (normInput === normAuth) return true;
+    if (normInput.length >= 5 && (normAuth.includes(normInput) || normInput.includes(normAuth))) {
+      return true;
+    }
+    const authTokens = normAuth.split(' ').filter(t => t.length >= 3);
+    if (inputTokens.length >= 2 && authTokens.length >= 2) {
+      const matchedTokens = inputTokens.filter(t => authTokens.includes(t));
+      if (matchedTokens.length >= 2) return true;
+    }
+    return false;
+  });
+}
 
 interface GatePassManagerProps {
   students: Student[];
   classes: SchoolClass[];
   operatorName: string;
   onOpenStudentDetail?: (studentId: string) => void;
+  onAttendanceSynced?: () => Promise<void> | void;
 }
 
 export const GatePassManager: React.FC<GatePassManagerProps> = ({
@@ -34,6 +127,7 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
   classes,
   operatorName,
   onOpenStudentDetail,
+  onAttendanceSynced,
 }) => {
   const todayStr = getLocalTodayStr();
 
@@ -71,6 +165,7 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isFormOpen, setIsFormOpen] = useState<boolean>(false);
+  const [showFilters, setShowFilters] = useState<boolean>(false);
 
   // Form state com Suporte a Registro Retroativo
   const [formClassFilter, setFormClassFilter] = useState<string>('todas');
@@ -89,11 +184,36 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
   const [guardianOrAuthorizedPerson, setGuardianOrAuthorizedPerson] = useState<string>('');
   const [guardianPhone, setGuardianPhone] = useState<string>('');
   const [notes, setNotes] = useState<string>('');
+  const [unauthorizedPickupConfirmed, setUnauthorizedPickupConfirmed] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const [recordToDelete, setRecordToDelete] = useState<GateRecord | null>(null);
   const [isDeletingRecord, setIsDeletingRecord] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  const selectedStudent = React.useMemo(
+    () => students.find(s => s.id === studentId) || null,
+    [students, studentId]
+  );
+
+  const authorizedGuardiansList = React.useMemo(
+    () => getStudentAuthorizedGuardians(selectedStudent),
+    [selectedStudent]
+  );
+
+  const accompanistCheck = React.useMemo(() => {
+    const trimmed = guardianOrAuthorizedPerson.trim();
+    if (type !== 'saida_antecipada' || !selectedStudent || !trimmed) {
+      return { status: 'idle' as const };
+    }
+    if (authorizedGuardiansList.length === 0) {
+      return { status: 'no_list' as const };
+    }
+    const authorized = isAccompanistAuthorized(trimmed, authorizedGuardiansList);
+    return { status: authorized ? ('authorized' as const) : ('unauthorized' as const) };
+  }, [type, selectedStudent, guardianOrAuthorizedPerson, authorizedGuardiansList]);
+
+  const isUnauthorizedEarlyExit = accompanistCheck.status === 'unauthorized';
 
   const selectedPeriod = React.useMemo<SchoolPeriod | null>(() => {
     const found =
@@ -112,6 +232,7 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
     }
   };
 
+  const { activeYear, isArchived } = useAcademicYear();
   const isFormRetroactive = recordDate < todayStr;
   const activeSchoolId = storageService.getActiveSchoolId();
 
@@ -159,14 +280,14 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
     const sId = storageService.getActiveSchoolId();
 
     // 1. Leitura instantânea local para resposta sem latência
-    const localAll = storageService.getGateRecords(undefined, undefined, sId);
+    const localAll = storageService.getGateRecords(undefined, undefined, sId, activeYear);
     setRecords(applyActiveFilters(localAll));
     setIsLoading(localAll.length === 0);
 
     // 2. Sincronização em nuvem (Firestore) como fonte de verdade multi-dispositivo
     try {
-      const cloudAll = await firestoreService.getGateRecords(undefined, sId);
-      const localLatest = storageService.getGateRecords(undefined, undefined, sId);
+      const cloudAll = await firestoreService.getGateRecords(undefined, sId, activeYear);
+      const localLatest = storageService.getGateRecords(undefined, undefined, sId, activeYear);
       const mergedMap = new Map<string, GateRecord>();
 
       // Nuvem primeiro, preservando registros locais recém-lançados que ainda não retornaram
@@ -192,7 +313,7 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
       setRecords(applyActiveFilters(mergedList));
     } catch (err) {
       console.warn('Erro ao sincronizar registros de portaria com Firestore:', err);
-      const fallbackLocal = storageService.getGateRecords(undefined, undefined, sId);
+      const fallbackLocal = storageService.getGateRecords(undefined, undefined, sId, activeYear);
       setRecords(applyActiveFilters(fallbackLocal));
     } finally {
       setIsLoading(false);
@@ -203,9 +324,24 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
     fetchRecords();
   }, [fetchRecords, activeSchoolId]);
 
+  // Atualiza a lista instantaneamente quando o listener em tempo real da Portaria do dia receber novos registros
+  useEffect(() => {
+    const handleGateSync = (ev: Event) => {
+      const scope = (ev as CustomEvent)?.detail?.scope;
+      if (scope === 'gate' || scope === 'full') {
+        const sId = storageService.getActiveSchoolId();
+        const latestLocal = storageService.getGateRecords(undefined, undefined, sId);
+        setRecords(applyActiveFilters(latestLocal));
+      }
+    };
+    window.addEventListener('sigaescola-data-synced', handleGateSync);
+    return () => window.removeEventListener('sigaescola-data-synced', handleGateSync);
+  }, [applyActiveFilters]);
+
   // When studentId changes in form, auto-fill student details
   const handleStudentSelect = (id: string) => {
     setStudentId(id);
+    setUnauthorizedPickupConfirmed(false);
     const st = students.find(s => s.id === id);
     if (st) {
       const baseGuardian = (st.guardianName || '').trim();
@@ -231,6 +367,13 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
       return;
     }
 
+    if (type === 'saida_antecipada' && isUnauthorizedEarlyExit && !unauthorizedPickupConfirmed) {
+      setErrorMsg(
+        'O acompanhante informado não consta na lista de responsáveis autorizados. Confirme a autorização expressa do responsável legal antes de liberar a saída.'
+      );
+      return;
+    }
+
     const resolvedPeriod: SchoolPeriod =
       selectedPeriod ||
       findPeriodByTime(time, schoolPeriods) ||
@@ -248,6 +391,16 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
     const isRetro = normalizedDate < todayStr;
     const nowIso = new Date().toISOString();
 
+    const finalNotes =
+      type === 'saida_antecipada' && isUnauthorizedEarlyExit
+        ? `[ALERTA ENTRADAS & SAÍDAS: Acompanhante não listado na ficha — liberação autorizada]${notes.trim() ? ` ${notes.trim()}` : ''}`
+        : notes.trim();
+
+    if (isArchived) {
+      setIsSubmitting(false);
+      return;
+    }
+
     const payload: GateRecord = {
       id: `gate-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
       studentId: st.id,
@@ -261,13 +414,14 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
       classPeriodName: formatPeriodLabel(resolvedPeriod),
       classPeriodType: resolvedPeriod.tipo,
       reason: cleanReason,
-      guardianOrAuthorizedPerson: guardianOrAuthorizedPerson.trim() || st.guardianName || 'Responsável / Portaria',
+      guardianOrAuthorizedPerson: guardianOrAuthorizedPerson.trim() || st.guardianName || 'Responsável / Entradas & Saídas',
       guardianPhone: guardianPhone.trim() || st.guardianPhone || '',
-      recordedBy: operatorName || 'AOE - Portaria',
-      notes: notes.trim(),
+      recordedBy: operatorName || 'AOE - Entradas & Saídas',
+      notes: finalNotes,
       isRetroactive: isRetro,
       registeredAt: nowIso,
       schoolId: sId,
+      anoLetivo: activeYear,
     };
 
     try {
@@ -282,6 +436,52 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
         cloudSyncFailed = true;
         console.warn('Falha ao confirmar registro de portaria na nuvem Firestore:', cloudErr);
       }
+
+      // 2B. Sincronização Automática Portaria -> Chamada AOE (Entrada Tardia)
+      let attendanceSyncSuffix = '';
+      if (type === 'entrada_tardia') {
+        const syncRes = await storageService.syncLateArrivalToAttendance(
+          st,
+          normalizedDate,
+          payload.time,
+          cleanReason,
+          payload.recordedBy,
+          sId
+        );
+        if (syncRes.updatedAttendance) {
+          attendanceSyncSuffix =
+            ' A falta injustificada da Frequência Diária foi atualizada automaticamente para "Atraso" e o estudante saiu da fila de cobrança de falta do dia.';
+        } else if (syncRes.removedAlertsCount > 0) {
+          attendanceSyncSuffix = ' Pendência de cobrança de falta do dia removida automaticamente.';
+        }
+        window.dispatchEvent(new CustomEvent('sigaescola-data-synced', { detail: { scope: 'full' } }));
+        if (onAttendanceSynced) {
+          await onAttendanceSynced();
+        }
+      } else {
+        window.dispatchEvent(new CustomEvent('sigaescola-data-synced', { detail: { scope: 'gate' } }));
+      }
+
+      const movLabel = type === 'entrada_tardia' ? 'Entrada tardia' : 'Saída antecipada';
+      const tutorName = (st.tutor || '').trim();
+      publishSchoolNotification({
+        schoolId: sId,
+        category: 'portaria',
+        priority: type === 'saida_antecipada' ? 'media' : 'baixa',
+        title: `${movLabel}: ${st.name} (${st.className})`,
+        message: `Registrado às ${payload.time} (${payload.classPeriodName || 'Entradas & Saídas'}). Motivo: ${cleanReason}. Responsável: ${payload.guardianOrAuthorizedPerson}.`,
+        createdBy: payload.recordedBy,
+        targetRoles: GESTAO_ADMIN_ROLES,
+        targetUserNames:
+          tutorName && tutorName.toLowerCase() !== 'não informado' && tutorName.toLowerCase() !== 'sem tutor'
+            ? [tutorName]
+            : undefined,
+        excludeActorName: payload.recordedBy,
+        actionModule: 'diario',
+        actionSubTab: 'portaria',
+        actionLabel: 'Abrir Entradas & Saídas',
+        referenceId: payload.id,
+      });
 
       // 3. Garante que o filtro ativo exiba imediatamente o registro recém-salvo
       let nextPreset = dateFilterPreset;
@@ -327,10 +527,10 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
 
       setSuccessMsg(
         cloudSyncFailed
-          ? `${baseSuccess} (Salvo localmente; a sincronização em nuvem será retomada automaticamente.)`
-          : baseSuccess
+          ? `${baseSuccess}${attendanceSyncSuffix} (Salvo localmente; a sincronização em nuvem será retomada automaticamente.)`
+          : `${baseSuccess}${attendanceSyncSuffix}`
       );
-      setTimeout(() => setSuccessMsg(null), 5000);
+      setTimeout(() => setSuccessMsg(null), 7000);
 
       // Reset form
       setStudentId('');
@@ -338,18 +538,19 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
       setNotes('');
       setGuardianOrAuthorizedPerson('');
       setGuardianPhone('');
+      setUnauthorizedPickupConfirmed(false);
       setRecordDate(todayStr);
       setIsFormOpen(false);
     } catch (err: any) {
-      console.error('Erro ao salvar registro de portaria:', err);
-      setErrorMsg('Não foi possível salvar o registro de portaria. Tente novamente.');
+      console.error('Erro ao salvar registro de entradas e saídas:', err);
+      setErrorMsg('Não foi possível salvar o registro de Entradas & Saídas. Tente novamente.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
   const confirmDeleteRecord = async () => {
-    if (!recordToDelete) return;
+    if (!recordToDelete || isArchived) return;
     setIsDeletingRecord(true);
     const id = recordToDelete.id;
     const sId = storageService.getActiveSchoolId();
@@ -385,63 +586,53 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
       {/* Top Banner */}
       <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-6 shadow-xs">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-          <div className="flex items-start gap-3">
-            <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0 shadow-sm mt-0.5">
-              <DoorOpen className="w-5 h-5" />
-            </div>
-            <div>
-              <div className="flex items-center gap-2 text-xs font-semibold text-blue-700 uppercase tracking-wider">
-                <span>Secretaria & Portaria Escolar</span>
-                <span className="text-slate-300">•</span>
-                <span>Operado por AOE</span>
-              </div>
-              <div className="flex items-center gap-2 mt-0.5">
-                <h2 className="text-xl font-bold text-slate-900">
-                  Controle de Entradas e Saídas Fora dos Horários Oficiais
-                </h2>
-                <InfoTooltip
-                  title="Controle de Portaria Escolar"
-                  content="Registro oficial de atrasos no portão escolar e dispensas antecipadas mediante termo de responsabilidade do responsável legal."
-                />
-              </div>
-            </div>
+          <div className="flex items-center gap-2">
+            <h2 className="text-base font-bold text-slate-900">
+              Entradas &amp; Saídas
+            </h2>
+            <InfoTooltip
+              title="Entradas & Saídas"
+              content="Registro oficial de atrasos e dispensas antecipadas mediante termo de responsabilidade do responsável legal."
+            />
           </div>
 
-          <div className="flex flex-wrap items-center gap-3">
-            <button
-              onClick={() => setIsFormOpen(!isFormOpen)}
-              className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Novo Registro de Portaria</span>
-            </button>
-          </div>
+          {!isArchived && (
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                onClick={() => setIsFormOpen(!isFormOpen)}
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs transition-colors flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Novo registro</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Counters */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-6 pt-4 border-t border-slate-100">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-5 pt-4 border-t border-slate-100">
           <div className="bg-slate-50 rounded-lg p-3 border border-slate-200 flex items-center justify-between">
             <div className="flex items-center gap-2 text-slate-600 text-xs font-medium">
               <Clock className="w-4 h-4 text-slate-500" />
-              <span>Total de Movimentações na Data</span>
+              <span>Movimentações</span>
             </div>
-            <span className="text-base font-extrabold text-slate-900">{records.length}</span>
+            <span className="text-base font-extrabold text-slate-900 tabular-nums">{records.length}</span>
           </div>
 
           <div className="bg-amber-50/70 rounded-lg p-3 border border-amber-200 flex items-center justify-between">
             <div className="flex items-center gap-2 text-amber-800 text-xs font-medium">
               <ArrowRightCircle className="w-4 h-4 text-amber-600" />
-              <span>Entradas Tardias (Atrasos)</span>
+              <span>Atrasos</span>
             </div>
-            <span className="text-base font-extrabold text-amber-900">{totalLateEntries}</span>
+            <span className="text-base font-extrabold text-amber-900 tabular-nums">{totalLateEntries}</span>
           </div>
 
           <div className="bg-purple-50/70 rounded-lg p-3 border border-purple-200 flex items-center justify-between">
             <div className="flex items-center gap-2 text-purple-800 text-xs font-medium">
               <ArrowLeftCircle className="w-4 h-4 text-purple-600" />
-              <span>Saídas Antecipadas (Dispensas)</span>
+              <span>Saídas antecipadas</span>
             </div>
-            <span className="text-base font-extrabold text-purple-900">{totalEarlyExits}</span>
+            <span className="text-base font-extrabold text-purple-900 tabular-nums">{totalEarlyExits}</span>
           </div>
         </div>
       </div>
@@ -460,13 +651,13 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
           <div className="flex items-center justify-between mb-4 pb-2 border-b border-slate-100">
             <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
               <DoorOpen className="w-4 h-4 text-blue-600" />
-              <span>Registrar Movimentação de Aluno na Portaria</span>
+              <span>Novo Registro</span>
             </h3>
             <button
               onClick={() => setIsFormOpen(false)}
               className="text-xs text-slate-400 hover:text-slate-600 font-medium cursor-pointer"
             >
-              Fechar formulário
+              Fechar
             </button>
           </div>
 
@@ -475,7 +666,7 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               {/* Type */}
               <div>
-                <label className="text-xs font-bold text-slate-700 block mb-1">Tipo de Movimentação:</label>
+                <label className="text-xs font-bold text-slate-700 block mb-1">Tipo</label>
                 <div className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
@@ -507,7 +698,7 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
               {/* Student selection with Class Filter */}
               <div className="space-y-2">
                 <div>
-                  <label className="text-xs font-bold text-slate-700 block mb-1">Filtrar por Turma:</label>
+                  <label className="text-xs font-bold text-slate-700 block mb-1">Turma</label>
                   <select
                     value={formClassFilter}
                     onChange={e => {
@@ -516,24 +707,24 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
                     }}
                     className="w-full text-xs py-2 px-2.5 bg-slate-50 border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
                   >
-                    <option value="todas">Todas as Turmas ({students.length} alunos)</option>
+                    <option value="todas">Todas as turmas ({students.length})</option>
                     {classes.map(c => (
                       <option key={c.id} value={c.id}>
-                        {c.name} ({students.filter(s => s.classId === c.id).length} alunos)
+                        {c.name} ({students.filter(s => s.classId === c.id).length})
                       </option>
                     ))}
                   </select>
                 </div>
 
                 <div>
-                  <label className="text-xs font-bold text-slate-700 block mb-1">Selecione o Estudante:</label>
+                  <label className="text-xs font-bold text-slate-700 block mb-1">Estudante</label>
                   <select
                     value={studentId}
                     onChange={e => handleStudentSelect(e.target.value)}
                     required
                     className="w-full text-xs py-2 px-2.5 border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-hidden font-medium"
                   >
-                    <option value="">-- Escolha o aluno na lista --</option>
+                    <option value="">Selecione o estudante</option>
                     {students
                       .filter(s => formClassFilter === 'todas' || s.classId === formClassFilter)
                       .map(s => (
@@ -549,7 +740,7 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
               <div className="space-y-2">
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="text-xs font-bold text-slate-700">Data da Movimentação:</label>
+                    <label className="text-xs font-bold text-slate-700">Data</label>
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
@@ -591,7 +782,7 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
                 </div>
 
                 <div>
-                  <label className="text-xs font-bold text-slate-700 block mb-1">Horário da Passagem (HH:MM):</label>
+                  <label className="text-xs font-bold text-slate-700 block mb-1">Horário</label>
                   <input
                     type="time"
                     value={time}
@@ -603,7 +794,7 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
 
                 <div>
                   <label className="text-xs font-bold text-slate-700 block mb-1">
-                    {type === 'entrada_tardia' ? 'Aula / Intervalo em que Chegou *:' : 'Aula / Intervalo em que Foi Embora *:'}
+                    {type === 'entrada_tardia' ? 'Aula de entrada *' : 'Aula de saída *'}
                   </label>
                   <select
                     value={selectedPeriod?.id || ''}
@@ -618,19 +809,6 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
                       </option>
                     ))}
                   </select>
-                  {selectedPeriod && (
-                    <span className={`inline-flex items-center gap-1 text-[10px] font-semibold mt-1 px-2 py-0.5 rounded-md ${
-                      selectedPeriod.tipo === 'intervalo'
-                        ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                        : 'bg-indigo-50 text-indigo-800 border border-indigo-200'
-                    }`}>
-                      <BookOpen className="w-3 h-3" />
-                      <span>
-                        {type === 'entrada_tardia' ? 'Entrada vinculada a: ' : 'Saída vinculada a: '}
-                        <strong>{selectedPeriod.nome}</strong>
-                      </span>
-                    </span>
-                  )}
                 </div>
               </div>
             </div>
@@ -640,8 +818,64 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
               <div className="bg-amber-50 border border-amber-300 text-amber-900 px-3.5 py-2.5 rounded-xl flex items-start gap-2.5 text-xs animate-in fade-in">
                 <History className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                 <div>
-                  <span className="font-extrabold text-amber-950">Aviso de Registro Retroativo:</span> Esta movimentação refere-se ao dia <strong>{formatDateBR(recordDate)}</strong>. O registro será gravado com selo oficial de data retroativa e data/hora atual de auditoria, assegurando conformidade administrativa e transparência para a equipe escolar e pais.
+                  <span className="font-extrabold text-amber-950">Registro retroativo ({formatDateBR(recordDate)}):</span> gravado com selo de data retroativa e auditoria.
                 </div>
+              </div>
+            )}
+
+            {/* Painel de Conferência de Responsáveis Autorizados (Saída Antecipada) */}
+            {type === 'saida_antecipada' && selectedStudent && (
+              <div className="bg-purple-50/70 border border-purple-200 rounded-xl p-3.5 space-y-2.5 animate-in fade-in">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-extrabold text-purple-950">
+                    <Users className="w-4 h-4 text-purple-700 shrink-0" />
+                    <span>Responsáveis Autorizados na Ficha de {selectedStudent.name}</span>
+                  </div>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white text-purple-800 border border-purple-200">
+                    Conferência Obrigatória de Retirada
+                  </span>
+                </div>
+
+                {authorizedGuardiansList.length > 0 ? (
+                  <div className="flex flex-wrap gap-2">
+                    {authorizedGuardiansList.map((auth, idx) => {
+                      const label = `${auth.name} (${auth.relationship})`;
+                      const isSelected =
+                        normalizePersonNameForMatch(guardianOrAuthorizedPerson) ===
+                        normalizePersonNameForMatch(auth.name);
+                      return (
+                        <button
+                          key={`${auth.name}-${idx}`}
+                          type="button"
+                          onClick={() => {
+                            setGuardianOrAuthorizedPerson(label);
+                            if (auth.phone) setGuardianPhone(auth.phone);
+                            setUnauthorizedPickupConfirmed(false);
+                          }}
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                              : 'bg-white text-slate-800 border-purple-200 hover:border-purple-400 hover:bg-purple-50'
+                          }`}
+                        >
+                          <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${isSelected ? 'text-white' : 'text-emerald-600'}`} />
+                          <span>{auth.name}</span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
+                              isSelected ? 'bg-emerald-700 text-emerald-50' : 'bg-purple-100 text-purple-800'
+                            }`}
+                          >
+                            {auth.relationship}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-xs text-amber-800 font-semibold">
+                    Nenhum responsável nominal cadastrado na ficha deste estudante. Valide documento oficial e ligue para o telefone de contato antes da liberação.
+                  </p>
+                )}
               </div>
             )}
 
@@ -649,13 +883,13 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
               {/* Reason */}
               <div>
                 <label className="text-xs font-bold text-slate-700 block mb-1">
-                  Motivo Informado:
+                  Motivo
                 </label>
                 <input
                   type="text"
                   value={reason}
                   onChange={e => setReason(e.target.value)}
-                  placeholder="Ex: Atraso no transporte escolar, consulta odontológica, compromisso familiar"
+                  placeholder="Ex: Consulta médica, transporte"
                   required
                   className="w-full text-xs py-2 px-3 border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
                 />
@@ -664,23 +898,67 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
               {/* Guardian / Authorized Person */}
               <div>
                 <label className="text-xs font-bold text-slate-700 block mb-1">
-                  Responsável que Buscou ou Autorizou:
+                  Responsável
                 </label>
                 <input
                   type="text"
                   value={guardianOrAuthorizedPerson}
-                  onChange={e => setGuardianOrAuthorizedPerson(e.target.value)}
-                  placeholder="Nome do responsável e grau de parentesco"
+                  onChange={e => {
+                    setGuardianOrAuthorizedPerson(e.target.value);
+                    setUnauthorizedPickupConfirmed(false);
+                  }}
+                  placeholder="Nome e parentesco"
                   required
-                  className="w-full text-xs py-2 px-3 border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+                  className={`w-full text-xs py-2 px-3 border rounded-lg focus:ring-2 focus:outline-hidden ${
+                    isUnauthorizedEarlyExit
+                      ? 'border-rose-400 bg-rose-50/40 focus:ring-rose-500'
+                      : accompanistCheck.status === 'authorized'
+                      ? 'border-emerald-400 bg-emerald-50/30 focus:ring-emerald-500'
+                      : 'border-slate-200 focus:ring-blue-500'
+                  }`}
                 />
+                {type === 'saida_antecipada' && accompanistCheck.status === 'authorized' && (
+                  <p className="mt-1 inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700">
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                    <span>Acompanhante consta na lista de responsáveis autorizados.</span>
+                  </p>
+                )}
               </div>
             </div>
+
+            {/* Alerta Visual de Segurança: Acompanhante não consta na lista de autorizados */}
+            {type === 'saida_antecipada' && isUnauthorizedEarlyExit && selectedStudent && (
+              <div className="bg-rose-50 border-2 border-rose-300 text-rose-950 rounded-xl p-3.5 space-y-2.5 animate-in fade-in">
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                  <div className="text-xs space-y-1">
+                    <p className="font-extrabold text-rose-900">
+                      ATENÇÃO: Acompanhante NÃO consta na lista de responsáveis autorizados!
+                    </p>
+                    <p className="text-rose-800 leading-relaxed">
+                      O nome informado (<strong>{guardianOrAuthorizedPerson.trim()}</strong>) não coincide com o(s) responsável(is) cadastrado(s) na ficha de{' '}
+                      <strong>{selectedStudent.name}</strong> (
+                      {authorizedGuardiansList.map(g => `${g.name} - ${g.relationship}`).join(', ')}).
+                      Confira documento oficial com foto e confirme autorização expressa do responsável legal antes de liberar a saída.
+                    </p>
+                  </div>
+                </div>
+                <label className="flex items-center gap-2 text-xs font-bold text-rose-900 bg-white/80 border border-rose-200 rounded-lg px-3 py-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={unauthorizedPickupConfirmed}
+                    onChange={e => setUnauthorizedPickupConfirmed(e.target.checked)}
+                    className="w-4 h-4 rounded border-rose-400 text-rose-600 focus:ring-rose-500"
+                  />
+                  <span>Confirmo que validei a identidade e obtive autorização expressa do responsável legal.</span>
+                </label>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {/* Phone */}
               <div>
-                <label className="text-xs font-medium text-slate-600 block mb-1">Telefone de Contato:</label>
+                <label className="text-xs font-medium text-slate-600 block mb-1">Telefone</label>
                 <input
                   type="text"
                   value={guardianPhone}
@@ -692,12 +970,12 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
 
               {/* Notes */}
               <div>
-                <label className="text-xs font-medium text-slate-600 block mb-1">Observações da Portaria / AOE:</label>
+                <label className="text-xs font-medium text-slate-600 block mb-1">Observações</label>
                 <input
                   type="text"
                   value={notes}
                   onChange={e => setNotes(e.target.value)}
-                  placeholder="Ex: Aluno encaminhado à 2ª aula; termo assinado no livro de ocorrências"
+                  placeholder="Ex: Termo assinado pelo responsável"
                   className="w-full text-xs py-2 px-3 border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
                 />
               </div>
@@ -724,85 +1002,117 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
                 className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-lg shadow-sm transition-colors cursor-pointer flex items-center gap-1.5"
               >
                 <CheckCircle2 className="w-4 h-4" />
-                <span>{isSubmitting ? 'Salvando...' : 'Salvar Registro de Portaria'}</span>
+                <span>{isSubmitting ? 'Salvando...' : 'Salvar registro'}</span>
               </button>
             </div>
           </form>
         </div>
       )}
 
-      {/* Filter and Search Bar com Atalhos Rápidos de Datas */}
+      {/* Filter and Search Bar com Filtros Recolhíveis */}
       <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs space-y-3">
-        <div className="flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3">
-          {/* Presets de Data (Hoje, Ontem, 7 Dias, Todas) */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-xs font-bold text-slate-600 mr-1 flex items-center gap-1">
-              <Calendar className="w-3.5 h-3.5 text-slate-400" />
-              <span>Filtro de Data:</span>
+        <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+          <div className="relative flex-1">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              placeholder="Buscar aluno, turma ou motivo..."
+              value={searchQuery}
+              onChange={e => setSearchQuery(e.target.value)}
+              className="w-full text-xs pl-8 pr-3 py-2 border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setShowFilters(prev => !prev)}
+            className={`px-3 py-2 rounded-lg text-xs font-bold border flex items-center justify-center gap-1.5 cursor-pointer transition-colors shrink-0 ${
+              showFilters || dateFilterPreset !== 'hoje' || selectedClassFilter !== 'todas'
+                ? 'bg-blue-50 text-blue-700 border-blue-200'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>Filtros</span>
+            <span className="text-[10px] px-1.5 py-0.2 rounded bg-white border border-current/20">
+              {dateFilterPreset === 'hoje'
+                ? 'Hoje'
+                : dateFilterPreset === 'ontem'
+                ? 'Ontem'
+                : dateFilterPreset === '7dias'
+                ? '7 dias'
+                : dateFilterPreset === 'todas'
+                ? 'Todas'
+                : formatDateBR(selectedDate)}
+              {selectedClassFilter !== 'todas' ? ' • Turma' : ''}
             </span>
+            <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showFilters ? 'rotate-180' : ''}`} />
+          </button>
+        </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                setDateFilterPreset('hoje');
-                setSelectedDate(todayStr);
-              }}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
-                dateFilterPreset === 'hoje'
-                  ? 'bg-blue-600 text-white border-blue-600'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              Hoje
-            </button>
+        {showFilters && (
+          <div className="pt-3 border-t border-slate-100 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3 animate-in fade-in duration-150">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setDateFilterPreset('hoje');
+                  setSelectedDate(todayStr);
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                  dateFilterPreset === 'hoje'
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                Hoje
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setDateFilterPreset('ontem');
-                setSelectedDate(getYesterdayStr());
-              }}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
-                dateFilterPreset === 'ontem'
-                  ? 'bg-blue-600 text-white border-blue-600'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              Ontem
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDateFilterPreset('ontem');
+                  setSelectedDate(getYesterdayStr());
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                  dateFilterPreset === 'ontem'
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                Ontem
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setDateFilterPreset('7dias');
-                setSelectedDate('ultimos_7_dias');
-              }}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
-                dateFilterPreset === '7dias'
-                  ? 'bg-blue-600 text-white border-blue-600'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              Últimos 7 dias
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDateFilterPreset('7dias');
+                  setSelectedDate('ultimos_7_dias');
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                  dateFilterPreset === '7dias'
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                7 dias
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setDateFilterPreset('todas');
-                setSelectedDate('todas');
-              }}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
-                dateFilterPreset === 'todas'
-                  ? 'bg-blue-600 text-white border-blue-600'
-                  : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
-              }`}
-            >
-              Todas as Datas
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDateFilterPreset('todas');
+                  setSelectedDate('todas');
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-colors cursor-pointer ${
+                  dateFilterPreset === 'todas'
+                    ? 'bg-blue-600 text-white border-blue-600'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                Todas
+              </button>
 
-            <div className="flex items-center gap-1.5 ml-1">
-              <span className="text-[11px] text-slate-400">ou</span>
               <input
                 type="date"
                 value={dateFilterPreset === 'personalizada' ? selectedDate : ''}
@@ -811,13 +1121,10 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
                   setSelectedDate(e.target.value);
                 }}
                 className="text-xs font-semibold text-slate-700 border border-slate-200 rounded-lg px-2 py-1 focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
-                title="Selecione qualquer data retroativa específica"
+                title="Data específica"
               />
             </div>
-          </div>
 
-          {/* Filtro de Turma e Busca */}
-          <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto">
             <div className="flex items-center gap-2">
               <label className="text-xs text-slate-500">Turma:</label>
               <select
@@ -825,40 +1132,36 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
                 onChange={e => setSelectedClassFilter(e.target.value)}
                 className="text-xs font-semibold text-slate-700 border border-slate-200 rounded-lg px-2.5 py-1.5 focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
               >
-                <option value="todas">Todas as Turmas</option>
+                <option value="todas">Todas</option>
                 {classes.map(c => (
                   <option key={c.id} value={c.id}>{c.name}</option>
                 ))}
               </select>
             </div>
-
-            <div className="relative flex-1 lg:w-64">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
-              <input
-                type="text"
-                placeholder="Buscar por aluno, turma ou motivo..."
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-                className="w-full text-xs pl-8 pr-3 py-1.5 border border-slate-200 rounded-lg focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
-              />
-            </div>
           </div>
-        </div>
+        )}
       </div>
 
       {/* Table */}
       <div className="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
         {isLoading ? (
           <div className="p-8 text-center text-xs text-slate-400 animate-pulse">
-            Carregando registros de portaria...
+            Carregando...
           </div>
         ) : filteredRecords.length === 0 ? (
-          <div className="p-12 text-center">
-            <DoorOpen className="w-10 h-10 text-slate-300 mx-auto mb-2" />
-            <h3 className="text-sm font-bold text-slate-700">Nenhum registro de portaria para o filtro selecionado</h3>
-            <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1">
-              Não foram localizadas entradas tardias ou saídas antecipadas para as datas e turmas escolhidas.
-            </p>
+          <div className="p-12 text-center space-y-3">
+            <DoorOpen className="w-10 h-10 text-slate-300 mx-auto" />
+            <p className="text-sm font-semibold text-slate-700">Nenhum registro encontrado.</p>
+            {!isArchived && (
+              <button
+                type="button"
+                onClick={() => setIsFormOpen(true)}
+                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow-xs inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>Novo registro</span>
+              </button>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -964,14 +1267,16 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
                       {record.recordedBy}
                     </td>
                     <td className="py-3.5 px-4 text-right">
-                      <button
-                        type="button"
-                        onClick={() => setRecordToDelete(record)}
-                        className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 transition-colors cursor-pointer"
-                        title="Excluir registro"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      {!isArchived && (
+                        <button
+                          type="button"
+                          onClick={() => setRecordToDelete(record)}
+                          className="text-slate-400 hover:text-rose-600 p-1.5 rounded-lg hover:bg-rose-50 transition-colors cursor-pointer"
+                          title="Excluir registro"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -989,7 +1294,7 @@ export const GatePassManager: React.FC<GatePassManagerProps> = ({
               <Trash2 className="w-6 h-6" />
             </div>
             <h3 className="text-base font-bold text-slate-900 text-center">
-              Excluir Registro de Portaria
+              Excluir Registro de Entradas &amp; Saídas
             </h3>
             <p className="text-xs text-slate-600 text-center mt-2 leading-relaxed">
               Deseja realmente remover o registro de movimentação de{' '}

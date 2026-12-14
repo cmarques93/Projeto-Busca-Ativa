@@ -20,12 +20,31 @@ import {
   FileSpreadsheet,
   Trash2,
   Eye,
-  Lock
+  Lock,
+  Unlock,
+  Zap,
+  DoorOpen,
+  ShieldAlert,
+  BookOpen
 } from 'lucide-react';
-import { Student, SchoolClass, AttendanceStatus, ParentAlert, AttendanceRecord } from '../types';
+import {
+  Student,
+  SchoolClass,
+  AttendanceStatus,
+  ParentAlert,
+  AttendanceRecord,
+  GateRecord,
+  AoeConsolidatedSlot
+} from '../types';
 import { storageService } from '../data/storageService';
 import { firestoreService, isSameDay, normalizeDateStr, deduplicateAttendanceRecords } from '../lib/firestoreService';
-import { getCalendarDayStatus, getCalendarMetricsSummary, calculateCalendarAttendanceRate } from '../utils/calendarUtils';
+import {
+  getCalendarDayStatus,
+  getCalendarMetricsSummary,
+  calculateCalendarAttendanceRate,
+  resolveEffectiveWeekdayForDate
+} from '../utils/calendarUtils';
+import { buildAoeDailyFlowSnapshot, WEEKDAYS } from '../utils/timetableEngine';
 import {
   generateAtestadoRecordsSequence,
   generateJustifiedAbsenceSequence,
@@ -34,6 +53,8 @@ import {
   findActiveAbsenceForDate
 } from '../utils/atestadoUtils';
 import { getLocalTodayStr } from '../utils/reportCalculator';
+import { InfoTooltip } from './InfoTooltip';
+import { useAcademicYear } from '../contexts/AcademicYearContext';
 
 // Helper flexível para associar estudante à turma
 export const isStudentInClass = (s: { classId?: string; className?: string }, cls: { id: string; name: string }): boolean => {
@@ -161,6 +182,8 @@ interface RealTimeAttendanceProps {
   onOpenStudentDetail: (studentId: string) => void;
   onManualAlert: (student: Student) => void;
   onGoToAlerts?: () => void;
+  onOpenBuscaAtivaFiltered?: (studentIds: string[], dateStr: string) => void;
+  timetableSyncVersion?: number;
 }
 
 export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
@@ -170,7 +193,10 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
   onSaveAttendance,
   onOpenStudentDetail,
   onGoToAlerts,
+  onOpenBuscaAtivaFiltered,
+  timetableSyncVersion = 0,
 }) => {
+  const { activeYear, isArchived } = useAcademicYear();
   const todayStr = getLocalTodayStr();
   const [selectedDate, setSelectedDate] = useState<string>(todayStr);
   const [teacherName, setTeacherName] = useState<string>(
@@ -189,21 +215,15 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
   const [shiftFilter, setShiftFilter] = useState<string>('todos');
   const [statusFilter, setStatusFilter] = useState<'todos' | 'realizadas' | 'pendentes'>('todos');
 
-  // Daily attendance records loaded for the selectedDate
+  // Daily attendance & gate records loaded for the selectedDate
   const [dailyRecords, setDailyRecords] = useState<AttendanceRecord[]>([]);
+  const [dailyGateRecords, setDailyGateRecords] = useState<GateRecord[]>([]);
   const [isLoadingRecords, setIsLoadingRecords] = useState(false);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
   const [saveErrorMsg, setSaveErrorMsg] = useState<string | null>(null);
+  const [showRondaSummaryCard, setShowRondaSummaryCard] = useState(false);
 
-  // Modo de visualização: Lançamento vs Consulta (somente leitura)
-  const [viewMode, setViewMode] = useState<'lancamento' | 'consulta'>('lancamento');
-  const [consultScope, setConsultScope] = useState<'data_turma' | 'estudante'>('data_turma');
-  const [consultClassId, setConsultClassId] = useState<string>('todas');
-  const [consultStatusFilter, setConsultStatusFilter] = useState<string>('todos');
-  const [consultSearch, setConsultSearch] = useState<string>('');
-  const [consultStudentId, setConsultStudentId] = useState<string>('');
-
-  // Modal State for "Lançar Frequência"
+  // Modal State for "Lançar Frequência (Modo Ronda Rápida)"
   const [activeModalClass, setActiveModalClass] = useState<SchoolClass | null>(null);
   const [modalAttendanceState, setModalAttendanceState] = useState<
     Record<
@@ -223,12 +243,16 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
         medicalDaysRemaining?: number;
         medicalStartDate?: string;
         medicalEndDate?: string;
+        lockedReason?: 'atestado' | 'portaria_atraso' | 'portaria_saida';
+        lockedLabel?: string;
+        lockOverridden?: boolean;
       }
     >
   >({});
   const [modalStudentSearch, setModalStudentSearch] = useState('');
   const [modalRiskFilter, setModalRiskFilter] = useState<string>('todos');
   const [isSubmittingModal, setIsSubmittingModal] = useState(false);
+  const [pendingAdvanceAfterEdit, setPendingAdvanceAfterEdit] = useState(false);
 
   // Modal State for "Consultar Frequência (Somente Leitura)"
   const [consultModalClass, setConsultModalClass] = useState<SchoolClass | null>(null);
@@ -242,6 +266,10 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
 
   // Edit / Replacement Confirmation Modal state
   const [isEditConfirmOpen, setIsEditConfirmOpen] = useState(false);
+
+  // Fluxo AOE: Grade Horária Consolidada do Dia (sincronizada a partir da Etapa 6)
+  const [timetableRefreshTick, setTimetableRefreshTick] = useState(0);
+  const [aoeScheduleModalClassId, setAoeScheduleModalClassId] = useState<string | null>(null);
 
   const handleOpenDeleteModal = (targetClass: SchoolClass | null = null) => {
     setDeleteTargetClass(targetClass);
@@ -285,7 +313,7 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
     }
   };
 
-  // Fetch daily attendance records when date changes (instant local read + fresh authoritative cloud sync)
+  // Fetch daily attendance & gate records when date changes (instant local read + fresh authoritative cloud sync)
   const loadDailyRecords = async (date: string, forceRefresh = true) => {
     const sId = storageService.getActiveSchoolId();
 
@@ -293,6 +321,9 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
     const localInitial = deduplicateAttendanceRecords(
       storageService.getAttendanceRecords(undefined, date, sId)
     );
+    const localGate = storageService.getGateRecords(date, undefined, sId);
+    setDailyGateRecords(localGate);
+
     if (localInitial.length > 0) {
       setDailyRecords(localInitial);
     } else {
@@ -300,10 +331,15 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
     }
 
     let records: AttendanceRecord[] = localInitial;
+    let gateList: GateRecord[] = localGate;
 
     // 2. Sincronização em nuvem filtrada pela unidade escolar ativa (fonte autoritativa do Firebase)
     try {
-      const firestoreRecords = await firestoreService.getAttendanceRecords(undefined, sId, forceRefresh);
+      const [firestoreRecords, cloudGate] = await Promise.all([
+        firestoreService.getAttendanceRecords(undefined, sId, forceRefresh).catch(() => null),
+        firestoreService.getGateRecords(date, sId).catch(() => []),
+      ]);
+
       if (Array.isArray(firestoreRecords)) {
         const dedupedCloud = deduplicateAttendanceRecords(firestoreRecords);
         // Quando o Firebase retorna dados (ou quando não está em cooldown de cota), ele é a fonte de verdade
@@ -312,36 +348,58 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
           records = dedupedCloud.filter(r => isSameDay(r.date, date));
         }
       }
+
+      if (Array.isArray(cloudGate) && cloudGate.length > 0) {
+        const gMap = new Map<string, GateRecord>();
+        cloudGate.forEach(g => {
+          if (g?.id) gMap.set(g.id, g);
+        });
+        localGate.forEach(g => {
+          if (g?.id && !gMap.has(g.id)) gMap.set(g.id, g);
+        });
+        gateList = Array.from(gMap.values());
+      }
     } catch (err) {
-      console.warn('Falha ao obter frequências do Firestore:', err);
+      console.warn('Falha ao obter frequências/portaria do Firestore:', err);
     }
 
     setDailyRecords(records);
+    setDailyGateRecords(gateList);
     setIsLoadingRecords(false);
     return records;
   };
 
   useEffect(() => {
+    setShowRondaSummaryCard(false);
     loadDailyRecords(selectedDate, true);
   }, [selectedDate]);
 
-  // Atualiza automaticamente a tela quando outra máquina (ex.: secretaria/AOE) salva frequência em tempo real
+  // Atualiza automaticamente a tela quando outra máquina (ou a Portaria) salva frequência/entrada em tempo real
   useEffect(() => {
     const handleLiveSync = () => {
       const sId = storageService.getActiveSchoolId();
       const updatedForDate = deduplicateAttendanceRecords(
         storageService.getAttendanceRecords(undefined, selectedDate, sId)
       );
+      const updatedGate = storageService.getGateRecords(selectedDate, undefined, sId);
       setDailyRecords(updatedForDate);
+      setDailyGateRecords(updatedGate);
+      setTimetableRefreshTick(v => v + 1);
     };
     window.addEventListener('sigaescola-data-synced', handleLiveSync);
     return () => window.removeEventListener('sigaescola-data-synced', handleLiveSync);
   }, [selectedDate]);
 
-  // Open Pop-up modal for a specific class
-  const handleOpenAttendanceModal = (cls: SchoolClass) => {
+  // Open Pop-up modal for a specific class (Modo Ronda Rápida: chamada por exceção)
+  const handleOpenAttendanceModal = (
+    cls: SchoolClass,
+    overrideDailyRecords?: AttendanceRecord[],
+    overrideGateRecords?: GateRecord[]
+  ) => {
     const classStudents = students.filter(s => isStudentInClass(s, cls));
-    const existingForClass = dailyRecords.filter(r => isRecordInClass(r, cls));
+    const sourceDaily = overrideDailyRecords || dailyRecords;
+    const sourceGate = overrideGateRecords || dailyGateRecords;
+    const existingForClass = sourceDaily.filter(r => isRecordInClass(r, cls));
     const allStoredRecords = storageService.getAttendanceRecords();
 
     const initialMap: Record<
@@ -361,63 +419,95 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
         medicalDaysRemaining?: number;
         medicalStartDate?: string;
         medicalEndDate?: string;
+        lockedReason?: 'atestado' | 'portaria_atraso' | 'portaria_saida';
+        lockedLabel?: string;
+        lockOverridden?: boolean;
       }
     > = {};
 
     classStudents.forEach(s => {
-      // Prioridade 1: Verifica se o estudante possui atestado médico ou falta justificada em vigência na data selecionada
+      // Prioridade 1: Atestado médico ou falta justificada vigente na data selecionada
       const activeAbsence = findActiveAbsenceForDate(allStoredRecords, s.id, selectedDate);
+      // Verifica movimentações na Portaria neste dia
+      const studentGateToday = sourceGate.filter(g => g.studentId === s.id && isSameDay(g.date, selectedDate));
+      const lateGate = studentGateToday.find(g => g.type === 'entrada_tardia');
+      const earlyExitGate = studentGateToday.find(g => g.type === 'saida_antecipada');
 
-      if (activeAbsence) {
-        const isMed = activeAbsence.status === 'atestado_medico';
-        const totalDays = isMed
-          ? (activeAbsence.medicalDays || activeAbsence.durationDays || 1)
-          : (activeAbsence.justificationDays || activeAbsence.durationDays || 1);
-        const curDay = isMed
-          ? (activeAbsence.medicalDayCurrent || 1)
-          : (activeAbsence.justificationDayCurrent || 1);
-        const remDays = isMed
-          ? (activeAbsence.medicalDaysRemaining !== undefined ? activeAbsence.medicalDaysRemaining : Math.max(0, totalDays - curDay))
-          : (activeAbsence.justificationDaysRemaining !== undefined ? activeAbsence.justificationDaysRemaining : Math.max(0, totalDays - curDay));
+      if (activeAbsence && activeAbsence.status === 'atestado_medico') {
+        const totalDays = activeAbsence.medicalDays || activeAbsence.durationDays || 1;
+        const curDay = activeAbsence.medicalDayCurrent || 1;
+        const remDays =
+          activeAbsence.medicalDaysRemaining !== undefined
+            ? activeAbsence.medicalDaysRemaining
+            : Math.max(0, totalDays - curDay);
 
-        if (isMed) {
-          initialMap[s.id] = {
-            status: 'atestado_medico',
-            durationDays: totalDays,
-            justification: activeAbsence.justification || '',
-            medicalDays: totalDays,
-            medicalCertificate: activeAbsence.medicalCertificate || '',
-            medicalDayCurrent: curDay,
-            medicalDaysRemaining: remDays,
-            medicalStartDate: activeAbsence.medicalStartDate,
-            medicalEndDate: activeAbsence.medicalEndDate,
-          };
-        } else {
-          initialMap[s.id] = {
-            status: 'falta_justificada',
-            durationDays: totalDays,
-            justification: activeAbsence.justification || '',
-            justificationDays: totalDays,
-            justificationDayCurrent: curDay,
-            justificationDaysRemaining: remDays,
-            justificationStartDate: activeAbsence.justificationStartDate,
-            justificationEndDate: activeAbsence.justificationEndDate,
-          };
-        }
+        initialMap[s.id] = {
+          status: 'atestado_medico',
+          durationDays: totalDays,
+          justification: activeAbsence.justification || '',
+          medicalDays: totalDays,
+          medicalCertificate: activeAbsence.medicalCertificate || '',
+          medicalDayCurrent: curDay,
+          medicalDaysRemaining: remDays,
+          medicalStartDate: activeAbsence.medicalStartDate,
+          medicalEndDate: activeAbsence.medicalEndDate,
+          lockedReason: 'atestado',
+          lockedLabel: `Atestado médico vigente (Dia ${curDay} de ${totalDays})`,
+        };
+      } else if (lateGate) {
+        // Prioridade 2A: Entrada tardia registrada em Entradas & Saídas -> bloqueado/sinalizado como Atraso
+        initialMap[s.id] = {
+          status: 'atraso',
+          durationDays: 1,
+          justification: `Entrada tardia (Entradas & Saídas) às ${lateGate.time}${lateGate.reason ? ` — ${lateGate.reason}` : ''}`,
+          lockedReason: 'portaria_atraso',
+          lockedLabel: `Atraso (Entradas & Saídas) às ${lateGate.time}`,
+        };
+      } else if (earlyExitGate) {
+        // Prioridade 2B: Saída antecipada em Entradas & Saídas -> aluno compareceu e saiu cedo (bloqueado/sinalizado)
+        initialMap[s.id] = {
+          status: 'presente',
+          durationDays: 1,
+          justification: `Saída antecipada (Entradas & Saídas) às ${earlyExitGate.time}${earlyExitGate.reason ? ` — ${earlyExitGate.reason}` : ''}`,
+          lockedReason: 'portaria_saida',
+          lockedLabel: `Saída antecipada (Entradas & Saídas) às ${earlyExitGate.time}`,
+        };
+      } else if (activeAbsence && activeAbsence.status === 'falta_justificada') {
+        const totalDays = activeAbsence.justificationDays || activeAbsence.durationDays || 1;
+        const curDay = activeAbsence.justificationDayCurrent || 1;
+        const remDays =
+          activeAbsence.justificationDaysRemaining !== undefined
+            ? activeAbsence.justificationDaysRemaining
+            : Math.max(0, totalDays - curDay);
+
+        initialMap[s.id] = {
+          status: 'falta_justificada',
+          durationDays: totalDays,
+          justification: activeAbsence.justification || '',
+          justificationDays: totalDays,
+          justificationDayCurrent: curDay,
+          justificationDaysRemaining: remDays,
+          justificationStartDate: activeAbsence.justificationStartDate,
+          justificationEndDate: activeAbsence.justificationEndDate,
+        };
       } else {
-        // Prioridade 2: Verifica se já há registro na lista do dia
+        // Prioridade 3: Já existe registro salvo no dia para este aluno
         const existing = existingForClass.find(r => r.studentId === s.id);
         if (existing) {
           initialMap[s.id] = {
             status: existing.status,
             durationDays: existing.durationDays || 1,
             justification: existing.justification || '',
-            justificationDays: existing.justificationDays || (existing.status === 'falta_justificada' ? existing.durationDays || 1 : undefined),
+            justificationDays:
+              existing.justificationDays ||
+              (existing.status === 'falta_justificada' ? existing.durationDays || 1 : undefined),
             justificationDayCurrent: existing.justificationDayCurrent || 1,
             justificationDaysRemaining: existing.justificationDaysRemaining,
             justificationStartDate: existing.justificationStartDate,
             justificationEndDate: existing.justificationEndDate,
-            medicalDays: existing.medicalDays || (existing.status === 'atestado_medico' ? existing.durationDays || 1 : undefined),
+            medicalDays:
+              existing.medicalDays ||
+              (existing.status === 'atestado_medico' ? existing.durationDays || 1 : undefined),
             medicalCertificate: existing.medicalCertificate,
             medicalDayCurrent: existing.medicalDayCurrent || 1,
             medicalDaysRemaining: existing.medicalDaysRemaining,
@@ -425,9 +515,9 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
             medicalEndDate: existing.medicalEndDate,
           };
         } else {
-          // Baseline: if student has chronic absence risk, highlight or default presente
+          // Modo Ronda Rápida (Chamada por Exceção): TODOS iniciam como "presente" por padrão
           initialMap[s.id] = {
-            status: s.consecutiveAbsences >= 3 ? 'falta_injustificada' : 'presente',
+            status: 'presente',
             durationDays: 1,
           };
         }
@@ -516,6 +606,42 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
     });
   };
 
+  const handleUnlockStudentInModal = (studentId: string) => {
+    setModalAttendanceState(prev => ({
+      ...prev,
+      [studentId]: {
+        ...prev[studentId],
+        lockOverridden: true,
+      },
+    }));
+  };
+
+  const handleQuickTogglePresentAbsent = (studentId: string) => {
+    setModalAttendanceState(prev => {
+      const current = prev[studentId];
+      if (current?.lockedReason && !current.lockOverridden) {
+        return prev;
+      }
+      const nextStatus: AttendanceStatus =
+        current?.status === 'falta_injustificada' ? 'presente' : 'falta_injustificada';
+      return {
+        ...prev,
+        [studentId]: {
+          ...current,
+          status: nextStatus,
+          durationDays: 1,
+          medicalDays: undefined,
+          medicalDayCurrent: undefined,
+          medicalDaysRemaining: undefined,
+          medicalCertificate: undefined,
+          justificationDays: undefined,
+          justificationDayCurrent: undefined,
+          justificationDaysRemaining: undefined,
+        },
+      };
+    });
+  };
+
   const handleModalMarkAllPresent = () => {
     if (!activeModalClass) return;
     const classStudents = students.filter(s => isStudentInClass(s, activeModalClass));
@@ -524,7 +650,10 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
     setModalAttendanceState(prev => {
       const updated = { ...prev };
       classStudents.forEach(s => {
-        // Se o estudante possui atestado médico ou falta justificada ativa para a data, preserva!
+        // Preserva estudantes bloqueados (atestado vigente ou registro na Portaria) e justificativas ativas
+        if (updated[s.id]?.lockedReason && !updated[s.id]?.lockOverridden) {
+          return;
+        }
         const activeAbs = findActiveAbsenceForDate(allStoredRecords, s.id, selectedDate);
         if (activeAbs) {
           return;
@@ -536,29 +665,36 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
   };
 
   // Trigger modal save (with confirmation if editing already recorded attendance)
-  const handleTriggerSaveModalAttendance = () => {
+  const handleTriggerSaveModalAttendance = (advanceToNext = false) => {
     if (!activeModalClass) return;
-    const isAlreadyRecorded = dailyRecords.some(
+    const classStudents = students.filter(s => isStudentInClass(s, activeModalClass));
+    const classRecords = dailyRecords.filter(
       r => isSameDay(r.date, selectedDate) && isRecordInClass(r, activeModalClass)
     );
+    const isAlreadyRecorded = isClassAttendanceCompleted(classRecords, classStudents);
+    setPendingAdvanceAfterEdit(advanceToNext);
     if (isAlreadyRecorded) {
       setIsEditConfirmOpen(true);
     } else {
-      executeSaveModalAttendance();
+      void executeSaveModalAttendance(advanceToNext);
     }
   };
 
-  // Submit modal attendance and return to grid (completely deleting previous records on edit)
-  const executeSaveModalAttendance = async () => {
-    if (!activeModalClass) return;
+  // Submit modal attendance and optionally advance immediately to the next pending class (Modo Ronda Rápida)
+  const executeSaveModalAttendance = async (advanceToNextParam?: boolean) => {
+    if (!activeModalClass || isArchived) return;
+    const shouldAdvance =
+      typeof advanceToNextParam === 'boolean' ? advanceToNextParam : pendingAdvanceAfterEdit;
+    const savedClass = activeModalClass;
+
     setIsSubmittingModal(true);
     setIsEditConfirmOpen(false);
 
     try {
       // 1. Apaga prévia e explicitamente os registros antigos desta turma nesta data (local + Firestore isolado por schoolId)
-      await storageService.deleteAttendanceByDate(selectedDate, activeModalClass.id);
+      await storageService.deleteAttendanceByDate(selectedDate, savedClass.id);
 
-      const classStudents = students.filter(s => isStudentInClass(s, activeModalClass));
+      const classStudents = students.filter(s => isStudentInClass(s, savedClass));
       const items = classStudents.map(s => {
         const entry = modalAttendanceState[s.id] || { status: 'presente' as AttendanceStatus, durationDays: 1 };
         const duration = entry.status === 'atestado_medico'
@@ -570,7 +706,7 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
         return {
           studentId: s.id,
           studentName: s.name,
-          className: s.className || activeModalClass.name,
+          className: s.className || savedClass.name,
           status: entry.status,
           durationDays: duration,
           justification: entry.justification,
@@ -594,8 +730,8 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
             id: `att-opt-${Date.now()}-${item.studentId}`,
             studentId: item.studentId,
             studentName: item.studentName || 'Estudante',
-            classId: activeModalClass.id,
-            className: activeModalClass.name,
+            classId: savedClass.id,
+            className: savedClass.name,
             date: selectedDate,
             status: item.status,
             durationDays: item.durationDays,
@@ -615,11 +751,11 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
             recordedAt: new Date().toISOString(),
           }))
         : [{
-            id: `att-cls-${activeModalClass.id}-${selectedDate}`,
-            studentId: `cls-marker-${activeModalClass.id}`,
-            studentName: `Turma ${activeModalClass.name} (Chamada Concluída)`,
-            classId: activeModalClass.id,
-            className: activeModalClass.name,
+            id: `att-cls-${savedClass.id}-${selectedDate}`,
+            studentId: `cls-marker-${savedClass.id}`,
+            studentName: `Turma ${savedClass.name} (Chamada Concluída)`,
+            classId: savedClass.id,
+            className: savedClass.name,
             date: selectedDate,
             status: 'presente',
             durationDays: 1,
@@ -629,34 +765,66 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
             justification: 'Frequência da turma registrada',
           }];
 
-      setDailyRecords(prev => {
-        const filtered = prev.filter(r => !(isSameDay(r.date, selectedDate) && isRecordInClass(r, activeModalClass)));
-        return [...filtered, ...optimisticRecords];
+      const nextDailyRecordsOptimistic = [
+        ...dailyRecords.filter(r => !(isSameDay(r.date, selectedDate) && isRecordInClass(r, savedClass))),
+        ...optimisticRecords,
+      ];
+      setDailyRecords(nextDailyRecordsOptimistic);
+
+      const saveRes = await onSaveAttendance(items, savedClass.id, teacherName, selectedDate);
+      // Reload daily records directly from Firestore/Demo store
+      const freshRecords = (await loadDailyRecords(selectedDate, true)) || nextDailyRecordsOptimistic;
+
+      // Calcula próximas turmas pendentes no turno ativo após salvar
+      const scopeList =
+        shiftFilter === 'todos' ? classes : classes.filter(c => c.shift === shiftFilter);
+      const currentIdx = scopeList.findIndex(c => c.id === savedClass.id);
+      const orderedCandidates =
+        currentIdx >= 0
+          ? [...scopeList.slice(currentIdx + 1), ...scopeList.slice(0, currentIdx)]
+          : scopeList;
+
+      const remainingPending = orderedCandidates.filter(c => {
+        if (c.id === savedClass.id) return false;
+        const cStudents = students.filter(s => isStudentInClass(s, c));
+        const cRecords = freshRecords.filter(r => isSameDay(r.date, selectedDate) && isRecordInClass(r, c));
+        return !isClassAttendanceCompleted(cRecords, cStudents);
       });
 
-      const saveRes = await onSaveAttendance(items, activeModalClass.id, teacherName, selectedDate);
-      // Reload daily records directly from Firestore
-      await loadDailyRecords(selectedDate, true);
-
+      const nextClassToOpen = remainingPending[0] || null;
       const formattedDate = new Date(selectedDate + 'T12:00:00').toLocaleDateString('pt-BR');
+
       if (saveRes && saveRes.cloudSynced === false) {
         setSaveErrorMsg(
-          `Frequência da turma "${activeModalClass.name}" (${formattedDate}) salva apenas localmente, mas falhou ao enviar para o Firebase. Verifique sua conexão e clique em Sincronizar.`
+          `Frequência da turma "${savedClass.name}" (${formattedDate}) salva apenas localmente, mas falhou ao enviar para o Firebase.`
         );
         setTimeout(() => setSaveErrorMsg(null), 9000);
       } else {
-        setSaveSuccessMsg(`Frequência da turma "${activeModalClass.name}" (${formattedDate}) gravada e sincronizada com sucesso no Firebase!`);
-        setTimeout(() => setSaveSuccessMsg(null), 6000);
+        setSaveSuccessMsg(
+          shouldAdvance && nextClassToOpen
+            ? `Turma "${savedClass.name}" salva! Avançando para "${nextClassToOpen.name}"...`
+            : `Frequência da turma "${savedClass.name}" (${formattedDate}) gravada com sucesso!`
+        );
+        setTimeout(() => setSaveSuccessMsg(null), 5000);
       }
 
-      // Closes modal and returns to grid
-      setActiveModalClass(null);
+      if (shouldAdvance && nextClassToOpen) {
+        // Avança instantaneamente para a próxima turma pendente da Ronda Rápida
+        handleOpenAttendanceModal(nextClassToOpen, freshRecords, dailyGateRecords);
+      } else {
+        setActiveModalClass(null);
+        // Se acabou de concluir a última turma pendente do turno/dia, exibe automaticamente o resumo acionável da Ronda
+        if (remainingPending.length === 0 && scopeList.length > 0) {
+          setShowRondaSummaryCard(true);
+        }
+      }
     } catch (err) {
       console.error('Erro ao registrar/substituir frequência:', err);
       setSaveErrorMsg('Erro ao registrar frequência. Tente novamente.');
       setTimeout(() => setSaveErrorMsg(null), 6000);
     } finally {
       setIsSubmittingModal(false);
+      setPendingAdvanceAfterEdit(false);
     }
   };
 
@@ -683,16 +851,106 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
     });
   }, [classes, students, classSearch, shiftFilter, statusFilter, dailyRecords, selectedDate]);
 
-  // Overall grid statistics
-  const totalClassesCount = classes.length;
-  const recordedClassesCount = useMemo(() => {
-    return classes.filter(c => {
+  // Shift-scoped progress statistics (Progresso do turno / dia)
+  const shiftScopedClasses = useMemo(() => {
+    if (shiftFilter === 'todos') return classes;
+    return classes.filter(c => c.shift === shiftFilter);
+  }, [classes, shiftFilter]);
+
+  const {
+    totalClassesCount,
+    recordedClassesCount,
+    pendingClassesList,
+    pendingClassesCount,
+    progressPercent,
+  } = useMemo(() => {
+    const pending: SchoolClass[] = [];
+    let recorded = 0;
+    shiftScopedClasses.forEach(c => {
       const classStudents = students.filter(s => isStudentInClass(s, c));
-      const classRecords = dailyRecords.filter(r => isSameDay(r.date, selectedDate) && isRecordInClass(r, c));
-      return isClassAttendanceCompleted(classRecords, classStudents);
-    }).length;
-  }, [classes, students, dailyRecords, selectedDate]);
-  const pendingClassesCount = Math.max(0, totalClassesCount - recordedClassesCount);
+      const classRecords = dailyRecords.filter(
+        r => isSameDay(r.date, selectedDate) && isRecordInClass(r, c)
+      );
+      if (isClassAttendanceCompleted(classRecords, classStudents)) {
+        recorded++;
+      } else {
+        pending.push(c);
+      }
+    });
+    const total = shiftScopedClasses.length;
+    const pct = total > 0 ? Math.round((recorded / total) * 100) : 0;
+    return {
+      totalClassesCount: total,
+      recordedClassesCount: recorded,
+      pendingClassesList: pending,
+      pendingClassesCount: pending.length,
+      progressPercent: pct,
+    };
+  }, [shiftScopedClasses, students, dailyRecords, selectedDate]);
+
+  // Next pending class relative to currently open modal (for "Salvar e Avançar para Próxima Turma")
+  const nextPendingClassForModal = useMemo(() => {
+    if (!activeModalClass) return null;
+    const idx = shiftScopedClasses.findIndex(c => c.id === activeModalClass.id);
+    const ordered =
+      idx >= 0
+        ? [...shiftScopedClasses.slice(idx + 1), ...shiftScopedClasses.slice(0, idx)]
+        : shiftScopedClasses;
+    return (
+      ordered.find(c => {
+        if (c.id === activeModalClass.id) return false;
+        const cStudents = students.filter(s => isStudentInClass(s, c));
+        const cRecords = dailyRecords.filter(
+          r => isSameDay(r.date, selectedDate) && isRecordInClass(r, c)
+        );
+        return !isClassAttendanceCompleted(cRecords, cStudents);
+      }) || null
+    );
+  }, [activeModalClass, shiftScopedClasses, students, dailyRecords, selectedDate]);
+
+  // Resumo acionável da Ronda (ausentes hoje + alunos que atingiram critério de alerta para Busca Ativa)
+  const rondaSummary = useMemo(() => {
+    const scopedClassIds = new Set(shiftScopedClasses.map(c => c.id));
+    const absentMap = new Map<string, { student: Student; record: AttendanceRecord }>();
+
+    dailyRecords
+      .filter(
+        r =>
+          isSameDay(r.date, selectedDate) &&
+          r.status === 'falta_injustificada' &&
+          !r.studentId.startsWith('cls-marker-')
+      )
+      .forEach(rec => {
+        const st = students.find(s => s.id === rec.studentId);
+        if (!st) return;
+        const inScope =
+          shiftFilter === 'todos' ||
+          scopedClassIds.has(st.classId) ||
+          shiftScopedClasses.some(c => isStudentInClass(st, c));
+        if (!inScope) return;
+        absentMap.set(st.id, { student: st, record: rec });
+      });
+
+    const absentList = Array.from(absentMap.values());
+    const alertCriteriaList = absentList.filter(({ student }) => {
+      return (
+        (student.consecutiveAbsences || 0) >= 2 ||
+        student.riskLevel === 'alto' ||
+        student.riskLevel === 'critico' ||
+        (typeof student.attendanceRate === 'number' && student.attendanceRate < 80) ||
+        student.status === 'alerta' ||
+        student.status === 'evasao_iminente' ||
+        student.status === 'em_busca_ativa'
+      );
+    });
+
+    return {
+      absentList,
+      alertCriteriaList,
+      absentCount: absentList.length,
+      alertCount: alertCriteriaList.length,
+    };
+  }, [dailyRecords, selectedDate, students, shiftScopedClasses, shiftFilter]);
 
   // Modal active students filtered
   const activeClassStudents = useMemo(() => {
@@ -728,54 +986,74 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
       faltasInjust: values.filter(v => v.status === 'falta_injustificada').length,
       faltasJustif: values.filter(v => v.status === 'falta_justificada').length,
       atestados: values.filter(v => v.status === 'atestado_medico').length,
+      atrasos: values.filter(v => v.status === 'atraso').length,
     };
   }, [modalAttendanceState]);
 
-  const activeCalendar = useMemo(() => storageService.getSchoolCalendar(), [selectedDate]);
+  const activeCalendar = useMemo(
+    () => storageService.getSchoolCalendar(undefined, activeYear),
+    [selectedDate, activeYear]
+  );
   const selectedDateCalStatus = useMemo(
     () => getCalendarDayStatus(selectedDate, activeCalendar),
     [selectedDate, activeCalendar]
   );
 
-  // Dados para o modo Consulta (lê todos os registros sincronizados da escola)
+  // Grade Consolidada do Fluxo AOE para a data selecionada (alimentada pela Etapa 6)
+  const aoeTimetableData = useMemo(() => {
+    const ws = storageService.getTimetableWorkspace(undefined, activeYear);
+    const effective = resolveEffectiveWeekdayForDate(selectedDate, activeCalendar);
+    const allSlots: AoeConsolidatedSlot[] =
+      ws.aoeDailyFlowSnapshot && ws.aoeDailyFlowSnapshot.length > 0
+        ? ws.aoeDailyFlowSnapshot
+        : buildAoeDailyFlowSnapshot(ws, classes);
+
+    const daySlots =
+      effective.dayOfWeek && effective.dayOfWeek >= 1 && effective.dayOfWeek <= 5
+        ? allSlots.filter(s => s.dayOfWeek === effective.dayOfWeek)
+        : [];
+
+    const byClassId = new Map<string, AoeConsolidatedSlot[]>();
+    const byClassName = new Map<string, AoeConsolidatedSlot[]>();
+    for (const slot of daySlots) {
+      const listById = byClassId.get(slot.classId) || [];
+      listById.push(slot);
+      byClassId.set(slot.classId, listById);
+
+      const normName = (slot.className || '').trim().toLowerCase();
+      if (normName) {
+        const listByName = byClassName.get(normName) || [];
+        listByName.push(slot);
+        byClassName.set(normName, listByName);
+      }
+    }
+    byClassId.forEach(list => list.sort((a, b) => a.periodNumber - b.periodNumber));
+    byClassName.forEach(list => list.sort((a, b) => a.periodNumber - b.periodNumber));
+
+    const getSlotsForClass = (cls: SchoolClass): AoeConsolidatedSlot[] =>
+      byClassId.get(cls.id) || byClassName.get(cls.name.trim().toLowerCase()) || [];
+
+    const dayLabel =
+      effective.equivalentWeekdayLabel ||
+      WEEKDAYS.find(w => w.id === effective.dayOfWeek)?.label ||
+      'Sem grade letiva';
+
+    return {
+      isOfficial: Boolean(ws.publishedAt),
+      protocol: ws.publishedProtocol,
+      publishedAt: ws.publishedAt,
+      dayOfWeek: effective.dayOfWeek,
+      dayLabel,
+      daySlots,
+      getSlotsForClass,
+    };
+  }, [selectedDate, activeCalendar, activeYear, classes, timetableSyncVersion, timetableRefreshTick]);
+
+  // Todos os registros sincronizados da escola (usado no pop-up Consultar de cada card de turma)
   const allSchoolAttendanceRecords = useMemo(() => {
     const sId = storageService.getActiveSchoolId();
-    return storageService.getAttendanceRecords(undefined, undefined, sId);
-  }, [dailyRecords, viewMode, selectedDate]);
-
-  const consultationRecordsByDateAndClass = useMemo(() => {
-    const list = allSchoolAttendanceRecords.filter(r => {
-      if (!r.studentId || r.studentId.startsWith('cls-marker-')) return false;
-      if (!isSameDay(r.date, selectedDate)) return false;
-      if (consultClassId !== 'todas') {
-        const targetCls = classes.find(c => c.id === consultClassId);
-        if (targetCls && !isRecordInClass(r, targetCls)) return false;
-      }
-      if (consultStatusFilter !== 'todos' && r.status !== consultStatusFilter) return false;
-      if (consultSearch.trim()) {
-        const q = consultSearch.toLowerCase().trim();
-        const st = students.find(s => s.id === r.studentId);
-        const matchName = (r.studentName || st?.name || '').toLowerCase().includes(q);
-        const matchRa = (st?.ra || '').toLowerCase().includes(q);
-        const matchClass = (r.className || st?.className || '').toLowerCase().includes(q);
-        if (!matchName && !matchRa && !matchClass) return false;
-      }
-      return true;
-    });
-    return list.sort((a, b) => (a.className || '').localeCompare(b.className || '') || (a.studentName || '').localeCompare(b.studentName || ''));
-  }, [allSchoolAttendanceRecords, selectedDate, consultClassId, consultStatusFilter, consultSearch, classes, students]);
-
-  const consultationStudentHistory = useMemo(() => {
-    if (!consultStudentId) return [];
-    return allSchoolAttendanceRecords
-      .filter(r => r.studentId === consultStudentId)
-      .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
-  }, [allSchoolAttendanceRecords, consultStudentId]);
-
-  const selectedConsultStudent = useMemo(
-    () => students.find(s => s.id === consultStudentId) || null,
-    [students, consultStudentId]
-  );
+    return storageService.getAttendanceRecords(undefined, undefined, sId, activeYear);
+  }, [dailyRecords, selectedDate, activeYear]);
 
   // Dados computados para o Pop-up de Consulta (Somente Leitura) do Card da Turma
   const handleOpenConsultModal = (cls: SchoolClass) => {
@@ -794,6 +1072,8 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
       r => isSameDay(r.date, selectedDate) && isRecordInClass(r, consultModalClass)
     );
 
+    const gateRecordsOnDate = dailyGateRecords.filter(g => isSameDay(g.date, selectedDate));
+
     const rows = classStudents.map(student => {
       const directRec =
         classRecordsOnDate.find(r => r.studentId === student.id) ||
@@ -802,25 +1082,50 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
         ? findActiveAbsenceForDate(allSchoolAttendanceRecords, student.id, selectedDate)
         : null;
       const record = directRec || activeAbsence || null;
+
+      const lateGate =
+        gateRecordsOnDate.find(g => g.studentId === student.id && g.type === 'entrada_tardia') ||
+        null;
+      const earlyExitGate =
+        gateRecordsOnDate.find(g => g.studentId === student.id && g.type === 'saida_antecipada') ||
+        null;
+
+      const rawStatus = (record?.status as AttendanceStatus | undefined) || null;
+      const isLate =
+        rawStatus === 'atraso' || (Boolean(lateGate) && rawStatus !== 'atestado_medico');
+      const hasEarlyExit = Boolean(earlyExitGate);
+
+      const effectiveStatus: AttendanceStatus | null = isLate
+        ? 'atraso'
+        : rawStatus || (hasEarlyExit ? 'presente' : null);
+
       return {
         student,
         record,
-        status: (record?.status as AttendanceStatus | undefined) || null,
+        status: effectiveStatus,
+        isLate,
+        hasEarlyExit,
+        lateGate,
+        earlyExitGate,
       };
     });
 
     const recordedBy =
       classRecordsOnDate.find(r => r.recordedBy)?.recordedBy ||
       rows.find(r => r.record?.recordedBy)?.record?.recordedBy ||
+      rows.find(r => r.lateGate?.recordedBy)?.lateGate?.recordedBy ||
+      rows.find(r => r.earlyExitGate?.recordedBy)?.earlyExitGate?.recordedBy ||
       'Registro não identificado';
 
     const counts = {
       total: rows.length,
-      presentes: rows.filter(r => r.status === 'presente' || (r.status as any) === 'atraso').length,
+      presentes: rows.filter(r => r.status === 'presente').length,
+      atrasos: rows.filter(r => r.isLate).length,
+      saidasAntecipadas: rows.filter(r => r.hasEarlyExit).length,
       faltasInjust: rows.filter(r => r.status === 'falta_injustificada').length,
       faltasJustif: rows.filter(r => r.status === 'falta_justificada').length,
       atestados: rows.filter(r => r.status === 'atestado_medico').length,
-      semRegistro: rows.filter(r => !r.status).length,
+      semRegistro: rows.filter(r => !r.status && !r.hasEarlyExit).length,
     };
 
     const q = consultModalSearch.toLowerCase().trim();
@@ -831,7 +1136,13 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
         (r.student.ra || '').toLowerCase().includes(q);
       const matchesStatus =
         consultModalStatusFilter === 'todos' ||
-        (consultModalStatusFilter === 'sem_registro' ? !r.status : r.status === consultModalStatusFilter);
+        (consultModalStatusFilter === 'sem_registro'
+          ? !r.status && !r.hasEarlyExit
+          : consultModalStatusFilter === 'atraso'
+          ? r.isLate
+          : consultModalStatusFilter === 'saida_antecipada'
+          ? r.hasEarlyExit
+          : r.status === consultModalStatusFilter);
       return matchesSearch && matchesStatus;
     });
 
@@ -845,6 +1156,7 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
     consultModalClass,
     students,
     dailyRecords,
+    dailyGateRecords,
     selectedDate,
     allSchoolAttendanceRecords,
     consultModalSearch,
@@ -856,59 +1168,21 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
       {/* Header and Controls */}
       <div className="bg-white rounded-2xl border border-slate-200 p-5 sm:p-6 shadow-xs">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-slate-100 pb-5">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="p-2 rounded-xl bg-indigo-50 text-indigo-600 font-black">
-                <School className="w-5 h-5" />
-              </span>
-              <div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h1 className="text-xl font-black text-slate-900 tracking-tight">
-                    {viewMode === 'lancamento' ? 'Lançamento de Frequência Escolar' : 'Consulta de Frequência Escolar'}
-                  </h1>
-                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                    selectedDateCalStatus.isSchoolDay
-                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      : 'bg-amber-50 text-amber-800 border-amber-200'
-                  }`}>
-                    {selectedDateCalStatus.reason}
-                  </span>
-                </div>
-                <p className="text-xs text-slate-500 font-medium">
-                  {viewMode === 'lancamento'
-                    ? 'Selecione a turma abaixo para lançar ou atualizar a chamada diária via pop-up.'
-                    : 'Consulte chamadas já lançadas por data, turma ou histórico individual do estudante (somente leitura).'}
-                </p>
-              </div>
-            </div>
-
-            {/* Alternador de Modo: Lançamento vs Consulta */}
-            <div className="mt-3 inline-flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200">
-              <button
-                type="button"
-                onClick={() => setViewMode('lancamento')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                  viewMode === 'lancamento'
-                    ? 'bg-indigo-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <UserCheck className="w-3.5 h-3.5" />
-                <span>Lançamento</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode('consulta')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                  viewMode === 'consulta'
-                    ? 'bg-indigo-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Eye className="w-3.5 h-3.5" />
-                <span>Consulta</span>
-              </button>
-            </div>
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <h2 className="text-base font-bold text-slate-900 tracking-tight">
+              Frequência Diária
+            </h2>
+            <InfoTooltip
+              title="Lançamento de Frequência Escolar"
+              content="Selecione a turma abaixo para lançar, atualizar ou consultar a chamada diária, registrar justificativas ou protocolar atestados médicos."
+            />
+            <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-md border ${
+              selectedDateCalStatus.isSchoolDay
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : 'bg-amber-50 text-amber-800 border-amber-200'
+            }`}>
+              {selectedDateCalStatus.reason}
+            </span>
           </div>
 
           {/* Date & Responsible Form */}
@@ -934,23 +1208,11 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                   type="text"
                   value={teacherName}
                   onChange={e => setTeacherName(e.target.value)}
-                  placeholder="Nome do AOE / Servidor"
+                  placeholder="Nome do servidor"
                   className="text-xs font-bold text-slate-800 bg-transparent focus:outline-hidden w-36 sm:w-44"
                 />
               </div>
             </div>
-
-            {onGoToAlerts && (
-              <button
-                type="button"
-                onClick={onGoToAlerts}
-                className="px-3 py-2.5 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors shadow-2xs"
-                title="Ver resumo de faltas e disparar WhatsApp"
-              >
-                <span>Ausências do Dia</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            )}
 
             {/* Botão de Excluir Registros do Dia Selecionado */}
             <button
@@ -960,8 +1222,7 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
               title={`Excluir todos os registros de frequência lançados em ${new Date(selectedDate + 'T12:00:00').toLocaleDateString('pt-BR')}`}
             >
               <Trash2 className="w-3.5 h-3.5 text-rose-600 shrink-0" />
-              <span className="hidden sm:inline">Excluir Registros do Dia</span>
-              <span className="sm:hidden">Excluir Dia</span>
+              <span>Excluir dia</span>
             </button>
           </div>
         </div>
@@ -999,41 +1260,228 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
           </div>
         )}
 
-        {/* Progress of Class Attendances */}
-        <div className="mt-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-indigo-50/50 border border-indigo-100 rounded-xl p-3.5">
-          <div className="flex items-center gap-2 text-xs text-indigo-950 font-semibold">
-            <Sparkles className="w-4 h-4 text-indigo-600" />
-            <span>
-              Progresso do dia ({new Date(selectedDate + 'T12:00:00').toLocaleDateString('pt-BR')}):
-            </span>
-            <span className="font-bold text-indigo-700">
-              {recordedClassesCount} de {totalClassesCount} turmas lançadas
-            </span>
+        {/* Indicador de Progresso do Turno + Modo Ronda Rápida da AOE */}
+        <div className="mt-5 bg-indigo-50/60 border border-indigo-200/80 rounded-xl p-4 space-y-3">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="space-y-1 flex-1">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-indigo-950 font-semibold">
+                <Zap className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span>
+                  Frequência Diária {shiftFilter === 'todos' ? '(Todos os Turnos)' : `(Turno: ${shiftFilter})`} —{' '}
+                  {new Date(selectedDate + 'T12:00:00').toLocaleDateString('pt-BR')}:
+                </span>
+                <span className="font-extrabold text-indigo-700 tabular-nums">
+                  {recordedClassesCount} de {totalClassesCount} turmas conferidas{' '}
+                  {selectedDate === todayStr ? 'hoje' : 'nesta data'}
+                </span>
+                <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-white text-indigo-700 border border-indigo-200 tabular-nums">
+                  {progressPercent}%
+                </span>
+              </div>
+
+              <div className="w-full h-2 rounded-full bg-indigo-100 overflow-hidden max-w-xl">
+                <div
+                  className={`h-full rounded-full transition-all duration-300 ${
+                    pendingClassesCount === 0 && totalClassesCount > 0 ? 'bg-emerald-500' : 'bg-indigo-600'
+                  }`}
+                  style={{ width: `${Math.min(100, progressPercent)}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {pendingClassesList.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleOpenAttendanceModal(pendingClassesList[0])}
+                  className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs cursor-pointer transition-all active:scale-95"
+                >
+                  <Zap className="w-3.5 h-3.5" />
+                  <span>
+                    {recordedClassesCount === 0
+                      ? `Iniciar Frequência (${pendingClassesList[0].name})`
+                      : `Próxima: ${pendingClassesList[0].name}`}
+                  </span>
+                </button>
+              )}
+
+              {aoeTimetableData.daySlots.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setAoeScheduleModalClassId('__all__')}
+                  className="px-3 py-2 rounded-xl bg-white hover:bg-indigo-50 text-indigo-800 border border-indigo-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all active:scale-95"
+                  title={
+                    aoeTimetableData.isOfficial
+                      ? `Grade Oficial Ativa (${aoeTimetableData.protocol || 'Confirmada'}) — ${aoeTimetableData.dayLabel}`
+                      : `Grade prevista para ${aoeTimetableData.dayLabel}`
+                  }
+                >
+                  <BookOpen className="w-3.5 h-3.5 text-indigo-600" />
+                  <span>Grade do Dia</span>
+                  {aoeTimetableData.isOfficial && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                  )}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowRondaSummaryCard(true)}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 border cursor-pointer transition-all active:scale-95 ${
+                  pendingClassesCount === 0 && totalClassesCount > 0
+                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600 shadow-xs'
+                    : 'bg-white hover:bg-emerald-50 text-emerald-800 border-emerald-300'
+                }`}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>Concluir Frequência</span>
+              </button>
+            </div>
           </div>
 
-          <div className="flex items-center gap-2 text-xs">
-            <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 font-bold text-[11px] flex items-center gap-1">
-              <Check className="w-3 h-3" />
-              {recordedClassesCount} Realizadas
-            </span>
-            <span className="px-2.5 py-1 rounded-full bg-amber-100 text-amber-800 font-bold text-[11px] flex items-center gap-1">
-              <Clock className="w-3 h-3" />
-              {pendingClassesCount} Pendentes
-            </span>
-          </div>
+          {/* Destaque clicável das turmas que ainda faltam conferir */}
+          {pendingClassesList.length > 0 ? (
+            <div className="pt-2 border-t border-indigo-100 flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold text-amber-800 flex items-center gap-1 mr-1">
+                <Clock className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span>Faltam conferir ({pendingClassesCount}):</span>
+              </span>
+              {pendingClassesList.map(cls => (
+                <button
+                  key={cls.id}
+                  type="button"
+                  onClick={() => handleOpenAttendanceModal(cls)}
+                  className="px-2 py-0.5 rounded-md bg-white hover:bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-bold transition-colors cursor-pointer"
+                  title={`Abrir Frequência Diária da turma ${cls.name}`}
+                >
+                  {cls.name}
+                </button>
+              ))}
+            </div>
+          ) : (
+            totalClassesCount > 0 && (
+              <div className="pt-2 border-t border-indigo-100 flex items-center gap-1.5 text-xs font-bold text-emerald-800">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>Todas as {totalClassesCount} turmas já foram conferidas!</span>
+              </div>
+            )
+          )}
         </div>
 
-        {viewMode === 'lancamento' && (
-          <>
-            {/* Filter Bar for Class Cards */}
-            <div className="mt-5 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+        {/* Card de Resumo Acionável: Gatilho Direto para a Busca Ativa */}
+        {showRondaSummaryCard && (
+          <div className="mt-4 bg-gradient-to-r from-emerald-50 via-white to-rose-50/70 border-2 border-emerald-300 rounded-2xl p-4 sm:p-5 shadow-sm animate-in fade-in duration-200 space-y-3">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
+                  <ShieldAlert className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
+                      Gatilho Busca Ativa
+                    </span>
+                    {pendingClassesCount > 0 && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                        {pendingClassesCount} turma(s) ainda pendente(s)
+                      </span>
+                    )}
+                  </div>
+                  <h3 className="text-sm sm:text-base font-black text-slate-900 mt-1">
+                    Frequência Diária concluída: {rondaSummary.absentCount}{' '}
+                    {rondaSummary.absentCount === 1 ? 'ausente' : 'ausentes'}{' '}
+                    {selectedDate === todayStr ? 'hoje' : `em ${new Date(selectedDate + 'T12:00:00').toLocaleDateString('pt-BR')}`} —{' '}
+                    <span className="text-rose-700">
+                      {rondaSummary.alertCount}{' '}
+                      {rondaSummary.alertCount === 1
+                        ? 'aluno atingiu critério de alerta'
+                        : 'alunos atingiram critério de alerta'}
+                    </span>
+                    . Abrir fila de Busca Ativa agora?
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Critério: 2+ faltas seguidas, frequência &lt; 80% ou risco Alto/Crítico.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                {(rondaSummary.alertCount > 0 || rondaSummary.absentCount > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetIds =
+                        rondaSummary.alertCount > 0
+                          ? rondaSummary.alertCriteriaList.map(i => i.student.id)
+                          : rondaSummary.absentList.map(i => i.student.id);
+                      if (onOpenBuscaAtivaFiltered) {
+                        onOpenBuscaAtivaFiltered(targetIds, selectedDate);
+                      } else if (onGoToAlerts) {
+                        onGoToAlerts();
+                      }
+                    }}
+                    className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold flex items-center gap-2 shadow-sm cursor-pointer transition-all active:scale-95"
+                  >
+                    <span>
+                      {rondaSummary.alertCount > 0
+                        ? `Abrir Busca Ativa (${rondaSummary.alertCount})`
+                        : `Ver Ausentes (${rondaSummary.absentCount})`}
+                    </span>
+                    <ArrowRight className="w-4 h-4" />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setShowRondaSummaryCard(false)}
+                  className="p-2 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                  title="Fechar resumo da frequência"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {rondaSummary.alertCriteriaList.length > 0 && (
+              <div className="pt-2.5 border-t border-emerald-200/70 flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-bold text-rose-800 mr-1">
+                  Prioridade imediata:
+                </span>
+                {rondaSummary.alertCriteriaList.slice(0, 8).map(({ student }) => (
+                  <button
+                    key={student.id}
+                    type="button"
+                    onClick={() => onOpenStudentDetail(student.id)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-rose-200 hover:border-rose-400 text-[11px] font-semibold text-slate-800 cursor-pointer"
+                  >
+                    <span>{student.name}</span>
+                    <span className="text-slate-400">({student.className})</span>
+                    {student.consecutiveAbsences > 0 && (
+                      <span className="text-rose-700 font-bold">
+                        · {student.consecutiveAbsences}d
+                      </span>
+                    )}
+                  </button>
+                ))}
+                {rondaSummary.alertCriteriaList.length > 8 && (
+                  <span className="text-[11px] font-semibold text-rose-700">
+                    +{rondaSummary.alertCriteriaList.length - 8} aluno(s)
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Filter Bar for Class Cards */}
+        <div className="mt-5 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
               <div className="relative flex-1">
                 <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={classSearch}
                   onChange={e => setClassSearch(e.target.value)}
-                  placeholder="Buscar turma (ex: 7º Ano A, 9º B, 1ª Série)..."
+                  placeholder="Buscar turma..."
                   className="w-full pl-9 pr-3 py-2 text-xs border border-slate-200 rounded-xl bg-slate-50 focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-indigo-500 font-medium"
                 />
               </div>
@@ -1052,7 +1500,7 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                           : 'text-slate-600 hover:text-slate-900'
                       }`}
                     >
-                      {sh === 'todos' ? 'Todos os Turnos' : sh}
+                      {sh === 'todos' ? 'Todos' : sh}
                     </button>
                   ))}
                 </div>
@@ -1077,300 +1525,30 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                       {st.label}
                     </button>
                   ))}
-                </div>
               </div>
             </div>
-          </>
-        )}
+        </div>
       </div>
 
-      {/* MODO CONSULTA DE FREQUÊNCIAS */}
-      {viewMode === 'consulta' && (
-        <div className="space-y-4">
-          <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setConsultScope('data_turma')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
-                    consultScope === 'data_turma'
-                      ? 'bg-slate-900 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  Consulta por Data e Turma
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setConsultScope('estudante')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-colors ${
-                    consultScope === 'estudante'
-                      ? 'bg-slate-900 text-white'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
-                >
-                  Histórico Individual do Estudante
-                </button>
-              </div>
-              <span className="text-[11px] text-slate-500 font-medium">
-                Modo de consulta somente leitura — sem risco de alterar registros
-              </span>
-            </div>
-
-            {consultScope === 'data_turma' ? (
-              <div className="space-y-4">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-500 block mb-1">Turma:</label>
-                    <select
-                      value={consultClassId}
-                      onChange={e => setConsultClassId(e.target.value)}
-                      className="w-full text-xs font-semibold text-slate-800 border border-slate-200 rounded-xl px-3 py-2 bg-slate-50 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
-                    >
-                      <option value="todas">Todas as Turmas ({classes.length})</option>
-                      {classes.map(c => (
-                        <option key={c.id} value={c.id}>{c.name} ({c.shift})</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-500 block mb-1">Filtrar Status:</label>
-                    <select
-                      value={consultStatusFilter}
-                      onChange={e => setConsultStatusFilter(e.target.value)}
-                      className="w-full text-xs font-semibold text-slate-800 border border-slate-200 rounded-xl px-3 py-2 bg-slate-50 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
-                    >
-                      <option value="todos">Todos os Status</option>
-                      <option value="presente">Presentes</option>
-                      <option value="falta_injustificada">Faltas Injustificadas</option>
-                      <option value="falta_justificada">Faltas Justificadas</option>
-                      <option value="atestado_medico">Atestados Médicos</option>
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-500 block mb-1">Buscar Estudante / RA:</label>
-                    <div className="relative">
-                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
-                      <input
-                        type="text"
-                        value={consultSearch}
-                        onChange={e => setConsultSearch(e.target.value)}
-                        placeholder="Nome, RA ou turma..."
-                        className="w-full pl-8 pr-3 py-2 text-xs border border-slate-200 rounded-xl bg-slate-50 focus:bg-white focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Resumo quantitativo da consulta */}
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-3">
-                    <span className="text-[10px] font-bold uppercase text-slate-500">Registros Filtrados</span>
-                    <div className="text-lg font-black text-slate-900">{consultationRecordsByDateAndClass.length}</div>
-                  </div>
-                  <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3">
-                    <span className="text-[10px] font-bold uppercase text-emerald-700">Presentes</span>
-                    <div className="text-lg font-black text-emerald-900">
-                      {consultationRecordsByDateAndClass.filter(r => r.status === 'presente' || (r.status as any) === 'atraso').length}
-                    </div>
-                  </div>
-                  <div className="bg-rose-50 border border-rose-200 rounded-xl p-3">
-                    <span className="text-[10px] font-bold uppercase text-rose-700">Faltas Injust.</span>
-                    <div className="text-lg font-black text-rose-900">
-                      {consultationRecordsByDateAndClass.filter(r => r.status === 'falta_injustificada').length}
-                    </div>
-                  </div>
-                  <div className="bg-amber-50 border border-amber-200 rounded-xl p-3">
-                    <span className="text-[10px] font-bold uppercase text-amber-700">Faltas Justif.</span>
-                    <div className="text-lg font-black text-amber-900">
-                      {consultationRecordsByDateAndClass.filter(r => r.status === 'falta_justificada').length}
-                    </div>
-                  </div>
-                  <div className="bg-cyan-50 border border-cyan-200 rounded-xl p-3">
-                    <span className="text-[10px] font-bold uppercase text-cyan-700">Atestados</span>
-                    <div className="text-lg font-black text-cyan-900">
-                      {consultationRecordsByDateAndClass.filter(r => r.status === 'atestado_medico').length}
-                    </div>
-                  </div>
-                </div>
-
-                {consultationRecordsByDateAndClass.length === 0 ? (
-                  <div className="p-10 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200 text-slate-500 text-xs">
-                    Nenhum registro de frequência localizado para a data <strong>{new Date(selectedDate + 'T12:00:00').toLocaleDateString('pt-BR')}</strong> com os filtros aplicados.
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                    <table className="w-full text-left text-xs">
-                      <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase text-[10px] font-bold">
-                        <tr>
-                          <th className="py-2.5 px-4">Estudante</th>
-                          <th className="py-2.5 px-3">Turma</th>
-                          <th className="py-2.5 px-3">Situação</th>
-                          <th className="py-2.5 px-3">Justificativa / Atestado</th>
-                          <th className="py-2.5 px-3">Registrado por</th>
-                          <th className="py-2.5 px-4 text-right">Dossiê</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {consultationRecordsByDateAndClass.map(rec => {
-                          const st = students.find(s => s.id === rec.studentId);
-                          return (
-                            <tr key={rec.id} className="hover:bg-slate-50">
-                              <td className="py-2.5 px-4">
-                                <div className="font-bold text-slate-900">{rec.studentName || st?.name || 'Estudante'}</div>
-                                {st?.ra && <div className="text-[10px] text-slate-500 font-mono">RA: {st.ra}</div>}
-                              </td>
-                              <td className="py-2.5 px-3 font-medium text-slate-700">
-                                {rec.className || st?.className || rec.classId}
-                              </td>
-                              <td className="py-2.5 px-3">
-                                {rec.status === 'presente' && (
-                                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">Presente</span>
-                                )}
-                                {rec.status === 'falta_injustificada' && (
-                                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800">Falta Injustificada</span>
-                                )}
-                                {rec.status === 'falta_justificada' && (
-                                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800">Falta Justificada</span>
-                                )}
-                                {rec.status === 'atestado_medico' && (
-                                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-cyan-100 text-cyan-800">Atestado Médico</span>
-                                )}
-                                {(rec.status as any) === 'atraso' && (
-                                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-200 text-slate-800">Atraso (Histórico)</span>
-                                )}
-                              </td>
-                              <td className="py-2.5 px-3 text-slate-600 max-w-xs">
-                                {rec.justification || rec.medicalCertificate || '—'}
-                              </td>
-                              <td className="py-2.5 px-3 text-slate-500 text-[11px]">
-                                {rec.recordedBy || '—'}
-                              </td>
-                              <td className="py-2.5 px-4 text-right">
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenStudentDetail(rec.studentId)}
-                                  className="px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-bold text-[11px] cursor-pointer"
-                                >
-                                  Ver Ficha
-                                </button>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-500 block mb-1">Selecione o Estudante para Consultar Histórico:</label>
-                    <select
-                      value={consultStudentId}
-                      onChange={e => setConsultStudentId(e.target.value)}
-                      className="w-full text-xs font-semibold text-slate-800 border border-slate-200 rounded-xl px-3 py-2 bg-slate-50 focus:outline-hidden focus:ring-2 focus:ring-indigo-500"
-                    >
-                      <option value="">-- Escolha um estudante --</option>
-                      {[...students]
-                        .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'))
-                        .map(s => (
-                          <option key={s.id} value={s.id}>
-                            {s.name} ({s.className} • RA: {s.ra})
-                          </option>
-                        ))}
-                    </select>
-                  </div>
-                  {selectedConsultStudent && (() => {
-                    const calMetrics = getCalendarMetricsSummary(activeCalendar);
-                    const totalAbs = consultationStudentHistory.filter(
-                      r => r.status === 'falta_injustificada' || r.status === 'falta_justificada' || r.status === 'atestado_medico'
-                    ).length || selectedConsultStudent.totalAbsences;
-                    const calc = calculateCalendarAttendanceRate(totalAbs, activeCalendar, selectedConsultStudent.totalSchoolDays);
-                    return (
-                      <div className="bg-indigo-50/70 border border-indigo-200 rounded-xl p-3 flex items-center justify-between gap-3">
-                        <div className="text-xs">
-                          <div className="font-bold text-indigo-950">{selectedConsultStudent.name}</div>
-                          <div className="text-[11px] text-indigo-800">
-                            Frequência: <strong>{calc.attendanceRate}%</strong> (Base: {calMetrics.elapsedSchoolDays} dias letivos transcorridos)
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => onOpenStudentDetail(selectedConsultStudent.id)}
-                          className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-xs font-bold cursor-pointer shrink-0"
-                        >
-                          Dossiê Completo
-                        </button>
-                      </div>
-                    );
-                  })()}
-                </div>
-
-                {consultStudentId && (
-                  consultationStudentHistory.length === 0 ? (
-                    <div className="p-8 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200 text-xs text-slate-500">
-                      Nenhum registro individual encontrado no diário para este estudante até o momento.
-                    </div>
-                  ) : (
-                    <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                      <table className="w-full text-left text-xs">
-                        <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase text-[10px] font-bold">
-                          <tr>
-                            <th className="py-2.5 px-4">Data</th>
-                            <th className="py-2.5 px-3">Calendário</th>
-                            <th className="py-2.5 px-3">Status</th>
-                            <th className="py-2.5 px-3">Detalhes / Justificativa</th>
-                            <th className="py-2.5 px-3">Responsável pelo Lançamento</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100">
-                          {consultationStudentHistory.map(rec => {
-                            const dayCal = getCalendarDayStatus(rec.date, activeCalendar);
-                            return (
-                              <tr key={rec.id} className="hover:bg-slate-50">
-                                <td className="py-2.5 px-4 font-bold text-slate-800">
-                                  {new Date(normalizeDateStr(rec.date) + 'T12:00:00').toLocaleDateString('pt-BR')}
-                                </td>
-                                <td className="py-2.5 px-3 text-[11px] text-slate-500">
-                                  {dayCal.reason}
-                                </td>
-                                <td className="py-2.5 px-3">
-                                  {rec.status === 'presente' && <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800">Presente</span>}
-                                  {rec.status === 'falta_injustificada' && <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800">Falta Injustificada</span>}
-                                  {rec.status === 'falta_justificada' && <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800">Falta Justificada</span>}
-                                  {rec.status === 'atestado_medico' && <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-cyan-100 text-cyan-800">Atestado Médico</span>}
-                                  {(rec.status as any) === 'atraso' && <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-200 text-slate-800">Atraso (Histórico)</span>}
-                                </td>
-                                <td className="py-2.5 px-3 text-slate-600">{rec.justification || rec.medicalCertificate || '—'}</td>
-                                <td className="py-2.5 px-3 text-slate-500">{rec.recordedBy || '—'}</td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </div>
-                  )
-                )}
-              </div>
-            )}
-          </div>
-        </div>
-      )}
-
       {/* Grid of All Classes */}
-      {viewMode === 'lancamento' && (
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
         {filteredClasses.length === 0 ? (
           <div className="col-span-full bg-white rounded-2xl border border-slate-200 p-12 text-center text-slate-400">
             <School className="w-10 h-10 mx-auto text-slate-300 mb-2" />
-            <p className="font-semibold text-sm text-slate-600">Nenhuma turma encontrada com os filtros selecionados.</p>
-            <p className="text-xs text-slate-400 mt-1">Experimente limpar a busca ou alterar o turno selecionado.</p>
+            <p className="font-semibold text-sm text-slate-600">Nenhuma turma encontrada.</p>
+            {(classSearch || shiftFilter !== 'todos' || statusFilter !== 'todos') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setClassSearch('');
+                  setShiftFilter('todos');
+                  setStatusFilter('todos');
+                }}
+                className="mt-3 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+              >
+                Limpar filtros
+              </button>
+            )}
           </div>
         ) : (
           filteredClasses.map(cls => {
@@ -1378,12 +1556,35 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
             const classRecords = dailyRecords.filter(r => isSameDay(r.date, selectedDate) && isRecordInClass(r, cls));
             const isRecorded = isClassAttendanceCompleted(classRecords, classStudents);
 
-            const presentCount = classRecords.filter(r => r.status === 'presente').length;
+            const presentCount = classRecords.filter(
+              r => r.status === 'presente' || r.status === 'atraso'
+            ).length;
             const unjustifiedCount = classRecords.filter(r => r.status === 'falta_injustificada').length;
             const justifiedCount = classRecords.filter(r => r.status === 'falta_justificada').length;
             const medicalCount = classRecords.filter(r => r.status === 'atestado_medico').length;
             const absentCount = unjustifiedCount + justifiedCount + medicalCount;
             const totalDocumented = justifiedCount + medicalCount;
+
+            const classStudentIds = new Set(classStudents.map(s => s.id));
+            const classGateOnDate = dailyGateRecords.filter(
+              g =>
+                isSameDay(g.date, selectedDate) &&
+                (classStudentIds.has(g.studentId) ||
+                  g.classId === cls.id ||
+                  g.className === cls.name)
+            );
+            const lateStudentIds = new Set<string>();
+            classRecords.forEach(r => {
+              if (r.status === 'atraso') lateStudentIds.add(r.studentId);
+            });
+            classGateOnDate.forEach(g => {
+              if (g.type === 'entrada_tardia') lateStudentIds.add(g.studentId);
+            });
+            const lateClassCount = lateStudentIds.size;
+            const earlyExitClassCount = new Set(
+              classGateOnDate.filter(g => g.type === 'saida_antecipada').map(g => g.studentId)
+            ).size;
+            const hasGateActivity = lateClassCount > 0 || earlyExitClassCount > 0;
 
             return (
               <div
@@ -1451,6 +1652,27 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                       </div>
                     )}
 
+                    {hasGateActivity && (
+                      <div className="p-2 rounded-xl bg-amber-50/80 border border-amber-200 text-[10px] text-amber-950 font-medium flex items-center justify-between gap-1.5 flex-wrap">
+                        <span className="flex items-center gap-1">
+                          <DoorOpen className="w-3 h-3 text-amber-700 shrink-0" />
+                          <span>Entradas &amp; Saídas hoje:</span>
+                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {lateClassCount > 0 && (
+                            <span className="font-bold text-amber-800 bg-white px-1.5 py-0.2 rounded border border-amber-200">
+                              {lateClassCount} Atraso(s)
+                            </span>
+                          )}
+                          {earlyExitClassCount > 0 && (
+                            <span className="font-bold text-purple-800 bg-white px-1.5 py-0.2 rounded border border-purple-200">
+                              {earlyExitClassCount} Saída(s)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
                     {totalDocumented > 0 && (
                       <div className="p-2 rounded-xl bg-cyan-50/80 border border-cyan-200 text-[10px] text-cyan-950 font-medium flex items-center justify-between">
                         <span className="flex items-center gap-1">
@@ -1471,30 +1693,61 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                         </div>
                       </div>
                     )}
+
+                    {(() => {
+                      const classDaySlots = aoeTimetableData.getSlotsForClass(cls);
+                      if (classDaySlots.length === 0) return null;
+                      const awaitingCount = classDaySlots.filter(s => s.awaitingTeacher).length;
+                      return (
+                        <button
+                          type="button"
+                          onClick={() => setAoeScheduleModalClassId(cls.id)}
+                          className="w-full p-2 rounded-xl bg-indigo-50/70 hover:bg-indigo-100/70 border border-indigo-200/80 text-[10px] text-indigo-950 font-medium flex items-center justify-between gap-1.5 transition-colors cursor-pointer text-left"
+                          title={`Consultar aulas consolidadas de ${cls.name} (${aoeTimetableData.dayLabel})`}
+                        >
+                          <span className="flex items-center gap-1 truncate">
+                            <BookOpen className="w-3 h-3 text-indigo-600 shrink-0" />
+                            <span className="truncate">
+                              Fluxo AOE: <strong>{classDaySlots.length} aula{classDaySlots.length !== 1 ? 's' : ''}</strong>
+                            </span>
+                          </span>
+                          <span className="flex items-center gap-1 shrink-0">
+                            {awaitingCount > 0 && (
+                              <span className="px-1.5 py-0.2 rounded bg-amber-100 text-amber-900 font-bold border border-amber-200">
+                                {awaitingCount} vaga{awaitingCount !== 1 ? 's' : ''}
+                              </span>
+                            )}
+                            <span className="font-bold text-indigo-700">Ver</span>
+                          </span>
+                        </button>
+                      );
+                    })()}
                   </div>
                 </div>
 
                 {/* Action Buttons to Open Pop-up / Consult / Delete */}
                 <div className="mt-4 pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => handleOpenAttendanceModal(cls)}
-                    className={`flex-1 min-w-[130px] py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-2xs active:scale-98 ${
-                      isRecorded
-                        ? 'bg-slate-100 hover:bg-emerald-600 hover:text-white text-slate-800'
-                        : 'bg-indigo-600 hover:bg-indigo-700 text-white'
-                    }`}
-                  >
-                    <UserCheck className="w-4 h-4 shrink-0" />
-                    <span>{isRecorded ? 'Editar Chamada' : 'Lançar Frequência'}</span>
-                    <ChevronRight className="w-3.5 h-3.5 opacity-70 shrink-0" />
-                  </button>
+                  {!isArchived && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenAttendanceModal(cls)}
+                      className={`flex-1 min-w-[130px] py-2.5 px-3 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-all shadow-2xs active:scale-98 ${
+                        isRecorded
+                          ? 'bg-slate-100 hover:bg-emerald-600 hover:text-white text-slate-800'
+                          : 'bg-indigo-600 hover:bg-indigo-700 text-white'
+                      }`}
+                    >
+                      <UserCheck className="w-4 h-4 shrink-0" />
+                      <span>{isRecorded ? 'Editar Chamada' : 'Lançar Frequência'}</span>
+                      <ChevronRight className="w-3.5 h-3.5 opacity-70 shrink-0" />
+                    </button>
+                  )}
 
-                  {(isRecorded || classRecords.length > 0) && (
+                  {(isRecorded || classRecords.length > 0 || hasGateActivity || isArchived) && (
                     <button
                       type="button"
                       onClick={() => handleOpenConsultModal(cls)}
-                      className="py-2.5 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs shrink-0"
+                      className={`${isArchived ? 'flex-1' : ''} py-2.5 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors shadow-2xs shrink-0`}
                       title={`Consultar lista de chamada da turma ${cls.name} (somente leitura)`}
                     >
                       <Eye className="w-3.5 h-3.5" />
@@ -1502,7 +1755,7 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                     </button>
                   )}
 
-                  {isRecorded && (
+                  {isRecorded && !isArchived && (
                     <button
                       type="button"
                       onClick={() => handleOpenDeleteModal(cls)}
@@ -1518,7 +1771,6 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
           })
         )}
       </div>
-      )}
 
       {/* ============================================================== */}
       {/* POP-UP MODAL: LANÇAR FREQUÊNCIA DA TURMA                       */}
@@ -1558,6 +1810,37 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
               </button>
             </div>
 
+            {/* Fluxo AOE: Grade Consolidada da Turma nesta Data */}
+            {(() => {
+              const modalClassSlots = aoeTimetableData.getSlotsForClass(activeModalClass);
+              if (modalClassSlots.length === 0) return null;
+              return (
+                <div className="px-5 py-2 bg-indigo-50/90 border-b border-indigo-200 flex items-center gap-2 overflow-x-auto shrink-0">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-indigo-800 whitespace-nowrap flex items-center gap-1 shrink-0">
+                    <BookOpen className="w-3 h-3" />
+                    <span>Grade ({aoeTimetableData.dayLabel}):</span>
+                  </span>
+                  {modalClassSlots.map(slot => (
+                    <span
+                      key={slot.id}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] whitespace-nowrap border shrink-0 ${
+                        slot.awaitingTeacher
+                          ? 'bg-amber-50 border-amber-300 text-amber-900 font-bold'
+                          : 'bg-white border-indigo-200 text-slate-800 font-semibold'
+                      }`}
+                    >
+                      <strong className="text-indigo-700">{slot.periodLabel}</strong>
+                      <span>{slot.discipline}</span>
+                      <span className="text-slate-400">·</span>
+                      <span className={slot.awaitingTeacher ? 'text-amber-800 font-bold' : 'text-slate-600'}>
+                        {slot.awaitingTeacher ? 'Aguardando Docente' : slot.teacherName}
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              );
+            })()}
+
             {/* Modal Controls and Counters */}
             <div className="p-4 bg-slate-50 border-b border-slate-200 space-y-3 shrink-0">
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
@@ -1567,7 +1850,7 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                     type="text"
                     value={modalStudentSearch}
                     onChange={e => setModalStudentSearch(e.target.value)}
-                    placeholder="Buscar estudante por nome ou RA nesta turma..."
+                    placeholder="Buscar nome ou RA..."
                     className="w-full pl-9 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-hidden focus:ring-2 focus:ring-indigo-500 font-medium"
                   />
                 </div>
@@ -1580,9 +1863,24 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                     title="Marcar todos os estudantes desta turma como presentes"
                   >
                     <Check className="w-3.5 h-3.5" />
-                    <span>Marcar Todos Presentes</span>
+                    <span>Todos Presentes</span>
                   </button>
                 </div>
+              </div>
+
+              {/* Faixa informativa do Modo Ronda Rápida */}
+              <div className="px-3 py-2 rounded-lg bg-indigo-50 border border-indigo-200 text-[11px] text-indigo-950 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <Zap className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                  <span>
+                    <strong>Frequência Diária:</strong> toque no aluno para alternar entre Presente e Ausente.
+                  </span>
+                </div>
+                {nextPendingClassForModal && (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-white text-indigo-700 border border-indigo-200">
+                    Próxima: {nextPendingClassForModal.name}
+                  </span>
+                )}
               </div>
 
               {/* Tally Bar */}
@@ -1592,10 +1890,15 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                   {modalCounts.presentes} Presentes
                 </span>
                 <span className="px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 font-bold text-[11px]">
-                  {modalCounts.faltasInjust} Faltas Injust.
+                  {modalCounts.faltasInjust} Ausentes (Injust.)
                 </span>
+                {modalCounts.atrasos > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-800 font-bold text-[11px]">
+                    {modalCounts.atrasos} Atraso (Entradas &amp; Saídas)
+                  </span>
+                )}
                 <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 font-bold text-[11px]">
-                  {modalCounts.faltasJustif} Faltas Justif.
+                  {modalCounts.faltasJustif} Justificadas
                 </span>
                 <span className="px-2 py-0.5 rounded-md bg-cyan-100 text-cyan-800 font-bold text-[11px]">
                   {modalCounts.atestados} Atestados
@@ -1604,10 +1907,10 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
             </div>
 
             {/* Scrollable Students List */}
-            <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-3">
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-2.5">
               {filteredModalStudents.length === 0 ? (
                 <div className="p-8 text-center text-slate-400 text-xs">
-                  Nenhum estudante encontrado com a busca digitada.
+                  Nenhum estudante encontrado.
                 </div>
               ) : (
                 filteredModalStudents.map(student => {
@@ -1615,32 +1918,54 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                     status: 'presente',
                     durationDays: 1,
                   };
+                  const isLocked = Boolean(currentItem.lockedReason && !currentItem.lockOverridden);
 
                   return (
                     <div
                       key={student.id}
-                      className={`p-3.5 rounded-xl border transition-all ${
-                        currentItem.status === 'presente'
-                          ? 'bg-white border-slate-200'
+                      className={`p-3 rounded-xl border transition-all ${
+                        isLocked
+                          ? currentItem.lockedReason === 'atestado'
+                            ? 'bg-cyan-50/70 border-cyan-300'
+                            : 'bg-indigo-50/60 border-indigo-300'
+                          : currentItem.status === 'presente'
+                          ? 'bg-white border-slate-200 hover:border-indigo-300'
                           : currentItem.status === 'falta_injustificada'
-                          ? 'bg-rose-50/50 border-rose-200'
+                          ? 'bg-rose-50/70 border-rose-300'
                           : currentItem.status === 'falta_justificada'
-                          ? 'bg-amber-50/50 border-amber-200'
+                          ? 'bg-amber-50/60 border-amber-200'
                           : currentItem.status === 'atestado_medico'
-                          ? 'bg-cyan-50/50 border-cyan-200'
+                          ? 'bg-cyan-50/60 border-cyan-200'
+                          : currentItem.status === 'atraso'
+                          ? 'bg-indigo-50/60 border-indigo-200'
                           : 'bg-slate-100 border-slate-300'
                       }`}
                     >
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        {/* Student Details */}
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-2">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        {/* Student Details — clicar na área do aluno alterna Presente <-> Ausente rapidamente se não bloqueado */}
+                        <div
+                          onClick={() => !isLocked && handleQuickTogglePresentAbsent(student.id)}
+                          className={`flex-1 min-w-0 ${!isLocked ? 'cursor-pointer select-none' : ''}`}
+                          title={
+                            isLocked
+                              ? currentItem.lockedLabel || 'Registro sinalizado automaticamente'
+                              : 'Toque rápido para alternar entre Presente e Ausente'
+                          }
+                        >
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-slate-900 text-xs truncate">
+                              {student.name}
+                            </span>
                             <button
                               type="button"
-                              onClick={() => onOpenStudentDetail(student.id)}
-                              className="font-bold text-slate-900 text-xs hover:text-indigo-600 text-left transition-colors cursor-pointer truncate"
+                              onClick={e => {
+                                e.stopPropagation();
+                                onOpenStudentDetail(student.id);
+                              }}
+                              className="text-[10px] font-semibold text-indigo-600 hover:underline cursor-pointer"
+                              title="Abrir Dossiê 360° do Estudante"
                             >
-                              {student.name}
+                              (Ficha)
                             </button>
                             {student.riskLevel === 'critico' && (
                               <span className="bg-rose-100 text-rose-800 text-[9px] font-black px-1.5 py-0.2 rounded border border-rose-200 shrink-0">
@@ -1652,62 +1977,110 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                                 ALERTA
                               </span>
                             )}
+                            {currentItem.lockedLabel && (
+                              <span
+                                className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${
+                                  currentItem.lockedReason === 'atestado'
+                                    ? 'bg-cyan-100 text-cyan-900 border-cyan-300'
+                                    : 'bg-indigo-100 text-indigo-900 border-indigo-300'
+                                }`}
+                              >
+                                {isLocked ? (
+                                  <Lock className="w-2.5 h-2.5 shrink-0" />
+                                ) : (
+                                  <DoorOpen className="w-2.5 h-2.5 shrink-0" />
+                                )}
+                                <span>{currentItem.lockedLabel}</span>
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-slate-500 font-mono mt-0.5">
                             RA: {student.ra} • Faltas consecutivas: {student.consecutiveAbsences || 0}
                           </div>
                         </div>
 
-                        {/* Status Buttons */}
-                        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => handleModalStatusChange(student.id, 'presente')}
-                            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-all ${
-                              currentItem.status === 'presente'
-                                ? 'bg-emerald-600 text-white shadow-xs'
-                                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                            }`}
-                          >
-                            Presente
-                          </button>
+                        {/* Status Buttons (Bloqueado se atestado/portaria, com opção de desbloqueio manual) */}
+                        {isLocked ? (
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span
+                              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold ${
+                                currentItem.lockedReason === 'atestado'
+                                  ? 'bg-cyan-600 text-white'
+                                  : currentItem.lockedReason === 'portaria_atraso'
+                                  ? 'bg-indigo-600 text-white'
+                                  : 'bg-purple-600 text-white'
+                              }`}
+                            >
+                              <Lock className="w-3.5 h-3.5" />
+                              <span>
+                                {currentItem.lockedReason === 'atestado'
+                                  ? 'Atestado Vigente'
+                                  : currentItem.lockedReason === 'portaria_atraso'
+                                  ? 'Atraso (Entradas & Saídas)'
+                                  : 'Saída Antec. (Presente)'}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleUnlockStudentInModal(student.id)}
+                              title="Desbloquear este estudante para edição manual"
+                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-white border border-slate-200 text-slate-500 hover:text-slate-800 hover:bg-slate-100 text-[11px] font-semibold cursor-pointer"
+                            >
+                              <Unlock className="w-3 h-3" />
+                              <span className="hidden sm:inline">Alterar</span>
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => handleModalStatusChange(student.id, 'presente')}
+                              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-all ${
+                                currentItem.status === 'presente'
+                                  ? 'bg-emerald-600 text-white shadow-xs'
+                                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                              }`}
+                            >
+                              Presente
+                            </button>
 
-                          <button
-                            type="button"
-                            onClick={() => handleModalStatusChange(student.id, 'falta_injustificada')}
-                            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-all ${
-                              currentItem.status === 'falta_injustificada'
-                                ? 'bg-rose-600 text-white shadow-xs'
-                                : 'bg-slate-100 text-slate-700 hover:bg-rose-100 hover:text-rose-800'
-                            }`}
-                          >
-                            Falta Injust.
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() => handleModalStatusChange(student.id, 'falta_injustificada')}
+                              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-all ${
+                                currentItem.status === 'falta_injustificada'
+                                  ? 'bg-rose-600 text-white shadow-xs'
+                                  : 'bg-slate-100 text-slate-700 hover:bg-rose-100 hover:text-rose-800'
+                              }`}
+                            >
+                              Ausente
+                            </button>
 
-                          <button
-                            type="button"
-                            onClick={() => handleModalStatusChange(student.id, 'falta_justificada')}
-                            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-all ${
-                              currentItem.status === 'falta_justificada'
-                                ? 'bg-amber-500 text-white shadow-xs'
-                                : 'bg-slate-100 text-slate-700 hover:bg-amber-100 hover:text-amber-800'
-                            }`}
-                          >
-                            Falta Justif.
-                          </button>
+                            <button
+                              type="button"
+                              onClick={() => handleModalStatusChange(student.id, 'falta_justificada')}
+                              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-all ${
+                                currentItem.status === 'falta_justificada'
+                                  ? 'bg-amber-500 text-white shadow-xs'
+                                  : 'bg-slate-100 text-slate-700 hover:bg-amber-100 hover:text-amber-800'
+                              }`}
+                            >
+                              Justif.
+                            </button>
 
-                          <button
-                            type="button"
-                            onClick={() => handleModalStatusChange(student.id, 'atestado_medico')}
-                            className={`px-2.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-all ${
-                              currentItem.status === 'atestado_medico'
-                                ? 'bg-cyan-600 text-white shadow-xs'
-                                : 'bg-slate-100 text-slate-700 hover:bg-cyan-100 hover:text-cyan-800'
-                            }`}
-                          >
-                            Atestado Méd.
-                          </button>
-                        </div>
+                            <button
+                              type="button"
+                              onClick={() => handleModalStatusChange(student.id, 'atestado_medico')}
+                              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold cursor-pointer transition-all ${
+                                currentItem.status === 'atestado_medico'
+                                  ? 'bg-cyan-600 text-white shadow-xs'
+                                  : 'bg-slate-100 text-slate-700 hover:bg-cyan-100 hover:text-cyan-800'
+                              }`}
+                            >
+                              Atestado
+                            </button>
+                          </div>
+                        )}
                       </div>
 
                       {/* Expandable fields for Falta Justificada */}
@@ -1759,7 +2132,7 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                                 type="text"
                                 value={currentItem.justification || ''}
                                 onChange={e => handleModalJustificationChange(student.id, e.target.value)}
-                                placeholder="Ex: Comunicação prévia dos responsáveis / Consulta agendada"
+                                placeholder="Ex: Consulta agendada"
                                 className="w-full text-xs px-2.5 py-1 bg-white border border-amber-300 rounded-md focus:outline-hidden focus:ring-1 focus:ring-amber-500 text-slate-900"
                               />
                             </div>
@@ -1824,7 +2197,7 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                                     },
                                   }))
                                 }
-                                placeholder="Ex: Sintomas gripais / Repouso médico"
+                                placeholder="Ex: Repouso médico"
                                 className="w-full px-2.5 py-1 bg-white border border-cyan-300 rounded-md text-slate-900 focus:outline-hidden text-xs"
                               />
                             </div>
@@ -1837,13 +2210,9 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
               )}
             </div>
 
-            {/* Modal Footer */}
+            {/* Modal Footer — Modo Ronda Rápida */}
             <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0">
-              <div className="text-xs text-slate-500 hidden sm:block">
-                Após registrar, este pop-up se fechará e a frequência será gravada na nuvem.
-              </div>
-
-              <div className="flex items-center gap-3 w-full sm:w-auto justify-between sm:justify-end">
+              <div className="flex items-center gap-2">
                 {dailyRecords.some(r => isSameDay(r.date, selectedDate) && isRecordInClass(r, activeModalClass)) && (
                   <button
                     type="button"
@@ -1856,33 +2225,53 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                     <span>Excluir Chamada</span>
                   </button>
                 )}
+              </div>
 
-                <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+                <button
+                  type="button"
+                  onClick={() => setActiveModalClass(null)}
+                  disabled={isSubmittingModal || isDeletingRecords}
+                  className="px-3.5 py-2 text-xs font-semibold text-slate-600 hover:text-slate-800 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleTriggerSaveModalAttendance(false)}
+                  disabled={isSubmittingModal || isDeletingRecords}
+                  className={`px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-all active:scale-95 disabled:opacity-50 ${
+                    nextPendingClassForModal
+                      ? 'bg-white border border-slate-300 hover:bg-slate-100 text-slate-800'
+                      : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-md'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>
+                    {isSubmittingModal
+                      ? 'Salvando...'
+                      : nextPendingClassForModal
+                      ? 'Salvar e Fechar'
+                      : 'Salvar e Concluir'}
+                  </span>
+                </button>
+
+                {nextPendingClassForModal && (
                   <button
                     type="button"
-                    onClick={() => setActiveModalClass(null)}
+                    onClick={() => handleTriggerSaveModalAttendance(true)}
                     disabled={isSubmittingModal || isDeletingRecords}
-                    className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-800 cursor-pointer"
+                    className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-md cursor-pointer transition-all active:scale-95 disabled:opacity-50"
                   >
-                    Cancelar
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleTriggerSaveModalAttendance}
-                    disabled={isSubmittingModal || isDeletingRecords}
-                    className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-md cursor-pointer transition-all active:scale-95 disabled:opacity-50"
-                  >
-                    <CheckCircle2 className="w-4 h-4" />
                     <span>
                       {isSubmittingModal
-                        ? 'Gravando no Banco...'
-                        : dailyRecords.some(r => isSameDay(r.date, selectedDate) && isRecordInClass(r, activeModalClass))
-                        ? 'Salvar Alterações'
-                        : 'Registrar Frequência'}
+                        ? 'Salvando...'
+                        : `Salvar e Próxima (${nextPendingClassForModal.name})`}
                     </span>
+                    <ArrowRight className="w-4 h-4 shrink-0" />
                   </button>
-                </div>
+                )}
               </div>
             </div>
           </div>
@@ -1940,7 +2329,7 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                     type="text"
                     value={consultModalSearch}
                     onChange={e => setConsultModalSearch(e.target.value)}
-                    placeholder="Buscar estudante por nome ou RA nesta turma..."
+                    placeholder="Buscar nome ou RA..."
                     className="w-full pl-9 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg bg-white focus:outline-hidden focus:ring-2 focus:ring-indigo-500 font-medium"
                   />
                 </div>
@@ -1952,6 +2341,10 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                 >
                   <option value="todos">Todos os Status ({consultModalData.counts.total})</option>
                   <option value="presente">Presentes ({consultModalData.counts.presentes})</option>
+                  <option value="atraso">Chegou Atrasado ({consultModalData.counts.atrasos})</option>
+                  <option value="saida_antecipada">
+                    Foi Embora Mais Cedo ({consultModalData.counts.saidasAntecipadas})
+                  </option>
                   <option value="falta_injustificada">Faltas Injustificadas ({consultModalData.counts.faltasInjust})</option>
                   <option value="falta_justificada">Faltas Justificadas ({consultModalData.counts.faltasJustif})</option>
                   <option value="atestado_medico">Atestados Médicos ({consultModalData.counts.atestados})</option>
@@ -1966,6 +2359,18 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                 <span className="px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-800 font-bold text-[11px]">
                   {consultModalData.counts.presentes} Presentes
                 </span>
+                {consultModalData.counts.atrasos > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 font-bold text-[11px] inline-flex items-center gap-1">
+                    <Clock className="w-3 h-3" />
+                    {consultModalData.counts.atrasos} Chegou Atrasado
+                  </span>
+                )}
+                {consultModalData.counts.saidasAntecipadas > 0 && (
+                  <span className="px-2 py-0.5 rounded-md bg-purple-100 text-purple-800 font-bold text-[11px] inline-flex items-center gap-1">
+                    <DoorOpen className="w-3 h-3" />
+                    {consultModalData.counts.saidasAntecipadas} Saiu Mais Cedo
+                  </span>
+                )}
                 <span className="px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 font-bold text-[11px]">
                   {consultModalData.counts.faltasInjust} Faltas Injust.
                 </span>
@@ -1987,12 +2392,16 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
             <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-2.5">
               {consultModalData.filteredRows.length === 0 ? (
                 <div className="p-8 text-center text-slate-400 text-xs">
-                  Nenhum estudante encontrado com os filtros aplicados nesta turma.
+                  Nenhum estudante encontrado.
                 </div>
               ) : (
-                consultModalData.filteredRows.map(({ student, record, status }) => {
-                  const rowBgClass =
-                    status === 'presente' || (status as any) === 'atraso'
+                consultModalData.filteredRows.map(
+                  ({ student, record, status, isLate, hasEarlyExit, lateGate, earlyExitGate }) => {
+                    const rowBgClass = isLate
+                      ? 'bg-amber-50/50 border-amber-200'
+                      : hasEarlyExit && status === 'presente'
+                      ? 'bg-purple-50/40 border-purple-200'
+                      : status === 'presente'
                       ? 'bg-white border-slate-200'
                       : status === 'falta_injustificada'
                       ? 'bg-rose-50/50 border-rose-200'
@@ -2002,117 +2411,193 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                       ? 'bg-cyan-50/50 border-cyan-200'
                       : 'bg-slate-50 border-slate-200';
 
-                  return (
-                    <div key={student.id} className={`p-3.5 rounded-xl border ${rowBgClass}`}>
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        {/* Student Info */}
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-bold text-slate-900 text-xs truncate">
-                              {student.name}
-                            </span>
-                            {student.riskLevel === 'critico' && (
-                              <span className="bg-rose-100 text-rose-800 text-[9px] font-black px-1.5 py-0.2 rounded border border-rose-200 shrink-0">
-                                CRÍTICO
+                    return (
+                      <div key={student.id} className={`p-3.5 rounded-xl border ${rowBgClass}`}>
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          {/* Student Info */}
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-bold text-slate-900 text-xs truncate">
+                                {student.name}
                               </span>
-                            )}
-                            {student.riskLevel === 'alto' && (
-                              <span className="bg-amber-100 text-amber-800 text-[9px] font-bold px-1.5 py-0.2 rounded border border-amber-200 shrink-0">
-                                ALERTA
-                              </span>
-                            )}
+                              {student.riskLevel === 'critico' && (
+                                <span className="bg-rose-100 text-rose-800 text-[9px] font-black px-1.5 py-0.2 rounded border border-rose-200 shrink-0">
+                                  CRÍTICO
+                                </span>
+                              )}
+                              {student.riskLevel === 'alto' && (
+                                <span className="bg-amber-100 text-amber-800 text-[9px] font-bold px-1.5 py-0.2 rounded border border-amber-200 shrink-0">
+                                  ALERTA
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500 font-mono mt-0.5">
+                              RA: {student.ra || 'S/N'} • Faltas acumuladas: {student.totalAbsences || 0}
+                            </div>
                           </div>
-                          <div className="text-[11px] text-slate-500 font-mono mt-0.5">
-                            RA: {student.ra || 'S/N'} • Faltas acumuladas: {student.totalAbsences || 0}
+
+                          {/* Read-Only Status Badges (incluindo Portaria: Atraso e Saída Antecipada) */}
+                          <div className="shrink-0 flex flex-wrap items-center gap-1.5">
+                            {status === 'presente' && (
+                              <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 text-white shadow-2xs inline-flex items-center gap-1.5">
+                                <Check className="w-3.5 h-3.5" />
+                                Presente
+                              </span>
+                            )}
+                            {isLate && (
+                              <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-amber-600 text-white shadow-2xs inline-flex items-center gap-1.5">
+                                <Clock className="w-3.5 h-3.5" />
+                                <span>
+                                  Chegou Atrasado{lateGate?.time ? ` (${lateGate.time})` : ''}
+                                </span>
+                              </span>
+                            )}
+                            {hasEarlyExit && (
+                              <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-purple-600 text-white shadow-2xs inline-flex items-center gap-1.5">
+                                <DoorOpen className="w-3.5 h-3.5" />
+                                <span>
+                                  Foi Embora Mais Cedo
+                                  {earlyExitGate?.time ? ` (${earlyExitGate.time})` : ''}
+                                </span>
+                              </span>
+                            )}
+                            {status === 'falta_injustificada' && !isLate && (
+                              <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-600 text-white shadow-2xs inline-flex items-center gap-1.5">
+                                <X className="w-3.5 h-3.5" />
+                                Ausente (Falta Injustificada)
+                              </span>
+                            )}
+                            {status === 'falta_justificada' && !isLate && (
+                              <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-amber-500 text-white shadow-2xs inline-flex items-center gap-1.5">
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                Falta Justificada
+                              </span>
+                            )}
+                            {status === 'atestado_medico' && (
+                              <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-cyan-600 text-white shadow-2xs inline-flex items-center gap-1.5">
+                                <Stethoscope className="w-3.5 h-3.5" />
+                                Atestado Médico
+                              </span>
+                            )}
+                            {!status && !isLate && !hasEarlyExit && (
+                              <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-200 text-slate-700">
+                                Sem Registro nesta Data
+                              </span>
+                            )}
                           </div>
                         </div>
 
-                        {/* Read-Only Status Badge */}
-                        <div className="shrink-0 flex items-center gap-2">
-                          {status === 'presente' && (
-                            <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 text-white shadow-2xs inline-flex items-center gap-1.5">
-                              <Check className="w-3.5 h-3.5" />
-                              Presente
-                            </span>
-                          )}
-                          {status === 'falta_injustificada' && (
-                            <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-rose-600 text-white shadow-2xs inline-flex items-center gap-1.5">
-                              <X className="w-3.5 h-3.5" />
-                              Ausente (Falta Injustificada)
-                            </span>
-                          )}
-                          {status === 'falta_justificada' && (
-                            <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-amber-500 text-white shadow-2xs inline-flex items-center gap-1.5">
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              Falta Justificada
-                            </span>
-                          )}
-                          {status === 'atestado_medico' && (
-                            <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-cyan-600 text-white shadow-2xs inline-flex items-center gap-1.5">
-                              <Stethoscope className="w-3.5 h-3.5" />
-                              Atestado Médico
-                            </span>
-                          )}
-                          {(status as any) === 'atraso' && (
-                            <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-600 text-white shadow-2xs">
-                              Atraso (Histórico)
-                            </span>
-                          )}
-                          {!status && (
-                            <span className="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-200 text-slate-700">
-                              Sem Registro nesta Data
-                            </span>
-                          )}
-                        </div>
+                        {/* Read-only Details: Portaria (Entrada Tardia / Saída Antecipada) */}
+                        {(isLate || earlyExitGate) && (
+                          <div className="mt-2 pt-2 border-t border-slate-200/70 space-y-1.5 text-[11px]">
+                            {isLate && (
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-amber-950">
+                                <span className="inline-flex items-center gap-1 font-bold text-amber-800">
+                                  <Clock className="w-3 h-3" />
+                                  <span>Entradas &amp; Saídas — Entrada Tardia:</span>
+                                </span>
+                                {lateGate?.time && (
+                                  <span>
+                                    <strong>Horário:</strong> {lateGate.time}
+                                  </span>
+                                )}
+                                {lateGate?.classPeriodName && (
+                                  <span>
+                                    <strong>Aula:</strong> {lateGate.classPeriodName}
+                                  </span>
+                                )}
+                                {(lateGate?.reason || record?.justification) && (
+                                  <span>
+                                    <strong>Motivo:</strong>{' '}
+                                    {lateGate?.reason || record?.justification}
+                                  </span>
+                                )}
+                                {lateGate?.accompanistName && (
+                                  <span>
+                                    <strong>Acompanhante:</strong> {lateGate.accompanistName}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                            {earlyExitGate && (
+                              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-purple-950">
+                                <span className="inline-flex items-center gap-1 font-bold text-purple-800">
+                                  <DoorOpen className="w-3 h-3" />
+                                  <span>Entradas &amp; Saídas — Saída Antecipada (Foi embora mais cedo):</span>
+                                </span>
+                                {earlyExitGate.time && (
+                                  <span>
+                                    <strong>Horário:</strong> {earlyExitGate.time}
+                                  </span>
+                                )}
+                                {earlyExitGate.classPeriodName && (
+                                  <span>
+                                    <strong>Saiu na:</strong> {earlyExitGate.classPeriodName}
+                                  </span>
+                                )}
+                                {earlyExitGate.accompanistName && (
+                                  <span>
+                                    <strong>Retirado por:</strong> {earlyExitGate.accompanistName}
+                                  </span>
+                                )}
+                                {earlyExitGate.reason && (
+                                  <span>
+                                    <strong>Motivo:</strong> {earlyExitGate.reason}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Read-only Details for Justified Absences or Medical Certificates */}
+                        {(status === 'falta_justificada' || status === 'atestado_medico') && record && (
+                          <div
+                            className={`mt-2 pt-2 border-t text-[11px] flex flex-wrap items-center gap-x-4 gap-y-1 ${
+                              status === 'atestado_medico'
+                                ? 'border-cyan-200/70 text-cyan-950'
+                                : 'border-amber-200/70 text-amber-950'
+                            }`}
+                          >
+                            {status === 'falta_justificada' && (
+                              <>
+                                <span>
+                                  <strong>Duração:</strong>{' '}
+                                  {formatJustificationDaysInfo(
+                                    record.justificationDayCurrent || 1,
+                                    record.justificationDays || record.durationDays || 1
+                                  )}
+                                </span>
+                                {record.justification && (
+                                  <span>
+                                    <strong>Motivo:</strong> {record.justification}
+                                  </span>
+                                )}
+                              </>
+                            )}
+                            {status === 'atestado_medico' && (
+                              <>
+                                <span>
+                                  <strong>Vigência:</strong>{' '}
+                                  {formatMedicalDaysInfo(
+                                    record.medicalDayCurrent || 1,
+                                    record.medicalDays || record.durationDays || 1
+                                  )}
+                                </span>
+                                {(record.medicalCertificate || record.justification) && (
+                                  <span>
+                                    <strong>CID / Observação:</strong>{' '}
+                                    {record.medicalCertificate || record.justification}
+                                  </span>
+                                )}
+                              </>
+                            )}
+                          </div>
+                        )}
                       </div>
-
-                      {/* Read-only Details for Justified Absences or Medical Certificates */}
-                      {(status === 'falta_justificada' || status === 'atestado_medico') && record && (
-                        <div
-                          className={`mt-2 pt-2 border-t text-[11px] flex flex-wrap items-center gap-x-4 gap-y-1 ${
-                            status === 'atestado_medico'
-                              ? 'border-cyan-200/70 text-cyan-950'
-                              : 'border-amber-200/70 text-amber-950'
-                          }`}
-                        >
-                          {status === 'falta_justificada' && (
-                            <>
-                              <span>
-                                <strong>Duração:</strong>{' '}
-                                {formatJustificationDaysInfo(
-                                  record.justificationDayCurrent || 1,
-                                  record.justificationDays || record.durationDays || 1
-                                )}
-                              </span>
-                              {record.justification && (
-                                <span>
-                                  <strong>Motivo:</strong> {record.justification}
-                                </span>
-                              )}
-                            </>
-                          )}
-                          {status === 'atestado_medico' && (
-                            <>
-                              <span>
-                                <strong>Vigência:</strong>{' '}
-                                {formatMedicalDaysInfo(
-                                  record.medicalDayCurrent || 1,
-                                  record.medicalDays || record.durationDays || 1
-                                )}
-                              </span>
-                              {(record.medicalCertificate || record.justification) && (
-                                <span>
-                                  <strong>CID / Observação:</strong>{' '}
-                                  {record.medicalCertificate || record.justification}
-                                </span>
-                              )}
-                            </>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })
+                    );
+                  }
+                )
               )}
             </div>
 
@@ -2120,7 +2605,7 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
             <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3 shrink-0">
               <div className="text-xs text-slate-500 flex items-center gap-1.5">
                 <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                <span>Visualização somente leitura — nenhuma alteração pode ser feita nesta tela.</span>
+                <span>Modo somente leitura.</span>
               </div>
               <button
                 type="button"
@@ -2176,12 +2661,12 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
 
                 <button
                   type="button"
-                  onClick={executeSaveModalAttendance}
+                  onClick={() => void executeSaveModalAttendance(pendingAdvanceAfterEdit)}
                   disabled={isSubmittingModal}
                   className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-md cursor-pointer transition-all active:scale-95 disabled:opacity-50"
                 >
                   <CheckCircle2 className="w-4 h-4" />
-                  <span>{isSubmittingModal ? 'Substituindo no Firebase...' : 'Confirmar e Gravar Novo Registro'}</span>
+                  <span>{isSubmittingModal ? 'Salvando...' : 'Confirmar e Gravar'}</span>
                 </button>
               </div>
             </div>
@@ -2248,6 +2733,149 @@ export const RealTimeAttendance: React.FC<RealTimeAttendanceProps> = ({
                   <span>{isDeletingRecords ? 'Excluindo do Firebase...' : 'Confirmar Exclusão'}</span>
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* MODAL: GRADE CONSOLIDADA DO DIA (FLUXO AOE)                    */}
+      {/* ============================================================== */}
+      {aoeScheduleModalClassId && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[88vh] flex flex-col overflow-hidden">
+            <div className="px-6 py-4 bg-slate-900 text-white flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center shrink-0">
+                  <BookOpen className="w-4 h-4 text-white" />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-sm font-black text-white">
+                      Fluxo AOE — Grade Consolidada ({aoeTimetableData.dayLabel})
+                    </h3>
+                    {aoeTimetableData.isOfficial ? (
+                      <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-[10px] font-bold uppercase">
+                        Grade Oficial{aoeTimetableData.protocol ? ` • ${aoeTimetableData.protocol}` : ''}
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-md bg-amber-500/20 border border-amber-400/40 text-amber-200 text-[10px] font-bold uppercase">
+                        Prévia da Grade
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-300 mt-0.5">
+                    Data: <strong>{new Date(selectedDate + 'T12:00:00').toLocaleDateString('pt-BR')}</strong> •{' '}
+                    {aoeTimetableData.daySlots.length} aula(s) consolidadas para acompanhamento em sala
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAoeScheduleModalClassId(null)}
+                className="p-2 text-slate-400 hover:text-white rounded-lg cursor-pointer"
+                title="Fechar grade do dia"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="px-5 py-3 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 flex-wrap shrink-0">
+              <div className="flex items-center gap-2">
+                <label className="text-[11px] font-bold text-slate-600">Turma:</label>
+                <select
+                  value={aoeScheduleModalClassId}
+                  onChange={e => setAoeScheduleModalClassId(e.target.value)}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-bold text-slate-800"
+                >
+                  <option value="__all__">Todas as Turmas ({classes.length})</option>
+                  {classes.map(c => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.shift})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <span className="text-[11px] text-slate-500 font-medium">
+                Alimentado diretamente pela confirmação oficial em Grade &amp; Calendário.
+              </span>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              {(() => {
+                const targetClasses =
+                  aoeScheduleModalClassId === '__all__'
+                    ? classes
+                    : classes.filter(c => c.id === aoeScheduleModalClassId);
+                const classesWithSlots = targetClasses
+                  .map(cls => ({ cls, slots: aoeTimetableData.getSlotsForClass(cls) }))
+                  .filter(item => item.slots.length > 0);
+
+                if (classesWithSlots.length === 0) {
+                  return (
+                    <div className="py-10 text-center text-slate-500 text-xs">
+                      Nenhuma aula consolidada para esta seleção em {aoeTimetableData.dayLabel}.
+                    </div>
+                  );
+                }
+
+                return classesWithSlots.map(({ cls, slots }) => (
+                  <div
+                    key={cls.id}
+                    className="rounded-xl border border-slate-200 overflow-hidden bg-white"
+                  >
+                    <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-black text-slate-900">{cls.name}</span>
+                        <span className="text-[10px] font-semibold text-slate-500">
+                          {cls.shift} • {slots.length} aula(s)
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAoeScheduleModalClassId(null);
+                          handleOpenAttendanceModal(cls);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold cursor-pointer"
+                      >
+                        Abrir Chamada
+                      </button>
+                    </div>
+                    <div className="divide-y divide-slate-100">
+                      {slots.map(slot => (
+                        <div
+                          key={slot.id}
+                          className="px-4 py-2 flex items-center justify-between gap-3 text-xs"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <span className="px-2 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 font-black text-[10px] shrink-0">
+                              {slot.periodLabel}
+                            </span>
+                            {slot.start && slot.end && (
+                              <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                                {slot.start}–{slot.end}
+                              </span>
+                            )}
+                            <span className="font-bold text-slate-900 truncate">
+                              {slot.discipline}
+                            </span>
+                          </div>
+                          <span
+                            className={`text-[11px] font-bold shrink-0 px-2 py-0.5 rounded-md ${
+                              slot.awaitingTeacher
+                                ? 'bg-amber-100 text-amber-900 border border-amber-200'
+                                : 'bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            {slot.awaitingTeacher ? 'Aguardando Docente' : slot.teacherName}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                ));
+              })()}
             </div>
           </div>
         </div>

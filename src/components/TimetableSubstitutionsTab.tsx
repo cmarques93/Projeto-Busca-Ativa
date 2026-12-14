@@ -18,15 +18,37 @@ import {
   Save,
   Users,
   Search,
-  Wand2
+  Wand2,
+  Bell,
+  ClipboardList,
+  FileText,
+  FileDown,
+  FileSpreadsheet,
+  Edit3,
+  BookOpen,
+  X,
+  CheckCheck
 } from 'lucide-react';
 import {
+  AbsentTeacherLessonPlan,
+  SchoolCalendarEvent,
   SchoolClass,
   TeacherSubstitutionRecord,
   TimetableTeacherProfile,
   TimetableWorkspace,
   UserSession
 } from '../types';
+import { GESTAO_ADMIN_ROLES, publishSchoolNotification } from '../lib/notificationService';
+import { storageService } from '../data/storageService';
+import {
+  readCalendarFromLocalStorage,
+  resolveEffectiveWeekdayForDate,
+} from '../utils/calendarUtils';
+import {
+  exportSubstitutionsExcel,
+  exportSubstitutionsPdf,
+  printSubstitutionsSchedule
+} from '../utils/timetablePdfUtils';
 import {
   DEFAULT_AREA_OPTIONS,
   WEEKDAYS,
@@ -37,18 +59,33 @@ import {
   getAllHouseTeachers,
   getIsoWeekRange,
   getTeacherAreas,
-  getWeekdayFromDateStr,
   inferAreasFromTeacherDisciplines,
   normalizeTeacherKey,
   planSubstitutionsForAbsentTeacher
 } from '../utils/timetableEngine';
+import {
+  acknowledgeSubstitutionsInWorkspace,
+  formatBrDateWithWeekday,
+  formatShortTimestamp,
+  getPeriodTimeRange,
+  getRelativeDateBadge,
+  getSubstitutionPlanForSlot,
+  getSubstitutionsForSubstitute,
+  isTeacherMatchingUser,
+  resolveEffectiveActivityForSubstitution,
+  resolveGridTeacherNameForUser,
+  saveAbsentTeacherPlansInWorkspace
+} from '../utils/substitutionNotifications';
+import { ModuleSubTabs, ModuleTabItem } from './ModuleLayout';
 
 interface TimetableSubstitutionsTabProps {
   workspace: TimetableWorkspace;
   classes: SchoolClass[];
   currentUser: UserSession;
   canEdit: boolean;
-  initialSubView?: 'escalar' | 'escala' | 'equidade' | 'areas';
+  calendarEvents?: SchoolCalendarEvent[];
+  initialSubView?: 'escalar' | 'escala' | 'equidade' | 'areas' | 'minhas';
+  yearSelectorSlot?: React.ReactNode;
   onUpdateWorkspace: (nextWorkspace: TimetableWorkspace, message: string, undoLabel: string) => void;
   onOpenTeacherGrid?: () => void;
 }
@@ -82,12 +119,14 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
   classes,
   currentUser,
   canEdit,
+  calendarEvents,
   initialSubView,
+  yearSelectorSlot,
   onUpdateWorkspace,
   onOpenTeacherGrid,
 }) => {
-  const [subView, setSubView] = useState<'escalar' | 'escala' | 'equidade' | 'areas'>(
-    initialSubView || (canEdit ? 'escalar' : 'escala')
+  const [subView, setSubView] = useState<'escalar' | 'escala' | 'equidade' | 'areas' | 'minhas'>(
+    initialSubView || (canEdit ? 'escalar' : 'minhas')
   );
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayYmd());
   const [absentTeacher, setAbsentTeacher] = useState<string>('');
@@ -105,8 +144,22 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
   // Escolhas manuais ou automáticas por periodId__classId
   const [selectedSubstitutes, setSelectedSubstitutes] = useState<Record<string, string>>({});
   const [selectedPeriods, setSelectedPeriods] = useState<Record<string, boolean>>({});
+  const [activityBySlot, setActivityBySlot] = useState<Record<string, string>>({});
+  const [resourcesBySlot, setResourcesBySlot] = useState<Record<string, string>>({});
   const [reajusteNote, setReajusteNote] = useState<string | null>(null);
   const [showDayMap, setShowDayMap] = useState<boolean>(false);
+
+  // Modal de edição rápida de atividade em uma substituição já salva (Escala & Histórico)
+  const [editingActivitySub, setEditingActivitySub] = useState<{
+    sub: TeacherSubstitutionRecord;
+    instructions: string;
+    resources: string;
+  } | null>(null);
+
+  // Estado da sub-aba "Minhas Substituições & Roteiros" (para o professor ausente deixar atividade)
+  const [myPlanDate, setMyPlanDate] = useState<string>(() => getTodayYmd());
+  const [myPlanDrafts, setMyPlanDrafts] = useState<Record<string, { instructions: string; resources: string }>>({});
+  const [myPlanNotice, setMyPlanNotice] = useState<string | null>(null);
 
   // Estado da configuração de Áreas de Atuação dos Professores
   const [areaDraftByTeacherKey, setAreaDraftByTeacherKey] = useState<Record<string, string[]>>({});
@@ -121,11 +174,23 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
 
   useEffect(() => {
     if (initialSubView) {
-      setSubView(initialSubView);
+      setSubView(initialSubView === 'escalar' && !canEdit ? 'minhas' : initialSubView);
     }
-  }, [initialSubView]);
+  }, [initialSubView, canEdit]);
 
-  const dayOfWeek = useMemo(() => getWeekdayFromDateStr(selectedDate), [selectedDate]);
+  const effectiveCalendarEvents = useMemo(
+    () =>
+      calendarEvents && calendarEvents.length > 0
+        ? calendarEvents
+        : readCalendarFromLocalStorage(workspace.schoolId)?.events || [],
+    [calendarEvents, workspace.schoolId]
+  );
+
+  const selectedDateInfo = useMemo(
+    () => resolveEffectiveWeekdayForDate(selectedDate, null, effectiveCalendarEvents),
+    [selectedDate, effectiveCalendarEvents]
+  );
+  const dayOfWeek = selectedDateInfo.dayOfWeek;
   const weekdayObj = useMemo(
     () => WEEKDAYS.find(w => w.id === dayOfWeek) || null,
     [dayOfWeek]
@@ -166,13 +231,21 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
   // Planejamento automático PEI consultando diretamente a Grade por Professor
   const lessonPlans = useMemo(() => {
     if (!absentTeacher || dayOfWeek < 1 || dayOfWeek > 5) return [];
-    return planSubstitutionsForAbsentTeacher(workspace, classes, selectedDate, absentTeacher);
-  }, [workspace, classes, selectedDate, absentTeacher, dayOfWeek]);
+    return planSubstitutionsForAbsentTeacher(
+      workspace,
+      classes,
+      selectedDate,
+      absentTeacher,
+      effectiveCalendarEvents
+    );
+  }, [workspace, classes, selectedDate, absentTeacher, dayOfWeek, effectiveCalendarEvents]);
 
-  // Preenche automaticamente com a recomendação PEI (respeitando filtro de afinidade quando ativo)
+  // Preenche automaticamente com a recomendação PEI e carrega roteiros já deixados pelo professor ausente
   useEffect(() => {
     const nextSubs: Record<string, string> = {};
     const nextChecks: Record<string, boolean> = {};
+    const nextActivities: Record<string, string> = {};
+    const nextResources: Record<string, string> = {};
     for (const plan of lessonPlans) {
       const slotKey = `${plan.periodId}__${plan.classId}`;
       const sameAreaCands = plan.candidates.filter(c => c.sameArea);
@@ -184,14 +257,30 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
           defaultName = plan.recommendedSubstitute?.teacherName || '';
         }
       }
+      const absentPlan = getSubstitutionPlanForSlot(
+        workspace,
+        selectedDate,
+        plan.periodId,
+        plan.classId
+      );
       nextSubs[slotKey] = defaultName;
       nextChecks[slotKey] = true;
+      nextActivities[slotKey] =
+        absentPlan?.activityInstructions ||
+        plan.existingSubstitution?.activityInstructions ||
+        '';
+      nextResources[slotKey] =
+        absentPlan?.activityResources ||
+        plan.existingSubstitution?.activityResources ||
+        '';
     }
     setSelectedSubstitutes(nextSubs);
     setSelectedPeriods(nextChecks);
+    setActivityBySlot(nextActivities);
+    setResourcesBySlot(nextResources);
     setAllowOtherAreasForSlot({});
     setReajusteNote(null);
-  }, [lessonPlans, onlySameAreaFilter]);
+  }, [lessonPlans, onlySameAreaFilter, workspace.substitutionPlans, selectedDate]);
 
   const fairnessRows = useMemo(
     () => computeTeacherSubstitutionFairness(workspace, selectedDate),
@@ -551,10 +640,13 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
     if (!canEdit || !absentTeacher || lessonPlans.length === 0) return;
 
     const existingList = [...(workspace.substitutions || [])];
+    const existingPlans = [...(workspace.substitutionPlans || [])];
     const houseTeachers = getAllHouseTeachers(workspace);
     const areasByKey = new Map(houseTeachers.map(t => [t.key, t.areas]));
+    const nowIso = new Date().toISOString();
 
     let savedCount = 0;
+    const notifiedTeachers = new Set<string>();
 
     for (const plan of lessonPlans) {
       const slotKey = `${plan.periodId}__${plan.classId}`;
@@ -576,6 +668,24 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
           s.periodId === plan.periodId &&
           s.classId === plan.classId
       );
+
+      const prevRecord = idx >= 0 ? existingList[idx] : undefined;
+      const substituteChanged =
+        !prevRecord ||
+        normalizeTeacherKey(prevRecord.substituteTeacherName) !== subKey;
+
+      const linkedPlan = getSubstitutionPlanForSlot(
+        workspace,
+        selectedDate,
+        plan.periodId,
+        plan.classId
+      );
+      const finalInstructions = (activityBySlot[slotKey] || '').trim() || linkedPlan?.activityInstructions?.trim() || undefined;
+      const finalResources = (resourcesBySlot[slotKey] || '').trim() || linkedPlan?.activityResources?.trim() || undefined;
+
+      const activityChanged =
+        (finalInstructions || '') !== (prevRecord?.activityInstructions || '') ||
+        (finalResources || '') !== (prevRecord?.activityResources || '');
 
       const record: TeacherSubstitutionRecord = {
         id:
@@ -599,9 +709,21 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
         sameArea,
         reason,
         notes: notes.trim() || undefined,
+        activityInstructions: finalInstructions,
+        activityResources: finalResources,
+        activityUpdatedBy: activityChanged
+          ? currentUser.name
+          : prevRecord?.activityUpdatedBy || linkedPlan?.updatedBy,
+        activityUpdatedAt: activityChanged
+          ? nowIso
+          : prevRecord?.activityUpdatedAt || linkedPlan?.updatedAt,
+        notifiedAt: substituteChanged ? nowIso : (prevRecord?.notifiedAt || nowIso),
+        acknowledgedBySubstituteAt: substituteChanged
+          ? undefined
+          : prevRecord?.acknowledgedBySubstituteAt,
         status: 'confirmada',
         recordedBy: currentUser.name,
-        recordedAt: new Date().toISOString(),
+        recordedAt: nowIso,
       };
 
       if (idx >= 0) {
@@ -609,6 +731,36 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
       } else {
         existingList.push(record);
       }
+
+      // Mantém workspace.substitutionPlans sincronizado se houver atividade preenchida
+      if (finalInstructions || finalResources) {
+        const planIdx = existingPlans.findIndex(
+          p => p.date === selectedDate && p.periodId === plan.periodId && p.classId === plan.classId
+        );
+        const syncedPlan: AbsentTeacherLessonPlan = {
+          id: planIdx >= 0 ? existingPlans[planIdx].id : `plan_${selectedDate}_${plan.periodId}_${plan.classId}`,
+          date: selectedDate,
+          dayOfWeek,
+          periodId: plan.periodId,
+          periodNumber: plan.periodNumber,
+          periodLabel: plan.periodLabel,
+          classId: plan.classId,
+          className: plan.className,
+          discipline: plan.discipline,
+          teacherName: absentTeacher,
+          activityInstructions: finalInstructions || '',
+          activityResources: finalResources,
+          updatedBy: record.activityUpdatedBy || currentUser.name,
+          updatedAt: record.activityUpdatedAt || nowIso,
+        };
+        if (planIdx >= 0) {
+          existingPlans[planIdx] = syncedPlan;
+        } else {
+          existingPlans.push(syncedPlan);
+        }
+      }
+
+      notifiedTeachers.add(subName);
       savedCount += 1;
     }
 
@@ -618,13 +770,282 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
       {
         ...workspace,
         substitutions: existingList,
+        substitutionPlans: existingPlans,
       },
-      `Escala de substituição salva: ${savedCount} aula(s) de ${absentTeacher} em ${formatBrDate(selectedDate)} distribuídas conforme critérios PEI!`,
+      `Escala salva (${savedCount} aula(s) de ${absentTeacher} em ${formatBrDate(selectedDate)})! Notificação enviada para: ${Array.from(notifiedTeachers).join(', ')}.`,
       `Substituição de ${absentTeacher} (${formatBrDate(selectedDate)})`
     );
+    window.dispatchEvent(new CustomEvent('sigaescola-data-synced', { detail: { scope: 'timetable' } }));
+
+    // Dispara alertas em tempo real para cada professor substituto e para a AOE
+    const sIdSub = workspace.schoolId || '';
+    if (sIdSub) {
+      const groupedBySub = new Map<string, TeacherSubstitutionRecord[]>();
+      for (const rec of existingList) {
+        if (
+          rec.status === 'confirmada' &&
+          rec.date === selectedDate &&
+          rec.absentTeacherName === absentTeacher &&
+          notifiedTeachers.has(rec.substituteTeacherName)
+        ) {
+          const arr = groupedBySub.get(rec.substituteTeacherName) || [];
+          arr.push(rec);
+          groupedBySub.set(rec.substituteTeacherName, arr);
+        }
+      }
+
+      groupedBySub.forEach((recs, subTeacherName) => {
+        const resumoAulas = recs
+          .map(r => `${r.periodLabel || `${r.periodNumber}ª`} (${r.className} · ${r.discipline})`)
+          .join(', ');
+        const temRoteiro = recs.some(r => r.activityInstructions && r.activityInstructions.trim().length > 0);
+        publishSchoolNotification({
+          schoolId: sIdSub,
+          category: 'substituicao',
+          priority: 'alta',
+          title: `Você foi escalado(a) para substituição em ${formatBrDate(selectedDate)}`,
+          message: `Substituindo ${absentTeacher}: ${resumoAulas}. ${temRoteiro ? 'Roteiro de atividade já disponível.' : 'Confira os detalhes e confirme ciência.'}`,
+          createdBy: currentUser.name,
+          createdByRole: currentUser.role,
+          targetUserNames: [subTeacherName],
+          excludeActorName: currentUser.name,
+          actionModule: 'substituicoes',
+          actionSubTab: 'notificacoes',
+          actionLabel: 'Ver Substituição',
+          referenceId: recs[0]?.id,
+        });
+      });
+
+      publishSchoolNotification({
+        schoolId: sIdSub,
+        category: 'substituicao',
+        priority: 'baixa',
+        title: `Escala de substituição registrada (${formatBrDate(selectedDate)})`,
+        message: `${savedCount} aula(s) de ${absentTeacher} cobertas por ${Array.from(notifiedTeachers).join(', ')}.`,
+        createdBy: currentUser.name,
+        createdByRole: currentUser.role,
+        targetRoles: ['aoe'],
+        excludeActorName: currentUser.name,
+        actionModule: 'grade_calendario',
+        actionSubTab: 'paineis',
+        actionLabel: 'Ver Escala',
+      });
+    }
+
     setReajusteNote(null);
     setSubView('escala');
     setHistoryScope('dia');
+  };
+
+  // Salva edição rápida do roteiro de atividade de uma substituição já escalada
+  const handleSaveEditedActivity = () => {
+    if (!editingActivitySub) return;
+    const { sub, instructions, resources } = editingActivitySub;
+    const nowIso = new Date().toISOString();
+    const updatedWs = saveAbsentTeacherPlansInWorkspace(
+      workspace,
+      [
+        {
+          id: `plan_${sub.date}_${sub.periodId}_${sub.classId}`,
+          date: sub.date,
+          dayOfWeek: sub.dayOfWeek,
+          periodId: sub.periodId,
+          periodNumber: sub.periodNumber,
+          periodLabel: sub.periodLabel,
+          classId: sub.classId,
+          className: sub.className,
+          discipline: sub.discipline,
+          teacherName: sub.absentTeacherName,
+          activityInstructions: instructions.trim(),
+          activityResources: resources.trim() || undefined,
+          updatedBy: currentUser.name,
+          updatedAt: nowIso,
+        },
+      ],
+      workspace.schoolId
+    );
+    onUpdateWorkspace(
+      updatedWs,
+      `Roteiro de atividade atualizado para ${sub.periodLabel} (${sub.className}) — visível ao substituto ${sub.substituteTeacherName}.`,
+      `Roteiro de substituição (${sub.className})`
+    );
+    if (workspace.schoolId && sub.substituteTeacherName) {
+      publishSchoolNotification({
+        schoolId: workspace.schoolId,
+        category: 'substituicao',
+        priority: 'media',
+        title: `Roteiro de atividade atualizado: ${sub.className} (${formatBrDate(sub.date)})`,
+        message: `${currentUser.name} atualizou a atividade da ${sub.periodLabel} (${sub.discipline}): "${instructions.trim().slice(0, 160)}${instructions.trim().length > 160 ? '...' : ''}"`,
+        createdBy: currentUser.name,
+        createdByRole: currentUser.role,
+        targetUserNames: [sub.substituteTeacherName],
+        excludeActorName: currentUser.name,
+        actionModule: 'substituicoes',
+        actionSubTab: 'notificacoes',
+        actionLabel: 'Ver Roteiro',
+        referenceId: sub.id,
+      });
+    }
+    setEditingActivitySub(null);
+  };
+
+  // Dados da sub-aba "Minhas Substituições & Roteiros"
+  const todayYmd = getTodayYmd();
+  const mySubstitutionsList = useMemo(
+    () => getSubstitutionsForSubstitute(workspace, currentUser, todayYmd),
+    [workspace, currentUser, todayYmd]
+  );
+  const myUnreadSubIds = useMemo(
+    () =>
+      mySubstitutionsList
+        .filter(s => s.date >= todayYmd && !s.acknowledgedBySubstituteAt)
+        .map(s => s.id),
+    [mySubstitutionsList, todayYmd]
+  );
+  const myTeacherGridName = useMemo(
+    () => resolveGridTeacherNameForUser(currentUser, workspace, classes),
+    [currentUser, workspace, classes]
+  );
+  const myPlanDateInfo = useMemo(
+    () => resolveEffectiveWeekdayForDate(myPlanDate, null, effectiveCalendarEvents),
+    [myPlanDate, effectiveCalendarEvents]
+  );
+  const myPlanDow = myPlanDateInfo.dayOfWeek;
+  const myLessonsOnPlanDate = useMemo(() => {
+    if (myPlanDow < 1 || myPlanDow > 5 || !myTeacherGridName) return [];
+    const targetKey = normalizeTeacherKey(myTeacherGridName);
+    const entry = teacherGrid.teachers.find(
+      t => t.teacherKey === targetKey || normalizeTeacherKey(t.teacherName) === targetKey
+    );
+    if (!entry) return [];
+    const out: Array<{
+      slotKey: string;
+      periodId: string;
+      periodNumber: number;
+      periodLabel: string;
+      timeRange: string;
+      classId: string;
+      className: string;
+      discipline: string;
+      scheduledSubstitute?: string;
+    }> = [];
+    const teachingPeriods =
+      teacherGrid.teachingPeriods ||
+      (workspace.periods || []).filter(p => !p.isBreak && p.number > 0);
+    for (const p of teachingPeriods) {
+      const slot = entry.slotsByDay[myPlanDow]?.[p.id];
+      if (!slot || slot.status !== 'em_aula') continue;
+      for (const l of slot.lessons) {
+        const scheduled = (workspace.substitutions || []).find(
+          s =>
+            s.status === 'confirmada' &&
+            s.date === myPlanDate &&
+            s.periodId === p.id &&
+            s.classId === l.classId
+        );
+        out.push({
+          slotKey: `${p.id}__${l.classId}`,
+          periodId: p.id,
+          periodNumber: p.number,
+          periodLabel: p.label,
+          timeRange: p.start && p.end ? `${p.start}–${p.end}` : '',
+          classId: l.classId,
+          className: l.className,
+          discipline: l.discipline,
+          scheduledSubstitute: scheduled?.substituteTeacherName,
+        });
+      }
+    }
+    return out.sort((a, b) => a.periodNumber - b.periodNumber);
+  }, [myPlanDow, myTeacherGridName, teacherGrid, workspace.substitutions, myPlanDate]);
+
+  useEffect(() => {
+    const next: Record<string, { instructions: string; resources: string }> = {};
+    for (const l of myLessonsOnPlanDate) {
+      const existingPlan = getSubstitutionPlanForSlot(workspace, myPlanDate, l.periodId, l.classId);
+      const existingSub = (workspace.substitutions || []).find(
+        s =>
+          s.status === 'confirmada' &&
+          s.date === myPlanDate &&
+          s.periodId === l.periodId &&
+          s.classId === l.classId
+      );
+      next[l.slotKey] = {
+        instructions: existingPlan?.activityInstructions || existingSub?.activityInstructions || '',
+        resources: existingPlan?.activityResources || existingSub?.activityResources || '',
+      };
+    }
+    setMyPlanDrafts(next);
+  }, [myLessonsOnPlanDate, workspace, myPlanDate]);
+
+  const handleSaveMyAbsencePlans = () => {
+    if (myLessonsOnPlanDate.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const plansToSave: AbsentTeacherLessonPlan[] = myLessonsOnPlanDate.map(l => {
+      const d = myPlanDrafts[l.slotKey] || { instructions: '', resources: '' };
+      return {
+        id: `plan_${myPlanDate}_${l.periodId}_${l.classId}`,
+        date: myPlanDate,
+        dayOfWeek: myPlanDow,
+        periodId: l.periodId,
+        periodNumber: l.periodNumber,
+        periodLabel: l.periodLabel,
+        classId: l.classId,
+        className: l.className,
+        discipline: l.discipline,
+        teacherName: myTeacherGridName || currentUser.name,
+        activityInstructions: d.instructions.trim(),
+        activityResources: d.resources.trim() || undefined,
+        updatedBy: currentUser.name,
+        updatedAt: nowIso,
+      };
+    });
+    const updated = saveAbsentTeacherPlansInWorkspace(workspace, plansToSave, workspace.schoolId);
+    onUpdateWorkspace(
+      updated,
+      `Roteiro de ausência salvo para ${formatBrDate(myPlanDate)}! A gestão e o professor substituto já podem visualizar o que trabalhar.`,
+      `Roteiro de ausência (${formatBrDate(myPlanDate)})`
+    );
+    if (workspace.schoolId) {
+      const assignedSubs: string[] = Array.from(
+        new Set<string>(
+          myLessonsOnPlanDate
+            .map(l => l.scheduledSubstitute)
+            .filter((n): n is string => Boolean(n && n.trim()))
+        )
+      );
+      const filledPlans = plansToSave.filter(p => p.activityInstructions.length > 0);
+      if (filledPlans.length > 0) {
+        publishSchoolNotification({
+          schoolId: workspace.schoolId,
+          category: 'substituicao',
+          priority: 'media',
+          title: `Roteiro de atividade deixado por ${myTeacherGridName || currentUser.name} (${formatBrDate(myPlanDate)})`,
+          message: `${filledPlans.length} aula(s) com orientação registrada para a substituição.`,
+          createdBy: currentUser.name,
+          createdByRole: currentUser.role,
+          targetRoles: GESTAO_ADMIN_ROLES,
+          targetUserNames: assignedSubs.length > 0 ? assignedSubs : undefined,
+          excludeActorName: currentUser.name,
+          actionModule: 'substituicoes',
+          actionSubTab: 'notificacoes',
+          actionLabel: 'Abrir Roteiro',
+        });
+      }
+    }
+    setMyPlanNotice(`Roteiro de aula salvo com sucesso para ${formatBrDate(myPlanDate)}!`);
+    setTimeout(() => setMyPlanNotice(null), 5000);
+  };
+
+  const handleAcknowledgeInline = (ids: string[]) => {
+    const updated = acknowledgeSubstitutionsInWorkspace(workspace, ids, workspace.schoolId);
+    onUpdateWorkspace(
+      updated,
+      ids.length === 1
+        ? 'Ciência confirmada na substituição!'
+        : `Ciência confirmada em ${ids.length} substituições!`,
+      'Confirmação de ciência de substituição'
+    );
   };
 
   const handleDeleteSubstitution = (sub: TeacherSubstitutionRecord) => {
@@ -638,6 +1059,22 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
       `Substituição removida (${sub.periodLabel} • ${sub.className} — ${sub.substituteTeacherName}).`,
       `Remoção de substituição (${sub.className})`
     );
+    if (workspace.schoolId && sub.substituteTeacherName) {
+      publishSchoolNotification({
+        schoolId: workspace.schoolId,
+        category: 'substituicao',
+        priority: 'media',
+        title: `Substituição cancelada: ${sub.className} (${formatBrDate(sub.date)})`,
+        message: `Você foi liberado(a) da ${sub.periodLabel} (${sub.discipline}, substituindo ${sub.absentTeacherName}).`,
+        createdBy: currentUser.name,
+        createdByRole: currentUser.role,
+        targetUserNames: [sub.substituteTeacherName],
+        excludeActorName: currentUser.name,
+        actionModule: 'substituicoes',
+        actionSubTab: 'notificacoes',
+        actionLabel: 'Ver Substituições',
+      });
+    }
   };
 
   const todaySubstitutionsCount = confirmedSubstitutions.filter(s => s.date === selectedDate).length;
@@ -684,86 +1121,79 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
         </div>
       </div>
 
-      {/* Sub-navegação */}
-      <div className="flex flex-wrap items-center justify-between gap-2 bg-white p-2 rounded-2xl border border-slate-200 shadow-xs">
-        <div className="flex flex-wrap gap-1.5">
-          {canEdit && (
-            <button
-              type="button"
-              onClick={() => setSubView('escalar')}
-              className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
-                subView === 'escalar'
-                  ? 'bg-indigo-600 text-white shadow-xs'
-                  : 'text-slate-600 hover:bg-slate-100'
-              }`}
-            >
-              <UserX className="w-4 h-4" />
-              <span>Escalar Substitutos</span>
-            </button>
-          )}
+      {/* Sub-navegação Padronizada (Nível 2) */}
+      {(() => {
+        const subTabs: ModuleTabItem[] = [
+          ...(canEdit
+            ? [
+                {
+                  id: 'escalar',
+                  label: 'Escalar',
+                  icon: <UserX className="w-3.5 h-3.5" />,
+                },
+              ]
+            : []),
+          {
+            id: 'minhas',
+            label: 'Minhas & Roteiros',
+            icon: <Bell className="w-3.5 h-3.5" />,
+            badge: myUnreadSubIds.length > 0 ? myUnreadSubIds.length : undefined,
+            badgeTone: myUnreadSubIds.length > 0 ? 'danger' : 'neutral',
+          },
+          {
+            id: 'areas',
+            label: 'Áreas',
+            icon: <Tags className="w-3.5 h-3.5" />,
+            badge: areasDirty ? `${teacherGrid.teachers.length} •` : teacherGrid.teachers.length,
+            badgeTone: areasDirty ? 'warning' : 'neutral',
+            title: areasDirty ? 'Existem alterações não salvas nas áreas' : undefined,
+          },
+          {
+            id: 'escala',
+            label: 'Histórico',
+            icon: <UserCheck className="w-3.5 h-3.5" />,
+            badge: confirmedSubstitutions.length,
+          },
+          {
+            id: 'equidade',
+            label: 'Placar',
+            icon: <Scale className="w-3.5 h-3.5" />,
+          },
+        ];
 
-          <button
-            type="button"
-            onClick={() => setSubView('areas')}
-            className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
-              subView === 'areas'
-                ? 'bg-teal-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Tags className="w-4 h-4" />
-            <span>Áreas de Atuação ({teacherGrid.teachers.length})</span>
-            {areasDirty && (
-              <span className="w-2 h-2 rounded-full bg-amber-400" title="Alterações não salvas" />
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSubView('escala')}
-            className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
-              subView === 'escala'
-                ? 'bg-emerald-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <UserCheck className="w-4 h-4" />
-            <span>Escala & Histórico ({confirmedSubstitutions.length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSubView('equidade')}
-            className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
-              subView === 'equidade'
-                ? 'bg-purple-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
-            }`}
-          >
-            <Scale className="w-4 h-4" />
-            <span>Placar Semana / Mês</span>
-          </button>
-        </div>
-
-        <div className="flex items-center gap-2 px-2">
-          <Calendar className="w-4 h-4 text-slate-400" />
-          <input
-            type="date"
-            value={selectedDate}
-            onChange={e => setSelectedDate(e.target.value)}
-            className="px-2.5 py-1.5 text-xs font-bold border border-slate-200 rounded-lg bg-slate-50 text-slate-800"
+        return (
+          <ModuleSubTabs
+            tabs={subTabs}
+            activeTabId={subView}
+            onSelectTab={id => setSubView(id as 'escalar' | 'minhas' | 'areas' | 'escala' | 'equidade')}
+            helpTitle="Substituições PEI"
+            helpContent="Gerencie a escala de substituições com base na Grade por Professor, notifique automaticamente os professores escalados e consulte ou cadastre o roteiro de atividades deixado pelo professor ausente."
+            rightContent={
+              <div className="flex flex-wrap items-center gap-2">
+                {yearSelectorSlot}
+                <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                <input
+                  type="date"
+                  value={selectedDate}
+                  onChange={e => setSelectedDate(e.target.value)}
+                  className="px-2.5 py-1 text-xs font-bold border border-slate-200 rounded-lg bg-slate-50 text-slate-800"
+                />
+                {weekdayObj ? (
+                  <span className="px-2 py-1 rounded-md bg-indigo-50 text-indigo-700 text-[11px] font-bold">
+                    {selectedDateInfo.isSaturdayLetivo && selectedDateInfo.equivalentWeekdayLabel
+                      ? `Sábado Letivo · ${selectedDateInfo.equivalentWeekdayLabel}`
+                      : weekdayObj.label}
+                  </span>
+                ) : (
+                  <span className="px-2 py-1 rounded-md bg-amber-100 text-amber-900 text-[11px] font-bold">
+                    {selectedDateInfo.isSaturdayLetivo ? 'Sábado Letivo (sem dia eq.)' : 'Fim de semana'}
+                  </span>
+                )}
+              </div>
+            }
           />
-          {weekdayObj ? (
-            <span className="px-2 py-1 rounded-lg bg-indigo-50 text-indigo-800 text-[11px] font-black">
-              {weekdayObj.label}
-            </span>
-          ) : (
-            <span className="px-2 py-1 rounded-lg bg-amber-100 text-amber-900 text-[11px] font-black">
-              Fim de semana
-            </span>
-          )}
-        </div>
-      </div>
+        );
+      })()}
 
       {/* Aviso se houver aulas na grade sem nome de professor (ex: Projeto de Vida, Arte) */}
       {teacherGrid.unassignedCellCount > 0 && onOpenTeacherGrid && (
@@ -771,7 +1201,7 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
             <span>
-              Existem <strong>{teacherGrid.unassignedCellCount} aula(s)</strong> na grade apenas com a disciplina (sem nome do professor). Vincule os professores na aba <strong>Grade por Professor</strong> para que entrem corretamente no controle de substituições.
+              <strong>{teacherGrid.unassignedCellCount} aula(s)</strong> sem professor vinculado na grade.
             </span>
           </div>
           <button
@@ -780,7 +1210,7 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
             className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-black flex items-center gap-1.5 cursor-pointer"
           >
             <Users className="w-3.5 h-3.5" />
-            <span>Abrir Grade por Professor</span>
+            <span>Vincular professores</span>
           </button>
         </div>
       )}
@@ -798,7 +1228,7 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                 <div>
                   <div className="flex items-center gap-2 flex-wrap">
                     <p className="font-black">
-                      Base ativa: Aba "Grade por Professor" ({weekdayObj?.label || '—'})
+                      Base: Grade por Professor ({weekdayObj?.label || '—'})
                     </p>
                     {onOpenTeacherGrid && (
                       <button
@@ -807,7 +1237,7 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                         className="px-2 py-0.5 rounded-md bg-white border border-indigo-200 hover:bg-indigo-100 text-indigo-800 text-[10px] font-black flex items-center gap-1 cursor-pointer"
                       >
                         <Users className="w-3 h-3" />
-                        <span>Ver Grade por Professor</span>
+                        <span>Ver Grade</span>
                       </button>
                     )}
                     <button
@@ -816,11 +1246,11 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                       className="px-2 py-0.5 rounded-md bg-teal-600 hover:bg-teal-700 text-white text-[10px] font-black flex items-center gap-1 cursor-pointer"
                     >
                       <Tags className="w-3 h-3" />
-                      <span>Editar Áreas de Atuação</span>
+                      <span>Editar Áreas</span>
                     </button>
                   </div>
                   <p className="text-[11px] text-indigo-900 mt-0.5">
-                    Consulta a <strong>Grade por Professor</strong> do dia para usar apenas o <strong>nome dos professores livres (fora de aula)</strong> seguindo: <strong>1º Afinidade Pedagógica (Áreas de Atuação)</strong> → <strong>2º Divisão justa (Semana e Mês)</strong>.
+                    Prioridade: <strong>1º Afinidade de Área</strong> → <strong>2º Equilíbrio Semana/Mês</strong>.
                   </p>
                 </div>
               </div>
@@ -868,7 +1298,7 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
               <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-[11px] font-black text-indigo-950 flex items-center gap-1">
                   <Filter className="w-3.5 h-3.5 text-teal-700" />
-                  <span>Filtro de Afinidade Pedagógica:</span>
+                  <span>Afinidade:</span>
                 </span>
                 <button
                   type="button"
@@ -879,7 +1309,7 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                       : 'bg-white border border-indigo-200 text-slate-700 hover:bg-indigo-50'
                   }`}
                 >
-                  Priorizar Mesma Área (mostrar todos livres)
+                  Priorizar Mesma Área
                 </button>
                 <button
                   type="button"
@@ -890,23 +1320,17 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                       : 'bg-white border border-indigo-200 text-slate-700 hover:bg-teal-50'
                   }`}
                 >
-                  Filtrar Somente Mesma Área de Atuação
+                  Somente Mesma Área
                 </button>
               </div>
-              <span className="text-[10px] font-semibold text-indigo-800">
-                Baseado nas Áreas de Atuação cadastradas de cada professor
-              </span>
             </div>
           </div>
 
           {dayOfWeek < 1 || dayOfWeek > 5 ? (
-            <div className="bg-white rounded-2xl border border-amber-200 p-8 text-center space-y-2">
-              <AlertTriangle className="w-9 h-9 text-amber-500 mx-auto" />
+            <div className="bg-white rounded-2xl border border-amber-200 p-8 text-center space-y-1.5">
+              <AlertTriangle className="w-8 h-8 text-amber-500 mx-auto" />
               <p className="text-sm font-black text-slate-900">
-                A data selecionada ({formatBrDate(selectedDate)}) cai em um fim de semana.
-              </p>
-              <p className="text-xs text-slate-500">
-                Selecione um dia útil (Segunda a Sexta-feira) no seletor de data acima para consultar a Grade por Professor e escalar substitutos.
+                Selecione um dia útil (Seg–Sex) para escalar substitutos.
               </p>
             </div>
           ) : (
@@ -975,14 +1399,14 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
               <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div>
                   <label className="text-[11px] font-black text-slate-700 block mb-1">
-                    Professor(a) Ausente ({weekdayObj?.label}) *
+                    Professor ausente ({weekdayObj?.label}) *
                   </label>
                   <select
                     value={absentTeacher}
                     onChange={e => setAbsentTeacher(e.target.value)}
                     className="w-full px-3 py-2 text-xs font-bold border border-slate-200 rounded-xl bg-slate-50"
                   >
-                    <option value="">— Selecione o professor ausente —</option>
+                    <option value="">Selecionar professor...</option>
                     {teachersWithLessonsOnDay.map(t => (
                       <option key={t.key} value={t.name}>
                         {t.name} [{t.areas.join(', ')}] • {t.count} aula{t.count > 1 ? 's' : ''}
@@ -993,7 +1417,7 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
 
                 <div>
                   <label className="text-[11px] font-black text-slate-700 block mb-1">
-                    Motivo da Ausência
+                    Motivo
                   </label>
                   <select
                     value={reason}
@@ -1010,13 +1434,13 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
 
                 <div>
                   <label className="text-[11px] font-black text-slate-700 block mb-1">
-                    Observação / Atividade Deixada (Opcional)
+                    Observação (opcional)
                   </label>
                   <input
                     type="text"
                     value={notes}
                     onChange={e => setNotes(e.target.value)}
-                    placeholder="Ex: Atividade na plataforma ou roteiro na coordenação"
+                    placeholder="Ex: Atividade na plataforma"
                     className="w-full px-3 py-2 text-xs border border-slate-200 rounded-xl"
                   />
                 </div>
@@ -1035,10 +1459,10 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                   <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                     <div>
                       <h4 className="text-xs font-black text-slate-900 uppercase">
-                        Aulas de {absentTeacher} em {formatBrDate(selectedDate)} ({weekdayObj?.label}) — {lessonPlans.length} aula(s)
+                        {absentTeacher} · {formatBrDate(selectedDate)} ({lessonPlans.length} aula{lessonPlans.length !== 1 ? 's' : ''})
                       </h4>
                       <p className="text-[11px] text-slate-500">
-                        Áreas de afinidade: <strong>{lessonPlans[0]?.targetAreas.join(', ') || 'OUTROS'}</strong> • Substitutos extraídos diretamente dos horários <strong>Livres</strong> da aba Grade por Professor.
+                        Área: <strong>{lessonPlans[0]?.targetAreas.join(', ') || 'OUTROS'}</strong>
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-2">
@@ -1048,7 +1472,7 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                         className="px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                       >
                         <Sparkles className="w-3.5 h-3.5" />
-                        <span>Reaplicar Sugestão</span>
+                        <span>Sugerir</span>
                       </button>
                       <button
                         type="button"
@@ -1056,14 +1480,14 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                         className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs cursor-pointer"
                       >
                         <CheckCircle2 className="w-4 h-4" />
-                        <span>Confirmar e Salvar Escala</span>
+                        <span>Salvar Escala</span>
                       </button>
                     </div>
                   </div>
 
                   {lessonPlans.length === 0 ? (
                     <div className="p-8 text-center text-xs text-slate-400">
-                      Este professor não possui aulas atribuídas na Grade por Professor de {weekdayObj?.label}.
+                      Nenhuma aula atribuída para {weekdayObj?.label}.
                     </div>
                   ) : (
                     <div className="overflow-x-auto">
@@ -1073,7 +1497,8 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                             <th className="py-2.5 px-3 text-center w-10">Inc.</th>
                             <th className="py-2.5 px-3">Aula / Horário</th>
                             <th className="py-2.5 px-3">Turma & Disciplina</th>
-                            <th className="py-2.5 px-3">Substituto (Livre na Grade por Professor)</th>
+                            <th className="py-2.5 px-3">Substituto (Notificado ao salvar)</th>
+                            <th className="py-2.5 px-3">O que trabalhar na substituição</th>
                             <th className="py-2.5 px-3">Qtd. Semana / Mês</th>
                             <th className="py-2.5 px-3">Afinidade & Reajuste</th>
                           </tr>
@@ -1230,6 +1655,52 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                                     </p>
                                   )}
                                 </td>
+                                <td className="py-3 px-3 min-w-[230px]">
+                                  {(() => {
+                                    const prefilledPlan = getSubstitutionPlanForSlot(
+                                      workspace,
+                                      selectedDate,
+                                      plan.periodId,
+                                      plan.classId
+                                    );
+                                    return (
+                                      <div className="space-y-1">
+                                        {prefilledPlan && prefilledPlan.activityInstructions && (
+                                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-teal-50 border border-teal-200 text-teal-800 text-[10px] font-bold">
+                                            <ClipboardList className="w-3 h-3" />
+                                            <span>Deixado por {prefilledPlan.updatedBy}</span>
+                                          </span>
+                                        )}
+                                        <textarea
+                                          rows={2}
+                                          disabled={!isChecked}
+                                          value={activityBySlot[slotKey] || ''}
+                                          onChange={e =>
+                                            setActivityBySlot(prev => ({
+                                              ...prev,
+                                              [slotKey]: e.target.value,
+                                            }))
+                                          }
+                                          placeholder="Atividade / roteiro para o substituto..."
+                                          className="w-full px-2 py-1.5 text-[11px] border border-slate-200 rounded-lg bg-white text-slate-800 focus:ring-1 focus:ring-indigo-400 focus:outline-none"
+                                        />
+                                        <input
+                                          type="text"
+                                          disabled={!isChecked}
+                                          value={resourcesBySlot[slotKey] || ''}
+                                          onChange={e =>
+                                            setResourcesBySlot(prev => ({
+                                              ...prev,
+                                              [slotKey]: e.target.value,
+                                            }))
+                                          }
+                                          placeholder="Material / página / plataforma (opc.)"
+                                          className="w-full px-2 py-1 text-[10px] border border-slate-200 rounded-lg bg-slate-50 text-slate-700"
+                                        />
+                                      </div>
+                                    );
+                                  })()}
+                                </td>
                                 <td className="py-3 px-3 whitespace-nowrap">
                                   {chosenLoad ? (
                                     <div className="flex flex-col gap-1">
@@ -1318,11 +1789,237 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
 
               {!absentTeacher && teachersWithLessonsOnDay.length === 0 && (
                 <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs text-slate-500">
-                  Nenhuma aula atribuída para {weekdayObj?.label} na Grade por Professor. Importe ou preencha a grade horária primeiro.
+                  Nenhuma aula atribuída para {weekdayObj?.label} na grade.
                 </div>
               )}
             </>
           )}
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* SUB 1B: MINHAS SUBSTITUIÇÕES (NOTIFICAÇÕES) & ROTEIRO DE AUSÊNCIA */}
+      {/* ================================================================= */}
+      {subView === 'minhas' && (
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+          {/* Coluna 1: Notificações de substituições atribuídas ao usuário */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col">
+            <div className="px-5 py-3.5 bg-indigo-50/70 border-b border-indigo-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Bell className="w-4 h-4 text-indigo-700" />
+                <h4 className="text-xs font-black text-indigo-950 uppercase">
+                  Minhas Substituições ({mySubstitutionsList.length})
+                </h4>
+              </div>
+              {myUnreadSubIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleAcknowledgeInline(myUnreadSubIds)}
+                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                >
+                  <CheckCheck className="w-3.5 h-3.5" />
+                  <span>Dar ciência ({myUnreadSubIds.length})</span>
+                </button>
+              )}
+            </div>
+
+            <div className="p-4 space-y-3">
+              {mySubstitutionsList.length === 0 ? (
+                <div className="p-6 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500">
+                  Nenhuma substituição escalada para você.
+                </div>
+              ) : (
+                mySubstitutionsList.slice(0, 20).map(sub => {
+                  const rel = getRelativeDateBadge(sub.date, todayYmd);
+                  const timeRange = getPeriodTimeRange(workspace, sub.periodId, sub.periodNumber);
+                  const act = resolveEffectiveActivityForSubstitution(sub, workspace);
+                  const isUnread = sub.date >= todayYmd && !sub.acknowledgedBySubstituteAt;
+                  return (
+                    <div
+                      key={sub.id}
+                      className={`rounded-xl border p-3.5 space-y-2 ${
+                        isUnread
+                          ? 'bg-indigo-50/50 border-indigo-300'
+                          : 'bg-white border-slate-200'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                            {rel && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-black ${
+                                  rel === 'HOJE'
+                                    ? 'bg-rose-600 text-white'
+                                    : 'bg-amber-500 text-white'
+                                }`}
+                              >
+                                {rel}
+                              </span>
+                            )}
+                            <span className="font-black text-slate-900">
+                              {formatBrDateWithWeekday(sub.date)}
+                            </span>
+                            <span className="text-slate-300">·</span>
+                            <span className="font-black text-indigo-700">
+                              {sub.periodLabel}
+                              {timeRange ? ` (${timeRange})` : ''}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                            <span className="px-2 py-0.5 rounded-md bg-indigo-600 text-white font-black text-[11px]">
+                              {sub.className}
+                            </span>
+                            <span className="font-bold text-slate-700">{sub.discipline}</span>
+                            <span className="text-slate-500">
+                              · Ausente: <strong className="text-slate-800">{sub.absentTeacherName}</strong>
+                            </span>
+                          </div>
+                        </div>
+
+                        {isUnread ? (
+                          <button
+                            type="button"
+                            onClick={() => handleAcknowledgeInline([sub.id])}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black flex items-center gap-1 cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>Confirmar Ciência</span>
+                          </button>
+                        ) : sub.acknowledgedBySubstituteAt ? (
+                          <span className="px-2 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
+                            Ciente em {formatShortTimestamp(sub.acknowledgedBySubstituteAt)}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      <div className="rounded-lg bg-amber-50/70 border border-amber-200/80 p-2.5 text-xs space-y-1">
+                        <p className="text-[10px] font-black uppercase text-amber-900 flex items-center gap-1">
+                          <FileText className="w-3 h-3" />
+                          <span>O que trabalhar na substituição</span>
+                        </p>
+                        {act.instructions ? (
+                          <p className="text-slate-800 whitespace-pre-line">{act.instructions}</p>
+                        ) : (
+                          <p className="text-slate-500 italic">
+                            Nenhuma atividade específica informada ainda pelo professor ausente.
+                          </p>
+                        )}
+                        {act.resources && (
+                          <p className="text-[11px] text-amber-950 font-semibold">
+                            Material: {act.resources}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* Coluna 2: Deixar roteiro de aula quando for faltar */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col">
+            <div className="px-5 py-3.5 bg-teal-50/70 border-b border-teal-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ClipboardList className="w-4 h-4 text-teal-700" />
+                <h4 className="text-xs font-black text-teal-950 uppercase">
+                  Roteiro de Ausência
+                </h4>
+              </div>
+              <input
+                type="date"
+                value={myPlanDate}
+                onChange={e => setMyPlanDate(e.target.value)}
+                className="px-2.5 py-1 text-xs font-bold border border-teal-300 rounded-lg bg-white text-slate-800"
+              />
+            </div>
+
+            <div className="p-4 space-y-3">
+              {myPlanNotice && (
+                <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                  <span>{myPlanNotice}</span>
+                </div>
+              )}
+
+              {myPlanDow < 1 || myPlanDow > 5 ? (
+                <div className="p-6 rounded-xl bg-amber-50 border border-amber-200 text-center text-xs text-amber-900 font-semibold">
+                  Selecione um dia útil (Seg–Sex) para carregar suas aulas.
+                </div>
+              ) : myLessonsOnPlanDate.length === 0 ? (
+                <div className="p-6 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500">
+                  Nenhuma aula encontrada para <strong>{myTeacherGridName || currentUser.name}</strong> nesta data.
+                </div>
+              ) : (
+                <>
+                  <div className="space-y-2.5">
+                    {myLessonsOnPlanDate.map(lesson => {
+                      const d = myPlanDrafts[lesson.slotKey] || { instructions: '', resources: '' };
+                      return (
+                        <div
+                          key={lesson.slotKey}
+                          className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                              <span className="px-2 py-0.5 rounded bg-slate-900 text-white font-black text-[11px]">
+                                {lesson.periodLabel}
+                              </span>
+                              <span className="px-2 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 font-black text-[11px]">
+                                {lesson.className}
+                              </span>
+                              <span className="font-bold text-slate-700">{lesson.discipline}</span>
+                            </div>
+                            {lesson.scheduledSubstitute && (
+                              <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
+                                Substituto: {lesson.scheduledSubstitute}
+                              </span>
+                            )}
+                          </div>
+                          <textarea
+                            rows={2}
+                            value={d.instructions}
+                            onChange={e =>
+                              setMyPlanDrafts(prev => ({
+                                ...prev,
+                                [lesson.slotKey]: { ...d, instructions: e.target.value },
+                              }))
+                            }
+                            placeholder="Atividade ou roteiro para a turma..."
+                            className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-900"
+                          />
+                          <input
+                            type="text"
+                            value={d.resources}
+                            onChange={e =>
+                              setMyPlanDrafts(prev => ({
+                                ...prev,
+                                [lesson.slotKey]: { ...d, resources: e.target.value },
+                              }))
+                            }
+                            placeholder="Material / página / plataforma (opcional)"
+                            className="w-full px-2.5 py-1 text-[11px] border border-slate-200 rounded-lg bg-white text-slate-700"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      onClick={handleSaveMyAbsencePlans}
+                      className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-black flex items-center gap-1.5 shadow-xs cursor-pointer"
+                    >
+                      <Save className="w-4 h-4" />
+                      <span>Salvar Roteiro</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
         </div>
       )}
 
@@ -1538,11 +2235,64 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
               />
               <button
                 type="button"
-                onClick={() => window.print()}
-                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                disabled={filteredHistory.length === 0}
+                onClick={() => {
+                  const scopeLabel =
+                    historyScope === 'dia'
+                      ? `Dia ${formatBrDate(selectedDate)}`
+                      : historyScope === 'semana'
+                      ? `Semana de ${formatBrDate(selectedDate)}`
+                      : historyScope === 'mes'
+                      ? `Mês ${selectedDate.slice(0, 7)}`
+                      : 'Todos os Registros';
+                  const schoolName =
+                    storageService.getActiveSchool()?.name || 'Unidade Escolar';
+                  printSubstitutionsSchedule(filteredHistory, scopeLabel, schoolName);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
               >
                 <Printer className="w-3.5 h-3.5" />
-                <span>Imprimir Escala</span>
+                <span>Imprimir</span>
+              </button>
+              <button
+                type="button"
+                disabled={filteredHistory.length === 0}
+                onClick={() => {
+                  const scopeLabel =
+                    historyScope === 'dia'
+                      ? `Dia ${formatBrDate(selectedDate)}`
+                      : historyScope === 'semana'
+                      ? `Semana de ${formatBrDate(selectedDate)}`
+                      : historyScope === 'mes'
+                      ? `Mês ${selectedDate.slice(0, 7)}`
+                      : 'Todos os Registros';
+                  const schoolName =
+                    storageService.getActiveSchool()?.name || 'Unidade Escolar';
+                  exportSubstitutionsPdf(filteredHistory, scopeLabel, schoolName);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 disabled:opacity-50 border border-slate-200 text-slate-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <FileDown className="w-3.5 h-3.5 text-rose-600" />
+                <span>PDF</span>
+              </button>
+              <button
+                type="button"
+                disabled={filteredHistory.length === 0}
+                onClick={() => {
+                  const scopeLabel =
+                    historyScope === 'dia'
+                      ? `Dia_${selectedDate}`
+                      : historyScope === 'semana'
+                      ? `Semana_${selectedDate}`
+                      : historyScope === 'mes'
+                      ? `Mes_${selectedDate.slice(0, 7)}`
+                      : 'Todos';
+                  exportSubstitutionsExcel(filteredHistory, scopeLabel);
+                }}
+                className="px-3 py-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 disabled:opacity-50 border border-slate-200 text-slate-700 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+                <span>Excel</span>
               </button>
             </div>
           </div>
@@ -1561,10 +2311,11 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                     <th className="py-2.5 px-3">Turma</th>
                     <th className="py-2.5 px-3">Ausente (Disciplina)</th>
                     <th className="py-2.5 px-3">Substituto PEI</th>
+                    <th className="py-2.5 px-3">Notificação</th>
+                    <th className="py-2.5 px-3">O que trabalhar (Roteiro)</th>
                     <th className="py-2.5 px-3">Qtd. Sem / Mês</th>
-                    <th className="py-2.5 px-3">Área</th>
                     <th className="py-2.5 px-3">Motivo</th>
-                    {canEdit && <th className="py-2.5 px-3 text-right">Ação</th>}
+                    <th className="py-2.5 px-3 text-right">Ação</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -1572,6 +2323,18 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                     const subFair = fairnessByKey.get(
                       normalizeTeacherKey(sub.substituteTeacherName)
                     );
+                    const act = resolveEffectiveActivityForSubstitution(sub, workspace);
+                    const isCurrentUserAbsent = isTeacherMatchingUser(
+                      sub.absentTeacherName,
+                      currentUser,
+                      workspace
+                    );
+                    const isCurrentUserSub = isTeacherMatchingUser(
+                      sub.substituteTeacherName,
+                      currentUser,
+                      workspace
+                    );
+                    const canEditThisActivity = canEdit || isCurrentUserAbsent;
                     return (
                       <tr key={sub.id} className="hover:bg-slate-50">
                         <td className="py-2.5 px-3 font-mono font-bold text-slate-700 whitespace-nowrap">
@@ -1587,44 +2350,97 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
                           <span className="font-bold text-slate-900">{sub.absentTeacherName}</span>{' '}
                           <span className="text-slate-500">({sub.discipline})</span>
                         </td>
-                        <td className="py-2.5 px-3 font-black text-emerald-800">
-                          {sub.substituteTeacherName}
-                        </td>
-                        <td className="py-2.5 px-3 whitespace-nowrap text-[11px] font-bold text-slate-700">
-                          Sem: <span className="text-emerald-700">{subFair?.weekCount ?? 0}</span> • Mês:{' '}
-                          <span className="text-purple-700">{subFair?.monthCount ?? 0}</span>
-                        </td>
                         <td className="py-2.5 px-3">
+                          <div className="font-black text-emerald-800">{sub.substituteTeacherName}</div>
                           <span
-                            className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                            className={`inline-block mt-0.5 px-1.5 py-0.5 rounded text-[9px] font-black ${
                               sub.sameArea
                                 ? 'bg-emerald-100 text-emerald-800'
                                 : 'bg-amber-100 text-amber-900'
                             }`}
                           >
                             {sub.sameArea
-                              ? `Mesma (${sub.substituteTeacherArea})`
+                              ? `Mesma área (${sub.substituteTeacherArea})`
                               : `${sub.substituteTeacherArea} → ${sub.absentTeacherArea}`}
                           </span>
                         </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap">
+                          {sub.acknowledgedBySubstituteAt ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
+                              <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                              <span>Ciente ({formatShortTimestamp(sub.acknowledgedBySubstituteAt)})</span>
+                            </span>
+                          ) : isCurrentUserSub ? (
+                            <button
+                              type="button"
+                              onClick={() => handleAcknowledgeInline([sub.id])}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-black cursor-pointer"
+                            >
+                              Confirmar Ciência
+                            </button>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold">
+                              <Bell className="w-3 h-3 text-amber-600" />
+                              <span>Notificado</span>
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 max-w-[260px]">
+                          {act.instructions ? (
+                            <div className="space-y-0.5">
+                              <p className="text-[11px] text-slate-800 line-clamp-2 font-medium" title={act.instructions}>
+                                {act.instructions}
+                              </p>
+                              {act.resources && (
+                                <p className="text-[10px] text-teal-700 font-semibold truncate" title={act.resources}>
+                                  Material: {act.resources}
+                                </p>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-[11px] text-slate-400 italic">Sem roteiro</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-3 whitespace-nowrap text-[11px] font-bold text-slate-700">
+                          Sem: <span className="text-emerald-700">{subFair?.weekCount ?? 0}</span> • Mês:{' '}
+                          <span className="text-purple-700">{subFair?.monthCount ?? 0}</span>
+                        </td>
                         <td className="py-2.5 px-3 text-slate-600">
                           <div>{sub.reason || '—'}</div>
-                          {sub.notes && (
+                          {sub.notes && !act.isFromNotesFallback && (
                             <div className="text-[10px] text-slate-400">{sub.notes}</div>
                           )}
                         </td>
-                        {canEdit && (
-                          <td className="py-2.5 px-3 text-right">
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteSubstitution(sub)}
-                              className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg cursor-pointer"
-                              title="Remover substituição"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </td>
-                        )}
+                        <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            {canEditThisActivity && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setEditingActivitySub({
+                                    sub,
+                                    instructions: act.instructions || '',
+                                    resources: act.resources || '',
+                                  })
+                                }
+                                className="p-1.5 text-teal-700 hover:bg-teal-50 rounded-lg cursor-pointer"
+                                title="Informar ou editar o que trabalhar nesta substituição"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            {canEdit && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteSubstitution(sub)}
+                                className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg cursor-pointer"
+                                title="Remover substituição"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
                       </tr>
                     );
                   })}
@@ -1745,6 +2561,88 @@ export const TimetableSubstitutionsTab: React.FC<TimetableSubstitutionsTabProps>
               </table>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Modal de edição do Roteiro / Atividade da Substituição */}
+      {editingActivitySub && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-5 shadow-2xl border border-slate-200 space-y-4">
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-100">
+              <div>
+                <h3 className="text-sm font-black text-slate-900 flex items-center gap-1.5">
+                  <BookOpen className="w-4 h-4 text-teal-600" />
+                  <span>O que trabalhar na substituição</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {formatBrDate(editingActivitySub.sub.date)} · {editingActivitySub.sub.periodLabel} ·{' '}
+                  <strong>{editingActivitySub.sub.className}</strong> ({editingActivitySub.sub.discipline}) · Substituto:{' '}
+                  <strong>{editingActivitySub.sub.substituteTeacherName}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingActivitySub(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Atividade / Orientações
+                </label>
+                <textarea
+                  rows={4}
+                  value={editingActivitySub.instructions}
+                  onChange={e =>
+                    setEditingActivitySub(prev =>
+                      prev ? { ...prev, instructions: e.target.value } : null
+                    )
+                  }
+                  placeholder="Conteúdo ou atividade para a turma..."
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl bg-white text-slate-900 focus:outline-none focus:ring-2 focus:ring-teal-500"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Material / Plataforma (opcional)
+                </label>
+                <input
+                  type="text"
+                  value={editingActivitySub.resources}
+                  onChange={e =>
+                    setEditingActivitySub(prev =>
+                      prev ? { ...prev, resources: e.target.value } : null
+                    )
+                  }
+                  placeholder="Ex: Livro pág. 42 ou Sala do Futuro"
+                  className="w-full px-3 py-2 text-xs border border-slate-300 rounded-xl bg-slate-50 text-slate-800 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setEditingActivitySub(null)}
+                className="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveEditedActivity}
+                className="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>Salvar Roteiro</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

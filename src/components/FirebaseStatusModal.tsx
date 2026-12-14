@@ -15,19 +15,29 @@ import {
   Sparkles,
   Server,
   ExternalLink,
-  AlertTriangle
+  AlertTriangle,
+  HardDrive,
+  WifiOff,
+  Radio,
+  DownloadCloud
 } from 'lucide-react';
 import {
   firestoreService,
   FIRESTORE_UPGRADE_URL,
   FIRESTORE_PRICING_URL
 } from '../lib/firestoreService';
+import {
+  FirestoreSyncState,
+  firestorePersistenceMode,
+  getFirestoreSyncState
+} from '../lib/firebase';
 import firebaseConfig from '../../firebase-applet-config.json';
 
 interface FirebaseStatusModalProps {
   isOpen: boolean;
   onClose: () => void;
   onForceReload: () => Promise<void>;
+  connectionSyncState?: FirestoreSyncState;
   counts: {
     classesCount: number;
     studentsCount: number;
@@ -44,8 +54,11 @@ export const FirebaseStatusModal: React.FC<FirebaseStatusModalProps> = ({
   isOpen,
   onClose,
   onForceReload,
+  connectionSyncState,
   counts,
 }) => {
+  const effectiveSyncState = connectionSyncState || getFirestoreSyncState();
+  const persistenceMode = effectiveSyncState.persistenceMode || firestorePersistenceMode;
   const [testing, setTesting] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [pingResult, setPingResult] = useState<{
@@ -118,7 +131,17 @@ export const FirebaseStatusModal: React.FC<FirebaseStatusModalProps> = ({
             <div>
               <h2 className="text-lg font-bold flex items-center gap-2">
                 Conexão Direta ao Banco Firebase
-                {pingResult.quotaExceeded ? (
+                {effectiveSyncState.status === 'offline' ? (
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-200 border border-amber-400/50 flex items-center gap-1 animate-pulse">
+                    <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                    Modo Offline
+                  </span>
+                ) : effectiveSyncState.status === 'syncing' ? (
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-200 border border-sky-400/50 flex items-center gap-1">
+                    <RefreshCw className="w-3 h-3 animate-spin" />
+                    Sincronizando pendências...
+                  </span>
+                ) : pingResult.quotaExceeded ? (
                   <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200 border border-rose-400/40 flex items-center gap-1">
                     <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
                     Cota Diária Atingida
@@ -130,8 +153,8 @@ export const FirebaseStatusModal: React.FC<FirebaseStatusModalProps> = ({
                   </span>
                 ) : (
                   <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30 flex items-center gap-1">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                    Ativo na Nuvem
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    Online e sincronizado
                   </span>
                 )}
               </h2>
@@ -221,6 +244,64 @@ export const FirebaseStatusModal: React.FC<FirebaseStatusModalProps> = ({
             </button>
           </div>
 
+          {/* Persistência Offline Real & Arquitetura Otimizada de Sincronização */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-bold text-slate-800">
+                  <HardDrive className="w-4 h-4 text-indigo-600" />
+                  <span>Persistência Offline (IndexedDB)</span>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
+                    persistenceMode === 'multi_tab_indexeddb'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : persistenceMode === 'single_tab_indexeddb'
+                      ? 'bg-sky-100 text-sky-800'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {persistenceMode === 'multi_tab_indexeddb'
+                    ? 'Multi-Aba Ativa'
+                    : persistenceMode === 'single_tab_indexeddb'
+                    ? 'Aba Única Ativa'
+                    : 'Cache em Memória'}
+                </span>
+              </div>
+              <p className="text-slate-600 leading-relaxed">
+                {effectiveSyncState.status === 'offline' ? (
+                  <span className="text-amber-800 font-semibold flex items-center gap-1">
+                    <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                    Modo Offline — alterações salvas no dispositivo (aguardando conexão).
+                  </span>
+                ) : effectiveSyncState.status === 'syncing' ? (
+                  <span className="text-sky-800 font-semibold">
+                    Sincronizando pendências com o Firebase Firestore...
+                    {effectiveSyncState.pendingWritesCount > 0 &&
+                      ` (${effectiveSyncState.pendingWritesCount} operação(ões))`}
+                  </span>
+                ) : (
+                  'Leitura e gravação offline habilitadas localmente. Alterações feitas sem internet são enfileiradas e enviadas automaticamente ao reconectar.'
+                )}
+              </p>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1.5">
+              <div className="flex items-center gap-1.5 font-bold text-slate-800">
+                <Radio className="w-4 h-4 text-emerald-600" />
+                <span>Otimização de Leituras (Listeners)</span>
+              </div>
+              <div className="text-slate-600 space-y-1 leading-relaxed">
+                <p>
+                  <span className="font-semibold text-slate-800">Tempo Real:</span> Notificações, Entradas &amp; Saídas do dia e Substituições de Aula.
+                </p>
+                <p>
+                  <span className="font-semibold text-slate-800">Sob Demanda (Cache):</span> Base Curricular, Grade Horária, Turmas, Alunos, Planejamento e Síntese.
+                </p>
+              </div>
+            </div>
+          </div>
+
           {/* Certeza de Acesso Multi-Navegador e Multi-Máquina */}
           <div>
             <h3 className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2.5 flex items-center gap-1.5">
@@ -287,7 +368,7 @@ export const FirebaseStatusModal: React.FC<FirebaseStatusModalProps> = ({
               </div>
               <div className="p-2.5 rounded-xl bg-purple-50/50 border border-purple-100">
                 <div className="text-xl font-extrabold text-purple-900">{counts.usersCount}</div>
-                <div className="text-[11px] font-medium text-purple-700">Usuários & PINs</div>
+                <div className="text-[11px] font-medium text-purple-700">Servidores &amp; Acessos Google</div>
               </div>
               <div className="p-2.5 rounded-xl bg-blue-50/50 border border-blue-100">
                 <div className="text-xl font-extrabold text-blue-900">{counts.attendanceCount}</div>
@@ -335,9 +416,14 @@ export const FirebaseStatusModal: React.FC<FirebaseStatusModalProps> = ({
               onClick={handleReload}
               disabled={reloading}
               className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-2 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+              title="Força atualização sob demanda (getDocs) da Base Curricular, Grade Horária, Turmas, Alunos e demais coleções em cache"
             >
-              <RefreshCw className={`w-4 h-4 ${reloading ? 'animate-spin' : ''}`} />
-              <span>{reloading ? 'Carregando do Firebase...' : 'Recarregar Agora do Firebase'}</span>
+              {reloading ? (
+                <RefreshCw className="w-4 h-4 animate-spin" />
+              ) : (
+                <DownloadCloud className="w-4 h-4" />
+              )}
+              <span>{reloading ? 'Sincronizando Dados...' : 'Sincronizar Dados'}</span>
             </button>
             <button
               onClick={onClose}

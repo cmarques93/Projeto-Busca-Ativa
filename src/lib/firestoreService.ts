@@ -12,7 +12,7 @@ import {
   onSnapshot,
   Unsubscribe,
 } from 'firebase/firestore';
-import { db, auth } from './firebase';
+import { db, auth, reportSnapshotPendingWrites, trackFirestoreWrite, isMasterAdminEmail } from './firebase';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
   School,
@@ -20,14 +20,46 @@ import {
   SchoolClass,
   Student,
   AttendanceRecord,
+  ConsolidatedAttendanceDayDoc,
+  ConsolidatedAttendanceStudentEntry,
   ParentAlert,
   InterventionCase,
   GateRecord,
   SchoolCalendarConfig,
   TeacherScheduleSlot,
-  TimetableWorkspace
+  TimetableWorkspace,
+  DEFAULT_ACADEMIC_YEAR,
+  normalizeEmail,
 } from '../types';
 import { DEFAULT_SCHOOL_ID, DEFAULT_SCHOOLS } from '../data/fallbackData';
+import {
+  getActiveAcademicYear,
+  normalizeAcademicYear,
+  matchesAcademicYear,
+  getYearScopedSystemDocId,
+  assertAcademicYearWritable,
+  syncSchoolArchivedYears,
+} from './academicYearState';
+import {
+  DEMO_ACADEMIC_YEAR,
+  DEMO_SCHOOL_ID,
+  getDemoStore,
+  isDemoModeActive,
+  notifyDemoAttendanceUpdated,
+  notifyDemoGateUpdated,
+  notifyDemoTimetableUpdated,
+  subscribeDemoAttendance,
+  subscribeDemoGate,
+  subscribeDemoTimetable,
+} from './demoSimulationStore';
+import {
+  sanitizeForFirestore,
+  sanitizeDocId,
+  isLegacyRemovedSchoolId,
+} from './firestoreSanitizers';
+import { normalizeDateStr, isSameDay } from '../utils/dateUtils';
+
+export { sanitizeForFirestore, sanitizeDocId, normalizeDateStr, isSameDay };
 
 export enum OperationType {
   CREATE = 'create',
@@ -36,61 +68,6 @@ export enum OperationType {
   LIST = 'list',
   GET = 'get',
   WRITE = 'write',
-}
-
-/**
- * Remove qualquer campo com valor undefined de objetos para impedir que o Firestore rejeite a gravação.
- */
-export function sanitizeForFirestore<T>(data: T): T {
-  if (data === null || data === undefined) return null as unknown as T;
-  if (Array.isArray(data)) {
-    return data.map(item => sanitizeForFirestore(item)) as unknown as T;
-  }
-  if (typeof data === 'object' && !(data instanceof Date)) {
-    const cleanObj: any = {};
-    for (const [key, value] of Object.entries(data)) {
-      if (value !== undefined) {
-        cleanObj[key] = sanitizeForFirestore(value);
-      }
-    }
-    return cleanObj as T;
-  }
-  return data;
-}
-
-/**
- * Normaliza o ID de documento para o Firestore garantindo que não contenha barras, espaços ou caracteres inválidos.
- */
-export function sanitizeDocId(id: string): string {
-  if (!id) return `doc-${Date.now()}`;
-  const cleaned = String(id)
-    .trim()
-    .replace(/[#/?[\]*\\]/g, '_')
-    .replace(/\s+/g, '_')
-    .slice(0, 120);
-  if (!cleaned || cleaned === '.' || cleaned === '..') {
-    return `doc-${Date.now()}`;
-  }
-  return cleaned;
-}
-
-/**
- * Normaliza datas no formato YYYY-MM-DD para comparação precisa.
- */
-export function normalizeDateStr(d?: string): string {
-  if (!d) return '';
-  const clean = String(d).trim().split('T')[0];
-  if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) return clean;
-  if (/^\d{2}\/\d{2}\/\d{4}$/.test(clean)) {
-    const [day, month, year] = clean.split('/');
-    return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
-  }
-  return clean;
-}
-
-export function isSameDay(d1?: string, d2?: string): boolean {
-  if (!d1 || !d2) return false;
-  return normalizeDateStr(d1) === normalizeDateStr(d2);
 }
 
 /**
@@ -308,6 +285,7 @@ async function querySchoolScopedCollection<T extends { id: string; schoolId?: st
   schoolId?: string,
   mapDoc?: (id: string, raw: any) => T
 ): Promise<T[]> {
+  if (isDemoModeActive()) return [];
   const cacheKey = schoolId ? `${colName}:${schoolId}` : `${colName}:__all__`;
   const cached = getCachedCollection<T>(cacheKey);
   if (cached) return [...cached];
@@ -348,19 +326,23 @@ async function querySchoolScopedCollection<T extends { id: string; schoolId?: st
         } else if (toBackfill.length > 0) {
           // Faz backfill permanente do schoolId nos documentos legados em segundo plano
           (async () => {
+            if (isDemoModeActive()) return;
             let failedCount = 0;
             const chunkSize = 400;
             for (let i = 0; i < toBackfill.length; i += chunkSize) {
+              if (isDemoModeActive()) return;
               const chunk = toBackfill.slice(i, i + chunkSize);
               try {
                 const batch = writeBatch(db);
                 for (const item of chunk) {
                   batch.set(doc(db, colName, item.id), { schoolId: DEFAULT_SCHOOL_ID }, { merge: true });
                 }
+                if (isDemoModeActive()) return;
                 await batch.commit();
               } catch {
                 // Se algum doc isolado no lote falhar, carimba individualmente para não bloquear os demais
                 for (const item of chunk) {
+                  if (isDemoModeActive()) return;
                   try {
                     await setDoc(doc(db, colName, item.id), { schoolId: DEFAULT_SCHOOL_ID }, { merge: true });
                   } catch {
@@ -369,7 +351,7 @@ async function querySchoolScopedCollection<T extends { id: string; schoolId?: st
                 }
               }
             }
-            if (failedCount === 0) {
+            if (failedCount === 0 && !isDemoModeActive()) {
               markLegacySchoolIdBackfillDone(colName);
             }
           })();
@@ -381,7 +363,9 @@ async function querySchoolScopedCollection<T extends { id: string; schoolId?: st
         return [...list];
       };
 
-      const needsLegacyScan = schoolId === DEFAULT_SCHOOL_ID && !isLegacySchoolIdBackfillDone(colName);
+      const isMasterSession = isMasterAdminEmail(auth.currentUser?.email);
+      const needsLegacyScan =
+        isMasterSession && schoolId === DEFAULT_SCHOOL_ID && !isLegacySchoolIdBackfillDone(colName);
       if (needsLegacyScan) {
         return await runLegacyScan();
       }
@@ -394,8 +378,8 @@ async function querySchoolScopedCollection<T extends { id: string; schoolId?: st
         list.push(mapped);
       });
 
-      // Se a consulta filtrada da escola padrão vier vazia, faz varredura retroativa de segurança para resgatar docs sem schoolId
-      if (list.length === 0 && schoolId === DEFAULT_SCHOOL_ID) {
+      // Varredura retroativa sem filtro é restrita ao Master Global (regras Multi-Tenant exigem filtro schoolId para equipe escolar)
+      if (list.length === 0 && isMasterSession && schoolId === DEFAULT_SCHOOL_ID) {
         return await runLegacyScan();
       }
 
@@ -416,7 +400,7 @@ async function querySchoolScopedCollection<T extends { id: string; schoolId?: st
  * para a arquitetura escalável em subcoleções (schools/{schoolId}/ocorrencias/{id}), eliminando o limite de 1 MB.
  */
 async function migrateLegacyOcorrenciasToSubcollections(schoolId: string, legacyData: any): Promise<void> {
-  if (!legacyData || migratedSchoolsOcorrencias.has(schoolId)) return;
+  if (isDemoModeActive() || !legacyData || migratedSchoolsOcorrencias.has(schoolId)) return;
   migratedSchoolsOcorrencias.add(schoolId);
   try {
     const cleanSchoolId = sanitizeDocId(schoolId);
@@ -427,11 +411,19 @@ async function migrateLegacyOcorrenciasToSubcollections(schoolId: string, legacy
       migratedFromLegacy: true,
       updatedAt: new Date().toISOString(),
     });
+    if (isDemoModeActive()) {
+      migratedSchoolsOcorrencias.delete(schoolId);
+      return;
+    }
     await setDoc(doc(db, 'schools', cleanSchoolId, 'module_config', 'ocorrencias'), configPayload, { merge: true });
 
     const regList = Array.isArray(registros) ? registros : [];
     const chunkSize = 400;
     for (let i = 0; i < regList.length; i += chunkSize) {
+      if (isDemoModeActive()) {
+        migratedSchoolsOcorrencias.delete(schoolId);
+        return;
+      }
       const batch = writeBatch(db);
       for (const reg of regList.slice(i, i + chunkSize)) {
         const regId = reg.id || `#OC-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -442,11 +434,19 @@ async function migrateLegacyOcorrenciasToSubcollections(schoolId: string, legacy
           { merge: true }
         );
       }
+      if (isDemoModeActive()) {
+        migratedSchoolsOcorrencias.delete(schoolId);
+        return;
+      }
       await batch.commit();
     }
 
     const tratList = Array.isArray(tratativasFamilia) ? tratativasFamilia : [];
     for (let i = 0; i < tratList.length; i += chunkSize) {
+      if (isDemoModeActive()) {
+        migratedSchoolsOcorrencias.delete(schoolId);
+        return;
+      }
       const batch = writeBatch(db);
       for (let idx = 0; idx < tratList.slice(i, i + chunkSize).length; idx++) {
         const t = tratList[i + idx];
@@ -457,6 +457,10 @@ async function migrateLegacyOcorrenciasToSubcollections(schoolId: string, legacy
           sanitizeForFirestore({ ...t, id: tId, schoolId: cleanSchoolId }),
           { merge: true }
         );
+      }
+      if (isDemoModeActive()) {
+        migratedSchoolsOcorrencias.delete(schoolId);
+        return;
       }
       await batch.commit();
     }
@@ -471,7 +475,7 @@ async function migrateLegacyOcorrenciasToSubcollections(schoolId: string, legacy
  * para a arquitetura escalável em subcoleções (schools/{schoolId}/tablets_agendamentos/{id}).
  */
 async function migrateLegacyTabletsToSubcollections(schoolId: string, legacyData: any): Promise<void> {
-  if (!legacyData || migratedSchoolsTablets.has(schoolId)) return;
+  if (isDemoModeActive() || !legacyData || migratedSchoolsTablets.has(schoolId)) return;
   migratedSchoolsTablets.add(schoolId);
   try {
     const cleanSchoolId = sanitizeDocId(schoolId);
@@ -482,11 +486,19 @@ async function migrateLegacyTabletsToSubcollections(schoolId: string, legacyData
       migratedFromLegacy: true,
       updatedAt: new Date().toISOString(),
     });
+    if (isDemoModeActive()) {
+      migratedSchoolsTablets.delete(schoolId);
+      return;
+    }
     await setDoc(doc(db, 'schools', cleanSchoolId, 'module_config', 'tablets'), configPayload, { merge: true });
 
     const agList = Array.isArray(agendamentos) ? agendamentos : [];
     const chunkSize = 400;
     for (let i = 0; i < agList.length; i += chunkSize) {
+      if (isDemoModeActive()) {
+        migratedSchoolsTablets.delete(schoolId);
+        return;
+      }
       const batch = writeBatch(db);
       for (let idx = 0; idx < agList.slice(i, i + chunkSize).length; idx++) {
         const ag = agList[i + idx];
@@ -497,6 +509,10 @@ async function migrateLegacyTabletsToSubcollections(schoolId: string, legacyData
           sanitizeForFirestore({ ...ag, id: agId, schoolId: cleanSchoolId }),
           { merge: true }
         );
+      }
+      if (isDemoModeActive()) {
+        migratedSchoolsTablets.delete(schoolId);
+        return;
       }
       await batch.commit();
     }
@@ -510,6 +526,7 @@ export const firestoreService = {
   clearReadCache(): void {
     collectionCache.clear();
     docCache.clear();
+    inFlightRequests.clear();
     quotaExceededUntil = 0;
   },
 
@@ -519,6 +536,9 @@ export const firestoreService = {
 
   // === SCHOOLS (Unidades Escolares cadastradas no sistema SaaS) ===
   async getSchools(): Promise<School[]> {
+    if (isDemoModeActive()) {
+      return [...getDemoStore().schools];
+    }
     const cacheKey = 'schools:all';
     const cached = getCachedCollection<School>(cacheKey);
     if (cached) return [...cached];
@@ -529,7 +549,7 @@ export const firestoreService = {
         const snap = await getDocs(collection(db, 'schools'));
         const list: School[] = [];
         snap.forEach(d => {
-          if (d.id !== 'emeb-cecilia-meireles') {
+          if (!isLegacyRemovedSchoolId(d.id)) {
             list.push({ id: d.id, ...d.data() } as School);
           }
         });
@@ -540,6 +560,20 @@ export const firestoreService = {
         setCachedCollection(cacheKey, sorted);
         return sorted;
       } catch (e) {
+        // Usuários escolares sob regras Multi-Tenant estritas leem diretamente o documento da própria escola
+        try {
+          const activeId =
+            (typeof window !== 'undefined' && window.localStorage.getItem('sigaescola_active_school_id')) ||
+            DEFAULT_SCHOOL_ID;
+          const ownSnap = await getDoc(doc(db, 'schools', activeId));
+          if (ownSnap.exists()) {
+            const single = [{ id: ownSnap.id, ...ownSnap.data() } as School];
+            setCachedCollection(cacheKey, single);
+            return single;
+          }
+        } catch {
+          // Segue fallback local padrão
+        }
         markQuotaExceededIfApplicable(e);
         console.warn('Erro ao buscar escolas do Firestore:', e);
         return DEFAULT_SCHOOLS;
@@ -548,6 +582,14 @@ export const firestoreService = {
   },
 
   async saveSchool(school: School): Promise<void> {
+    syncSchoolArchivedYears(school);
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const idx = store.schools.findIndex(s => s.id === school.id);
+      if (idx >= 0) store.schools[idx] = { ...school };
+      else store.schools.push({ ...school });
+      return;
+    }
     const cleanId = sanitizeDocId(school.id);
     const path = `schools/${cleanId}`;
     try {
@@ -563,6 +605,13 @@ export const firestoreService = {
   },
 
   async deleteSchool(schoolId: string): Promise<void> {
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      if (store.schools.length > 1) {
+        store.schools = store.schools.filter(s => s.id !== schoolId);
+      }
+      return;
+    }
     const cleanId = sanitizeDocId(schoolId);
     const path = `schools/${cleanId}`;
     try {
@@ -573,24 +622,202 @@ export const firestoreService = {
     }
   },
 
-  // === USERS (Isolamento por schoolId via query server-side) ===
+  // === USERS (Isolamento por schoolId + Login Exclusivo Google + Vínculo Automático de UID) ===
   async getUsers(schoolId?: string): Promise<UserAccount[]> {
+    if (isDemoModeActive()) {
+      return [...getDemoStore().users].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    }
     const list = await querySchoolScopedCollection<UserAccount>('users', schoolId);
     const cleaned = list.filter(
-      u => !u.id.includes('cecilia') && !u.id.includes('usr-cec') && u.id !== 'usr-admin-arlindo'
+      u => !u.id.includes('cecilia') && !u.id.includes('usr-cec') && u.id !== 'usr-admin-arlindo' && u.id !== 'usr-master'
     );
     const filtered = schoolId
       ? cleaned.filter(u =>
           !u.isUniversal &&
           u.role !== 'super_admin' &&
-          u.id !== 'usr-master' &&
           (u.schoolId || DEFAULT_SCHOOL_ID) === schoolId
         )
       : cleaned;
-    return filtered.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+
+    // Deduplica pares (pré-cadastro + documento vinculado por UID) pelo mesmo e-mail Google DENTRO do mesmo ano letivo,
+    // preservando o histórico da equipe de 2026 sem colidir com a equipe renovada/cadastrada em 2027.
+    const linkedFromIds = new Set<string>();
+    for (const u of filtered) {
+      if (u.linkedFromId) linkedFromIds.add(u.linkedFromId);
+    }
+
+    const byEmailAndYear = new Map<string, UserAccount>();
+    const withoutEmail: UserAccount[] = [];
+    for (const u of filtered) {
+      if (linkedFromIds.has(u.id)) continue;
+      const normEmail = normalizeEmail(u.email);
+      if (!normEmail) {
+        withoutEmail.push(u);
+        continue;
+      }
+      const effectiveYear = u.anoLetivo !== undefined ? normalizeAcademicYear(u.anoLetivo) : DEFAULT_ACADEMIC_YEAR;
+      const dedupKey = `${normEmail}__${effectiveYear}`;
+      const existing = byEmailAndYear.get(dedupKey);
+      if (!existing) {
+        byEmailAndYear.set(dedupKey, { ...u, email: normEmail });
+      } else {
+        const newHasUid = !!u.uid || u.id === u.uid;
+        const oldHasUid = !!existing.uid || existing.id === existing.uid;
+        if (newHasUid && !oldHasUid) {
+          byEmailAndYear.set(dedupKey, { ...u, email: normEmail });
+        }
+      }
+    }
+
+    return [...Array.from(byEmailAndYear.values()), ...withoutEmail].sort((a, b) =>
+      a.name.localeCompare(b.name, 'pt-BR')
+    );
+  },
+
+  async resolveGoogleUserLogin(
+    uid: string,
+    rawEmail: string,
+    displayName?: string | null
+  ): Promise<{
+    authorized: boolean;
+    user?: UserAccount;
+    linkedNow?: boolean;
+    reason?: 'not_registered' | 'inactive' | 'error';
+  }> {
+    const normalizedEmail = normalizeEmail(rawEmail);
+    if (!uid || !normalizedEmail) {
+      return { authorized: false, reason: 'not_registered' };
+    }
+
+    const nowIso = new Date().toISOString();
+    const roleLabelFor = (role: UserAccount['role']): string => {
+      switch (role) {
+        case 'super_admin': return 'Proprietário / Admin Universal (SaaS)';
+        case 'admin_escola':
+        case 'admin': return 'Administrador da Unidade Escolar';
+        case 'gestao_paac': return 'Coordenação Pedagógica / PAAC';
+        case 'aoe': return 'Agente de Organização Escolar (AOE)';
+        case 'professor': return 'Professor(a) / Docente';
+        default: return 'Usuário Escolar';
+      }
+    };
+
+    try {
+      // 1. Verifica se já existe documento /users/{uid} vinculado ao usuário autenticado
+      const uidRef = doc(db, 'users', uid);
+      const uidSnap = await getDoc(uidRef);
+      if (uidSnap.exists()) {
+        const data = uidSnap.data() as UserAccount;
+        const docEmail = normalizeEmail(data.email || data.username);
+        if (data.active === false) {
+          return { authorized: false, reason: 'inactive' };
+        }
+        if (docEmail && docEmail.includes('@') && docEmail !== normalizedEmail && !isMasterAdminEmail(normalizedEmail)) {
+          return { authorized: false, reason: 'not_registered' };
+        }
+        const resolved: UserAccount = {
+          ...data,
+          id: uid,
+          uid,
+          email: normalizedEmail,
+          lastLogin: nowIso,
+        };
+        setDoc(uidRef, sanitizeForFirestore({ lastLogin: nowIso, uid, email: normalizedEmail }), { merge: true }).catch(() => {});
+        invalidateCollectionCache('users');
+        return { authorized: true, user: resolved, linkedNow: false };
+      }
+
+      // 2. Proprietário Master Global (bootstrap automático caso ainda não exista /users/{uid})
+      if (isMasterAdminEmail(normalizedEmail)) {
+        const masterUser: UserAccount = {
+          id: uid,
+          uid,
+          name: displayName?.trim() || 'Proprietário (Painel Master Global)',
+          username: normalizedEmail,
+          email: normalizedEmail,
+          role: 'super_admin',
+          roleLabel: roleLabelFor('super_admin'),
+          active: true,
+          isUniversal: true,
+          createdAt: nowIso,
+          lastLogin: nowIso,
+        };
+        await setDoc(uidRef, sanitizeForFirestore(masterUser), { merge: true });
+        invalidateCollectionCache('users');
+        return { authorized: true, user: masterUser, linkedNow: true };
+      }
+
+      // 3. Primeiro acesso: busca pré-cadastro ativo pelo e-mail Google normalizado
+      const qEmail = query(collection(db, 'users'), where('email', '==', normalizedEmail));
+      const snap = await getDocs(qEmail);
+      const activeMatches: { id: string; data: UserAccount }[] = [];
+      let foundInactive = false;
+
+      snap.forEach(d => {
+        const data = d.data() as UserAccount;
+        if (data.active === false) {
+          foundInactive = true;
+        } else {
+          activeMatches.push({ id: d.id, data });
+        }
+      });
+
+      if (activeMatches.length === 0) {
+        return { authorized: false, reason: foundInactive ? 'inactive' : 'not_registered' };
+      }
+
+      const preMatch = activeMatches[0];
+      const isSuper = preMatch.data.role === 'super_admin' || preMatch.data.isUniversal === true;
+      const linkedUser: UserAccount = {
+        ...preMatch.data,
+        id: uid,
+        uid,
+        linkedFromId: preMatch.id,
+        email: normalizedEmail,
+        username: preMatch.data.username || normalizedEmail,
+        name: preMatch.data.name || displayName?.trim() || normalizedEmail.split('@')[0],
+        role: preMatch.data.role,
+        roleLabel: preMatch.data.roleLabel || roleLabelFor(preMatch.data.role),
+        active: true,
+        schoolId: isSuper ? undefined : (preMatch.data.schoolId || DEFAULT_SCHOOL_ID),
+        defaultSchoolId: isSuper ? (preMatch.data.defaultSchoolId || preMatch.data.schoolId || undefined) : undefined,
+        isUniversal: isSuper ? true : undefined,
+        createdAt: preMatch.data.createdAt || nowIso,
+        lastLogin: nowIso,
+      };
+
+      await setDoc(uidRef, sanitizeForFirestore(linkedUser));
+      invalidateCollectionCache('users');
+      return { authorized: true, user: linkedUser, linkedNow: true };
+    } catch (e) {
+      markQuotaExceededIfApplicable(e);
+      console.error('Erro ao validar e-mail Google no Firestore:', e);
+      return { authorized: false, reason: 'error' };
+    }
+  },
+
+  async saveMasterDefaultSchool(uid: string, defaultSchoolId: string | null): Promise<void> {
+    if (isDemoModeActive()) return;
+    if (!uid) return;
+    const cleanUid = sanitizeDocId(uid);
+    const path = `users/${cleanUid}`;
+    try {
+      const cleanSchool = defaultSchoolId ? sanitizeDocId(defaultSchoolId) : null;
+      await trackFirestoreWrite(
+        setDoc(
+          doc(db, 'users', cleanUid),
+          sanitizeForFirestore({ defaultSchoolId: cleanSchool }),
+          { merge: true }
+        )
+      );
+      invalidateCollectionCache('users');
+    } catch (e) {
+      handleFirestoreError(e, OperationType.WRITE, path);
+    }
   },
 
   async getMasterUserDoc(): Promise<UserAccount | null> {
+    if (isDemoModeActive()) return null;
     if (isWithinQuotaCooldown()) return null;
     try {
       const snap = await getDoc(doc(db, 'users', 'usr-master'));
@@ -605,47 +832,111 @@ export const firestoreService = {
   },
 
   async saveUser(user: UserAccount, schoolId?: string): Promise<void> {
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const idx = store.users.findIndex(u => u.id === user.id);
+      const copy = { ...user, schoolId: DEMO_SCHOOL_ID };
+      if (idx >= 0) store.users[idx] = copy;
+      else store.users.push(copy);
+      return;
+    }
     const cleanId = sanitizeDocId(user.id);
     const path = `users/${cleanId}`;
     try {
       const isMaster = cleanId === 'usr-master' || user.role === 'super_admin' || user.isUniversal === true;
-      const withSchool = {
+      const normalizedEmail = user.email ? normalizeEmail(user.email) : undefined;
+      const cleanDefaultSchool = isMaster
+        ? (user.defaultSchoolId ? sanitizeDocId(user.defaultSchoolId) : null)
+        : undefined;
+      const withSchool: UserAccount = {
         ...user,
         id: cleanId,
+        email: normalizedEmail,
+        username: normalizedEmail || user.username,
         schoolId: isMaster ? undefined : (user.schoolId || schoolId || DEFAULT_SCHOOL_ID),
+        defaultSchoolId: cleanDefaultSchool as string | undefined,
+        isUniversal: isMaster ? true : undefined,
       };
+      delete (withSchool as any).pin;
+
       await setDoc(doc(db, 'users', cleanId), sanitizeForFirestore(withSchool), { merge: true });
+
+      // Se o usuário já vinculou seu UID a partir de um pré-cadastro, mantém o documento original sincronizado
+      if (user.linkedFromId && user.linkedFromId !== cleanId) {
+        const cleanPreId = sanitizeDocId(user.linkedFromId);
+        const mirrored = {
+          ...withSchool,
+          id: cleanPreId,
+          uid: user.uid || cleanId,
+        };
+        setDoc(doc(db, 'users', cleanPreId), sanitizeForFirestore(mirrored), { merge: true }).catch(() => {});
+      }
+
       invalidateCollectionCache('users');
     } catch (e) {
       handleFirestoreError(e, OperationType.WRITE, path);
     }
   },
 
-  async deleteUser(userId: string): Promise<void> {
+  async deleteUser(userId: string, linkedFromId?: string): Promise<void> {
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      store.users = store.users.filter(u => u.id !== userId && u.id !== linkedFromId);
+      return;
+    }
     const cleanId = sanitizeDocId(userId);
     const path = `users/${cleanId}`;
     try {
       await deleteDoc(doc(db, 'users', cleanId));
+      if (linkedFromId && linkedFromId !== cleanId) {
+        deleteDoc(doc(db, 'users', sanitizeDocId(linkedFromId))).catch(() => {});
+      }
       invalidateCollectionCache('users');
     } catch (e) {
       handleFirestoreError(e, OperationType.DELETE, path);
     }
   },
 
-  // === CLASSES (Isolamento Multi-Tenant Server-Side) ===
-  async getClasses(schoolId?: string): Promise<SchoolClass[]> {
+  // === CLASSES (Isolamento Multi-Tenant + Ano Letivo) ===
+  async getClasses(schoolId?: string, academicYear?: number): Promise<SchoolClass[]> {
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const list = store.classesByYear?.[targetYear] ?? (targetYear === 2026 ? store.classes : []);
+      return [...list].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    }
     const list = await querySchoolScopedCollection<SchoolClass>('classes', schoolId);
-    return list.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    return list
+      .filter(c => matchesAcademicYear(c.anoLetivo, targetYear))
+      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
   },
 
-  async saveClass(cls: SchoolClass, schoolId?: string): Promise<void> {
+  async saveClass(cls: SchoolClass, schoolId?: string, academicYear?: number): Promise<void> {
+    const year = normalizeAcademicYear(cls.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    const targetSchoolId = isDemoModeActive() ? DEMO_SCHOOL_ID : (cls.schoolId || schoolId || DEFAULT_SCHOOL_ID);
+    if (!assertAcademicYearWritable(targetSchoolId, year, 'Salvar turma')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      if (!store.classesByYear) store.classesByYear = { 2026: [...store.classes], 2027: [] };
+      const yearList = [...(store.classesByYear[year] || [])];
+      const copy: SchoolClass = { ...cls, schoolId: DEMO_SCHOOL_ID, anoLetivo: year };
+      const idx = yearList.findIndex(c => c.id === copy.id);
+      if (idx >= 0) yearList[idx] = copy;
+      else yearList.push(copy);
+      store.classesByYear[year] = yearList;
+      if (year === getActiveAcademicYear()) {
+        store.classes = [...yearList];
+      }
+      return;
+    }
     const cleanId = sanitizeDocId(cls.id);
     const path = `classes/${cleanId}`;
     try {
       const withSchool = {
         ...cls,
         id: cleanId,
-        schoolId: cls.schoolId || schoolId || DEFAULT_SCHOOL_ID
+        schoolId: targetSchoolId,
+        anoLetivo: year,
       };
       await setDoc(doc(db, 'classes', cleanId), sanitizeForFirestore(withSchool), { merge: true });
       invalidateCollectionCache('classes');
@@ -654,7 +945,18 @@ export const firestoreService = {
     }
   },
 
-  async deleteClass(clsId: string): Promise<void> {
+  async deleteClass(clsId: string, academicYear?: number): Promise<void> {
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(undefined, targetYear, 'Excluir turma')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      if (!store.classesByYear) store.classesByYear = { 2026: [...store.classes], 2027: [] };
+      store.classesByYear[targetYear] = (store.classesByYear[targetYear] || []).filter(c => c.id !== clsId);
+      if (targetYear === getActiveAcademicYear()) {
+        store.classes = [...store.classesByYear[targetYear]];
+      }
+      return;
+    }
     const cleanId = sanitizeDocId(clsId);
     const path = `classes/${cleanId}`;
     try {
@@ -665,20 +967,46 @@ export const firestoreService = {
     }
   },
 
-  // === STUDENTS (Isolamento Multi-Tenant Server-Side) ===
-  async getStudents(schoolId?: string): Promise<Student[]> {
+  // === STUDENTS (Isolamento Multi-Tenant + Ano Letivo) ===
+  async getStudents(schoolId?: string, academicYear?: number): Promise<Student[]> {
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const list = store.studentsByYear?.[targetYear] ?? (targetYear === 2026 ? store.students : []);
+      return [...list].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    }
     const list = await querySchoolScopedCollection<Student>('students', schoolId);
-    return list.sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    return list
+      .filter(s => matchesAcademicYear(s.anoLetivo, targetYear))
+      .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
   },
 
-  async saveStudent(student: Student, schoolId?: string): Promise<void> {
+  async saveStudent(student: Student, schoolId?: string, academicYear?: number): Promise<void> {
+    const year = normalizeAcademicYear(student.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    const targetSchoolId = isDemoModeActive() ? DEMO_SCHOOL_ID : (student.schoolId || schoolId || DEFAULT_SCHOOL_ID);
+    if (!assertAcademicYearWritable(targetSchoolId, year, 'Salvar estudante')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      if (!store.studentsByYear) store.studentsByYear = { 2026: [...store.students], 2027: [] };
+      const yearList = [...(store.studentsByYear[year] || [])];
+      const copy: Student = { ...student, schoolId: DEMO_SCHOOL_ID, anoLetivo: year };
+      const idx = yearList.findIndex(s => s.id === copy.id);
+      if (idx >= 0) yearList[idx] = copy;
+      else yearList.push(copy);
+      store.studentsByYear[year] = yearList;
+      if (year === getActiveAcademicYear()) {
+        store.students = [...yearList];
+      }
+      return;
+    }
     const cleanId = sanitizeDocId(student.id);
     const path = `students/${cleanId}`;
     try {
       const cleanData = sanitizeForFirestore({
         ...student,
         id: cleanId,
-        schoolId: student.schoolId || schoolId || DEFAULT_SCHOOL_ID
+        schoolId: targetSchoolId,
+        anoLetivo: year,
       });
       await setDoc(doc(db, 'students', cleanId), cleanData, { merge: true });
       invalidateCollectionCache('students');
@@ -687,7 +1015,18 @@ export const firestoreService = {
     }
   },
 
-  async deleteStudent(studentId: string): Promise<void> {
+  async deleteStudent(studentId: string, academicYear?: number): Promise<void> {
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(undefined, targetYear, 'Excluir estudante')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      if (!store.studentsByYear) store.studentsByYear = { 2026: [...store.students], 2027: [] };
+      store.studentsByYear[targetYear] = (store.studentsByYear[targetYear] || []).filter(s => s.id !== studentId);
+      if (targetYear === getActiveAcademicYear()) {
+        store.students = [...store.studentsByYear[targetYear]];
+      }
+      return;
+    }
     const cleanId = sanitizeDocId(studentId);
     const path = `students/${cleanId}`;
     try {
@@ -698,8 +1037,98 @@ export const firestoreService = {
     }
   },
 
-  async batchSaveStudents(students: Student[], schoolId?: string): Promise<void> {
+  /**
+   * Remove definitivamente todos os estudantes de um ano letivo futuro (>= 2027) de uma escola específica.
+   * Proteção estrita: nunca exclui documentos de 2026 nem documentos legados sem campo `anoLetivo`.
+   */
+  async purgeStudentsByAcademicYear(
+    schoolId: string,
+    targetYear: number
+  ): Promise<{ deletedCount: number; deletedIds: string[] }> {
+    const normalizedYear = normalizeAcademicYear(targetYear);
+    if (normalizedYear <= DEFAULT_ACADEMIC_YEAR) {
+      throw new Error('Operação bloqueada: a exclusão em lote de estudantes não é permitida para o ano letivo 2026.');
+    }
+    const targetSchoolId = isDemoModeActive()
+      ? DEMO_SCHOOL_ID
+      : (schoolId || DEFAULT_SCHOOL_ID);
+
+    if (!assertAcademicYearWritable(targetSchoolId, normalizedYear, `Excluir todos os estudantes de ${normalizedYear}`)) {
+      return { deletedCount: 0, deletedIds: [] };
+    }
+
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      if (!store.studentsByYear) store.studentsByYear = { 2026: [...store.students], 2027: [] };
+      const existing = store.studentsByYear[normalizedYear] || [];
+      const deletedIds = existing.map(s => s.id);
+      store.studentsByYear[normalizedYear] = [];
+      if (getActiveAcademicYear() === normalizedYear) {
+        store.students = [];
+      }
+      return { deletedCount: deletedIds.length, deletedIds };
+    }
+
+    const colRef = collection(db, 'students');
+    const q = query(colRef, where('schoolId', '==', targetSchoolId));
+    try {
+      const snapshot = await getDocs(q);
+      const docsToDelete: Array<{ id: string; ref: ReturnType<typeof doc> }> = [];
+      snapshot.forEach(d => {
+        const raw = d.data() as any;
+        const docSchoolId = typeof raw?.schoolId === 'string' ? raw.schoolId.trim() : '';
+        // Regra estrita: exige schoolId exato E anoLetivo explicitamente igual ao ano alvo (>= 2027)
+        if (
+          docSchoolId === targetSchoolId &&
+          raw?.anoLetivo !== undefined &&
+          raw?.anoLetivo !== null &&
+          raw?.anoLetivo !== '' &&
+          Number(raw.anoLetivo) === normalizedYear
+        ) {
+          docsToDelete.push({ id: d.id, ref: d.ref });
+        }
+      });
+
+      const chunkSize = 450;
+      for (let i = 0; i < docsToDelete.length; i += chunkSize) {
+        const chunk = docsToDelete.slice(i, i + chunkSize);
+        const batch = writeBatch(db);
+        for (const item of chunk) {
+          batch.delete(item.ref);
+        }
+        await trackFirestoreWrite(batch.commit());
+      }
+
+      invalidateCollectionCache('students');
+      return {
+        deletedCount: docsToDelete.length,
+        deletedIds: docsToDelete.map(d => d.id),
+      };
+    } catch (e) {
+      handleFirestoreError(e, OperationType.DELETE, `students?schoolId=${targetSchoolId}&anoLetivo=${normalizedYear}`);
+      return { deletedCount: 0, deletedIds: [] };
+    }
+  },
+
+  async batchSaveStudents(students: Student[], schoolId?: string, academicYear?: number): Promise<void> {
     if (!students || students.length === 0) return;
+    const defaultYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    const guardSchoolId = isDemoModeActive() ? DEMO_SCHOOL_ID : (schoolId || students[0]?.schoolId || DEFAULT_SCHOOL_ID);
+    if (!assertAcademicYearWritable(guardSchoolId, defaultYear, 'Salvar lote de estudantes')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      if (!store.studentsByYear) store.studentsByYear = { 2026: [...store.students], 2027: [] };
+      const byId = new Map((store.studentsByYear[defaultYear] || []).map(s => [s.id, s]));
+      for (const s of students) {
+        byId.set(s.id, { ...s, schoolId: DEMO_SCHOOL_ID, anoLetivo: defaultYear });
+      }
+      const nextList = Array.from(byId.values());
+      store.studentsByYear[defaultYear] = nextList;
+      if (defaultYear === getActiveAcademicYear()) {
+        store.students = [...nextList];
+      }
+      return;
+    }
     try {
       const chunkSize = 450;
       for (let i = 0; i < students.length; i += chunkSize) {
@@ -710,7 +1139,8 @@ export const firestoreService = {
             ...s,
             id: cleanId,
             name: String(s.name || 'Estudante').trim().slice(0, 200) || 'Estudante',
-            schoolId: String(s.schoolId || schoolId || DEFAULT_SCHOOL_ID).slice(0, 100)
+            schoolId: String(s.schoolId || schoolId || DEFAULT_SCHOOL_ID).slice(0, 100),
+            anoLetivo: normalizeAcademicYear(s.anoLetivo ?? defaultYear),
           });
           return { cleanId, cleanData };
         });
@@ -739,97 +1169,293 @@ export const firestoreService = {
     }
   },
 
-  // === ATTENDANCE RECORDS (Isolamento Multi-Tenant + Tempo Real) ===
-  async getAttendanceRecords(date?: string, schoolId?: string, forceRefresh = false): Promise<AttendanceRecord[]> {
+  // === ATTENDANCE RECORDS (Isolamento Multi-Tenant + Ano Letivo + Formato Consolidado 2027+) ===
+  // Para anoLetivo >= 2027: 1 documento por turma/dia (ID `${anoLetivo}_${classId}_${date}`, format: 'class_day_v2').
+  // Para anoLetivo <= 2026: mantém 100% retrocompatibilidade com 1 documento por aluno/dia.
+  buildConsolidatedAttendanceDocId(
+    anoLetivo: number,
+    schoolId: string,
+    classId: string,
+    dateStr: string
+  ): string {
+    const cleanYear = normalizeAcademicYear(anoLetivo);
+    const cleanDate = (normalizeDateStr(dateStr) || dateStr || new Date().toISOString().split('T')[0]).slice(0, 40);
+    const cleanClassId = String(classId || 'turma').trim();
+    const cleanSchool = String(schoolId || DEFAULT_SCHOOL_ID).trim();
+    const rawId =
+      cleanSchool === DEFAULT_SCHOOL_ID
+        ? `${cleanYear}_${cleanClassId}_${cleanDate}`
+        : `${cleanYear}_${cleanSchool}_${cleanClassId}_${cleanDate}`;
+    return sanitizeDocId(rawId);
+  },
+
+  expandAttendanceDocument(id: string, raw: any): AttendanceRecord[] {
+    if (!raw || typeof raw !== 'object') return [];
+    const cleanDate = normalizeDateStr(raw.date) || raw.date || '';
+    const docSchoolId =
+      typeof raw.schoolId === 'string' && raw.schoolId.trim() ? raw.schoolId.trim() : DEFAULT_SCHOOL_ID;
+    const docYear = normalizeAcademicYear(raw.anoLetivo);
+
+    // Formato consolidado 2027+: 1 documento por turma/dia contendo mapa `records`
+    if (raw.format === 'class_day_v2' && raw.records && typeof raw.records === 'object') {
+      const expanded: AttendanceRecord[] = [];
+      for (const [entryKey, entryVal] of Object.entries(
+        raw.records as Record<string, ConsolidatedAttendanceStudentEntry>
+      )) {
+        if (!entryVal || typeof entryVal !== 'object') continue;
+        const studentId = String(entryVal.studentId || entryKey).trim();
+        if (!studentId) continue;
+        expanded.push({
+          id: sanitizeDocId(`att-${docSchoolId}-${studentId}-${cleanDate}`),
+          studentId,
+          studentName: String(entryVal.studentName || 'Estudante'),
+          classId: String(raw.classId || 'turma'),
+          className: raw.className ? String(raw.className) : undefined,
+          date: cleanDate,
+          status: entryVal.status || 'presente',
+          durationDays: entryVal.durationDays,
+          justification: entryVal.justification,
+          justificationDays: entryVal.justificationDays,
+          justificationDayCurrent: entryVal.justificationDayCurrent,
+          justificationDaysRemaining: entryVal.justificationDaysRemaining,
+          justificationStartDate: entryVal.justificationStartDate,
+          justificationEndDate: entryVal.justificationEndDate,
+          medicalCertificate: entryVal.medicalCertificate,
+          medicalDays: entryVal.medicalDays,
+          medicalDayCurrent: entryVal.medicalDayCurrent,
+          medicalDaysRemaining: entryVal.medicalDaysRemaining,
+          medicalStartDate: entryVal.medicalStartDate,
+          medicalEndDate: entryVal.medicalEndDate,
+          isCountedAsAbsence: entryVal.isCountedAsAbsence,
+          recordedBy: entryVal.recordedBy || raw.updatedBy || 'Equipe Escolar',
+          recordedAt: entryVal.recordedAt || raw.updatedAt,
+          schoolId: docSchoolId,
+          anoLetivo: docYear,
+        });
+      }
+      return expanded;
+    }
+
+    // Formato legado (2026): 1 documento por aluno/dia
+    return [
+      {
+        id,
+        ...(raw as AttendanceRecord),
+        date: cleanDate,
+      },
+    ];
+  },
+
+  async getAttendanceRecords(date?: string, schoolId?: string, forceRefresh = false, academicYear?: number): Promise<AttendanceRecord[]> {
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const rawList = store.attendanceByYear?.[targetYear] ?? (targetYear === 2026 ? store.attendance : []);
+      const deduped = deduplicateAttendanceRecords(rawList);
+      return date ? deduped.filter(r => isSameDay(r.date, date)) : deduped;
+    }
     if (forceRefresh) {
       invalidateCollectionCache('attendance_records');
     }
-    const list = await querySchoolScopedCollection<AttendanceRecord>(
+    const rawDocs = await querySchoolScopedCollection<any>(
       'attendance_records',
       schoolId,
-      (id, raw) => ({
-        id,
-        ...(raw as AttendanceRecord),
-        date: normalizeDateStr(raw?.date) || raw?.date,
-      })
+      (id, raw) => ({ __docId: id, __raw: raw })
     );
-    const deduped = deduplicateAttendanceRecords(list);
+    const flattened: AttendanceRecord[] = [];
+    for (const item of rawDocs) {
+      const expanded = firestoreService.expandAttendanceDocument(item.__docId, item.__raw);
+      for (const rec of expanded) {
+        if (matchesAcademicYear(rec.anoLetivo, targetYear)) {
+          flattened.push(rec);
+        }
+      }
+    }
+    const deduped = deduplicateAttendanceRecords(flattened);
     if (date) {
       return deduped.filter(r => isSameDay(r.date, date));
     }
     return deduped;
   },
 
+  /**
+   * Consulta sob demanda (getDocs) com suporte a cache local IndexedDB + atualização via evento
+   * `sigaescola-data-synced` (evita listener onSnapshot permanente em toda a coleção de frequência).
+   */
   subscribeAttendanceRecords(
     schoolId: string,
-    onUpdate: (records: AttendanceRecord[]) => void
+    onUpdate: (records: AttendanceRecord[]) => void,
+    academicYear?: number
   ): Unsubscribe {
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (isDemoModeActive()) {
+      return subscribeDemoAttendance(onUpdate, undefined, targetYear);
+    }
     if (!auth.currentUser || !auth.currentUser.emailVerified) {
       return () => {};
     }
     const targetSchoolId = schoolId || DEFAULT_SCHOOL_ID;
-    const colRef = collection(db, 'attendance_records');
-    const q = query(colRef, where('schoolId', '==', targetSchoolId));
-    const cacheKey = `attendance_records:${targetSchoolId}`;
+    let active = true;
 
-    // Para a escola legada padrão, garante uma varredura retroativa única para carimbar registros antigos sem schoolId
-    if (targetSchoolId === DEFAULT_SCHOOL_ID && !isLegacySchoolIdBackfillDone('attendance_records')) {
-      querySchoolScopedCollection<AttendanceRecord>('attendance_records', targetSchoolId, (id, raw) => ({
-        id,
-        ...(raw as AttendanceRecord),
-        date: normalizeDateStr(raw?.date) || raw?.date,
-      })).catch(() => {});
-    }
-
-    return onSnapshot(
-      q,
-      (snapshot) => {
-        const list: AttendanceRecord[] = [];
-        snapshot.forEach((d) => {
-          const raw = d.data() as any;
-          list.push({
-            id: d.id,
-            ...(raw as AttendanceRecord),
-            date: normalizeDateStr(raw?.date) || raw?.date,
-            schoolId: raw?.schoolId || targetSchoolId,
-          });
+    const loadOnDemand = (forceRefresh = false) => {
+      if (isDemoModeActive()) return;
+      firestoreService
+        .getAttendanceRecords(undefined, targetSchoolId, forceRefresh, targetYear)
+        .then(deduped => {
+          if (active && !isDemoModeActive()) onUpdate(deduped);
+        })
+        .catch(err => {
+          markQuotaExceededIfApplicable(err);
+          console.warn('Erro ao consultar attendance_records sob demanda:', err);
         });
-        const deduped = deduplicateAttendanceRecords(list);
-        if (deduped.length > 0) {
-          setCachedCollection(cacheKey, deduped);
-        } else {
-          invalidateCollectionCache('attendance_records');
-        }
-        onUpdate(deduped);
-      },
-      (err) => {
-        markQuotaExceededIfApplicable(err);
-        console.warn('Erro no listener em tempo real de attendance_records:', err);
+    };
+
+    loadOnDemand(false);
+
+    const handleSync = (ev: Event) => {
+      if (!active || isDemoModeActive()) return;
+      const detail = (ev as CustomEvent)?.detail || {};
+      if (detail.scope === 'full' && detail.forceServer === true) {
+        loadOnDemand(true);
       }
-    );
+    };
+    window.addEventListener('sigaescola-data-synced', handleSync);
+
+    return () => {
+      active = false;
+      window.removeEventListener('sigaescola-data-synced', handleSync);
+    };
   },
 
-  async batchSaveAttendance(records: AttendanceRecord[], schoolId?: string): Promise<void> {
+  async batchSaveAttendance(records: AttendanceRecord[], schoolId?: string, academicYear?: number): Promise<void> {
     if (!records || records.length === 0) return;
+    const defaultYear = normalizeAcademicYear(academicYear ?? records[0]?.anoLetivo ?? getActiveAcademicYear());
+    const guardSchoolId = isDemoModeActive() ? DEMO_SCHOOL_ID : (schoolId || records[0]?.schoolId || DEFAULT_SCHOOL_ID);
+    if (!assertAcademicYearWritable(guardSchoolId, defaultYear, 'Lançar frequência')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      if (!store.attendanceByYear) store.attendanceByYear = { 2026: [...store.attendance], 2027: [] };
+      const byId = new Map((store.attendanceByYear[defaultYear] || []).map(r => [r.id, r]));
+      for (const r of records) {
+        const cleanDate = normalizeDateStr(r.date) || r.date;
+        byId.set(r.id, {
+          ...r,
+          date: cleanDate,
+          schoolId: DEMO_SCHOOL_ID,
+          anoLetivo: defaultYear,
+          recordedAt: r.recordedAt || new Date().toISOString(),
+        });
+      }
+      const nextList = deduplicateAttendanceRecords(Array.from(byId.values()));
+      store.attendanceByYear[defaultYear] = nextList;
+      if (defaultYear === getActiveAcademicYear()) {
+        store.attendance = [...nextList];
+      }
+      notifyDemoAttendanceUpdated();
+      return;
+    }
     const targetSchoolId = String(schoolId || DEFAULT_SCHOOL_ID).trim().slice(0, 100) || DEFAULT_SCHOOL_ID;
     const fallbackDate = new Date().toISOString().split('T')[0];
 
     try {
-      const chunkSize = 450;
-      let failedCount = 0;
-      let lastErr: unknown = null;
+      const legacyRecords: AttendanceRecord[] = [];
+      const consolidatedRecords: AttendanceRecord[] = [];
 
-      for (let i = 0; i < records.length; i += chunkSize) {
-        const chunk = records.slice(i, i + chunkSize);
-        const prepared = chunk.map(r => {
-          const cleanId = sanitizeDocId(r.id);
+      for (const r of records) {
+        const recYear = normalizeAcademicYear(r.anoLetivo ?? defaultYear);
+        if (recYear >= 2027) {
+          consolidatedRecords.push({ ...r, anoLetivo: recYear });
+        } else {
+          legacyRecords.push({ ...r, anoLetivo: recYear });
+        }
+      }
+
+      const docsToWrite: Array<{ cleanId: string; payload: Record<string, any> }> = [];
+
+      // 1. Formato consolidado 2027+: 1 documento por turma/dia (`${anoLetivo}_${classId}_${date}`)
+      if (consolidatedRecords.length > 0) {
+        const grouped = new Map<string, ConsolidatedAttendanceDayDoc>();
+        const nowIso = new Date().toISOString();
+
+        for (const r of consolidatedRecords) {
+          const recYear = normalizeAcademicYear(r.anoLetivo ?? defaultYear);
           const cleanDate = (normalizeDateStr(r.date) || r.date || fallbackDate).slice(0, 40);
-          const cleanStudentId = String(r.studentId || cleanId).trim().slice(0, 128) || cleanId;
           const cleanClassId = String(r.classId || r.className || 'turma').trim().slice(0, 128) || 'turma';
-          const cleanStatus = String(r.status || 'presente').trim().slice(0, 40) || 'presente';
           const cleanSchoolId = String(r.schoolId || targetSchoolId).trim().slice(0, 100) || targetSchoolId;
+          const docId = firestoreService.buildConsolidatedAttendanceDocId(
+            recYear,
+            cleanSchoolId,
+            cleanClassId,
+            cleanDate
+          );
 
-          const cleanRecord = sanitizeForFirestore({
+          const cleanStudentId = String(r.studentId || r.id).trim().slice(0, 128) || sanitizeDocId(r.id);
+          const studentMapKey = sanitizeDocId(cleanStudentId);
+
+          const entry: ConsolidatedAttendanceStudentEntry = {
+            studentId: cleanStudentId,
+            studentName: String(r.studentName || 'Estudante').trim().slice(0, 200) || 'Estudante',
+            status: (String(r.status || 'presente').trim().slice(0, 40) || 'presente') as AttendanceRecord['status'],
+            durationDays: r.durationDays,
+            justification: r.justification,
+            justificationDays: r.justificationDays,
+            justificationDayCurrent: r.justificationDayCurrent,
+            justificationDaysRemaining: r.justificationDaysRemaining,
+            justificationStartDate: r.justificationStartDate,
+            justificationEndDate: r.justificationEndDate,
+            medicalCertificate: r.medicalCertificate,
+            medicalDays: r.medicalDays,
+            medicalDayCurrent: r.medicalDayCurrent,
+            medicalDaysRemaining: r.medicalDaysRemaining,
+            medicalStartDate: r.medicalStartDate,
+            medicalEndDate: r.medicalEndDate,
+            isCountedAsAbsence: r.isCountedAsAbsence,
+            recordedBy: r.recordedBy || 'Equipe Escolar',
+            recordedAt: r.recordedAt || nowIso,
+          };
+
+          const existingDoc = grouped.get(docId);
+          if (existingDoc) {
+            existingDoc.records[studentMapKey] = entry;
+            if (r.className && !existingDoc.className) existingDoc.className = r.className;
+            existingDoc.updatedBy = r.recordedBy || existingDoc.updatedBy;
+            existingDoc.updatedAt = nowIso;
+          } else {
+            grouped.set(docId, {
+              id: docId,
+              format: 'class_day_v2',
+              schoolId: cleanSchoolId,
+              anoLetivo: recYear,
+              classId: cleanClassId,
+              className: r.className,
+              date: cleanDate,
+              records: { [studentMapKey]: entry },
+              updatedBy: r.recordedBy || 'Equipe Escolar',
+              updatedAt: nowIso,
+            });
+          }
+        }
+
+        for (const [cleanId, consolidatedDoc] of grouped.entries()) {
+          docsToWrite.push({
+            cleanId,
+            payload: sanitizeForFirestore(consolidatedDoc),
+          });
+        }
+      }
+
+      // 2. Formato legado (2026): 1 documento por aluno/dia (preserva 100% do comportamento de 2026)
+      for (const r of legacyRecords) {
+        const cleanId = sanitizeDocId(r.id);
+        const cleanDate = (normalizeDateStr(r.date) || r.date || fallbackDate).slice(0, 40);
+        const cleanStudentId = String(r.studentId || cleanId).trim().slice(0, 128) || cleanId;
+        const cleanClassId = String(r.classId || r.className || 'turma').trim().slice(0, 128) || 'turma';
+        const cleanStatus = String(r.status || 'presente').trim().slice(0, 40) || 'presente';
+        const cleanSchoolId = String(r.schoolId || targetSchoolId).trim().slice(0, 100) || targetSchoolId;
+
+        docsToWrite.push({
+          cleanId,
+          payload: sanitizeForFirestore({
             ...r,
             id: cleanId,
             studentId: cleanStudentId,
@@ -837,24 +1463,32 @@ export const firestoreService = {
             date: cleanDate,
             status: cleanStatus,
             schoolId: cleanSchoolId,
+            anoLetivo: normalizeAcademicYear(r.anoLetivo ?? defaultYear),
             recordedAt: r.recordedAt || new Date().toISOString(),
-          });
-          return { cleanId, cleanRecord };
+          }),
         });
+      }
 
+      const chunkSize = 450;
+      let failedCount = 0;
+      let lastErr: unknown = null;
+
+      for (let i = 0; i < docsToWrite.length; i += chunkSize) {
+        const chunk = docsToWrite.slice(i, i + chunkSize);
         try {
           const batch = writeBatch(db);
-          for (const item of prepared) {
-            batch.set(doc(db, 'attendance_records', item.cleanId), item.cleanRecord, { merge: true });
+          for (const item of chunk) {
+            batch.set(doc(db, 'attendance_records', item.cleanId), item.payload, { merge: true });
           }
-          await batch.commit();
+          await trackFirestoreWrite(batch.commit());
         } catch (batchErr) {
           lastErr = batchErr;
           markQuotaExceededIfApplicable(batchErr);
-          // Fallback individual para garantir gravação máxima caso um único doc rejeite
-          for (const item of prepared) {
+          for (const item of chunk) {
             try {
-              await setDoc(doc(db, 'attendance_records', item.cleanId), item.cleanRecord, { merge: true });
+              await trackFirestoreWrite(
+                setDoc(doc(db, 'attendance_records', item.cleanId), item.payload, { merge: true })
+              );
             } catch (singleErr) {
               failedCount++;
               lastErr = singleErr;
@@ -865,7 +1499,7 @@ export const firestoreService = {
       }
 
       invalidateCollectionCache('attendance_records');
-      if (failedCount > 0 && failedCount === records.length) {
+      if (failedCount > 0 && failedCount === docsToWrite.length) {
         throw lastErr || new Error('Não foi possível gravar os registros de frequência no Firestore.');
       }
     } catch (e) {
@@ -875,50 +1509,98 @@ export const firestoreService = {
     }
   },
 
-  async deleteAttendanceByDate(dateStr: string, classId?: string, schoolId?: string): Promise<number> {
+  async deleteAttendanceByDate(dateStr: string, classId?: string, schoolId?: string, academicYear?: number): Promise<number> {
     if (!dateStr) return 0;
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(schoolId, targetYear, 'Excluir chamada')) return 0;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      if (!store.attendanceByYear) store.attendanceByYear = { 2026: [...store.attendance], 2027: [] };
+      const currentList = store.attendanceByYear[targetYear] || [];
+      const before = currentList.length;
+      const cleanClass = classId ? classId.trim().toLowerCase() : null;
+      const nextList = currentList.filter(r => {
+        if (!isSameDay(r.date, dateStr)) return true;
+        if (!cleanClass) return false;
+        const rcId = (r.classId || '').trim().toLowerCase();
+        const rcName = (r.className || '').trim().toLowerCase();
+        return rcId !== cleanClass && rcName !== cleanClass;
+      });
+      store.attendanceByYear[targetYear] = nextList;
+      if (targetYear === getActiveAcademicYear()) {
+        store.attendance = [...nextList];
+      }
+      notifyDemoAttendanceUpdated();
+      return Math.max(0, before - nextList.length);
+    }
     try {
       const colRef = collection(db, 'attendance_records');
       const targetSchoolId = schoolId || DEFAULT_SCHOOL_ID;
-      // Para a escola padrão, consulta sem filtro apenas se ainda houver risco de docs legados sem schoolId
-      const q = targetSchoolId === DEFAULT_SCHOOL_ID
-        ? colRef
-        : query(colRef, where('schoolId', '==', targetSchoolId));
-      const snap = await getDocs(q);
+      const cleanDate = normalizeDateStr(dateStr) || dateStr.trim();
+      let snap;
+      try {
+        snap = await getDocs(
+          query(colRef, where('schoolId', '==', targetSchoolId), where('date', '==', cleanDate))
+        );
+      } catch (idxErr: any) {
+        if (idxErr?.code === 'failed-precondition') {
+          // Fallback Multi-Tenant seguro por índice simples (schoolId), filtrando a data em memória
+          snap = await getDocs(query(colRef, where('schoolId', '==', targetSchoolId)));
+        } else {
+          throw idxErr;
+        }
+      }
       const toDelete: string[] = [];
-      const cleanDate = normalizeDateStr(dateStr);
+      let deletedLogicalEntries = 0;
       const cleanClass = classId ? classId.trim().toLowerCase() : null;
+      const expectedConsolidatedId =
+        classId && targetYear >= 2027
+          ? firestoreService
+              .buildConsolidatedAttendanceDocId(targetYear, targetSchoolId, classId, cleanDate)
+              .toLowerCase()
+          : null;
 
       snap.forEach(d => {
-        const data = d.data() as AttendanceRecord;
+        const data = d.data() as any;
         const docSchoolId = typeof data.schoolId === 'string' && data.schoolId.trim() ? data.schoolId.trim() : DEFAULT_SCHOOL_ID;
-        if (docSchoolId !== targetSchoolId) {
-          return;
-        }
+        if (docSchoolId !== targetSchoolId) return;
+        if (!matchesAcademicYear(data.anoLetivo, targetYear)) return;
         const recordDate = normalizeDateStr(data.date) || data.date;
         const idMatchesDate = d.id.includes(cleanDate) || d.id.includes(dateStr);
         const dateMatches = isSameDay(recordDate, dateStr) || idMatchesDate;
 
         if (dateMatches) {
+          const entryWeight =
+            data.format === 'class_day_v2' && data.records && typeof data.records === 'object'
+              ? Math.max(1, Object.keys(data.records).length)
+              : 1;
+
           if (!cleanClass) {
             toDelete.push(d.id);
+            deletedLogicalEntries += entryWeight;
           } else {
-            const rClassId = (data.classId || '').trim().toLowerCase();
-            const rClassName = (data.className || '').trim().toLowerCase();
+            const rClassId = String(data.classId || '').trim().toLowerCase();
+            const rClassName = String(data.className || '').trim().toLowerCase();
             const normRId = rClassId.replace(/[^a-z0-9]/gi, '');
             const normRName = rClassName.replace(/[^a-z0-9]/gi, '');
             const normC = cleanClass.replace(/[^a-z0-9]/gi, '');
-            const isMarkerForClass = data.studentId === `cls-marker-${classId}` || (normC && data.studentId.toLowerCase() === `cls-marker-${normC}`);
-            const isPrefixForClass = d.id.startsWith(`att-cls-${classId}-`) || (normC && d.id.toLowerCase().startsWith(`att-cls-${normC}-`));
+            const studentIdLower = String(data.studentId || '').toLowerCase();
+            const isMarkerForClass =
+              data.studentId === `cls-marker-${classId}` || (normC && studentIdLower === `cls-marker-${normC}`);
+            const isPrefixForClass =
+              d.id.startsWith(`att-cls-${classId}-`) || (normC && d.id.toLowerCase().startsWith(`att-cls-${normC}-`));
+            const isConsolidatedMatch = expectedConsolidatedId && d.id.toLowerCase() === expectedConsolidatedId;
 
             if (
               rClassId === cleanClass ||
               rClassName === cleanClass ||
               (normC && (normRId === normC || normRName === normC)) ||
               isMarkerForClass ||
-              isPrefixForClass
+              isPrefixForClass ||
+              isConsolidatedMatch
             ) {
               toDelete.push(d.id);
+              deletedLogicalEntries += entryWeight;
             }
           }
         }
@@ -934,7 +1616,7 @@ export const firestoreService = {
         await batch.commit();
       }
       invalidateCollectionCache('attendance_records');
-      return toDelete.length;
+      return deletedLogicalEntries;
     } catch (e) {
       markQuotaExceededIfApplicable(e);
       console.error('Erro ao excluir registros de chamada do Firestore por data:', e);
@@ -942,20 +1624,40 @@ export const firestoreService = {
     }
   },
 
-  // === ALERTS (Isolamento Multi-Tenant Server-Side) ===
-  async getAlerts(schoolId?: string): Promise<ParentAlert[]> {
+  // === ALERTS (Isolamento Multi-Tenant + Ano Letivo) ===
+  async getAlerts(schoolId?: string, academicYear?: number): Promise<ParentAlert[]> {
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (isDemoModeActive()) {
+      return getDemoStore().alerts
+        .filter(a => matchesAcademicYear(a.anoLetivo, targetYear))
+        .sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
+    }
     const list = await querySchoolScopedCollection<ParentAlert>('alerts', schoolId);
-    return list.sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
+    return list
+      .filter(a => matchesAcademicYear(a.anoLetivo, targetYear))
+      .sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
   },
 
-  async saveAlert(alert: ParentAlert, schoolId?: string): Promise<void> {
+  async saveAlert(alert: ParentAlert, schoolId?: string, academicYear?: number): Promise<void> {
+    const year = normalizeAcademicYear(alert.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    const targetSchoolId = isDemoModeActive() ? DEMO_SCHOOL_ID : (alert.schoolId || schoolId || DEFAULT_SCHOOL_ID);
+    if (!assertAcademicYearWritable(targetSchoolId, year, 'Salvar alerta')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const copy: ParentAlert = { ...alert, schoolId: DEMO_SCHOOL_ID, anoLetivo: year };
+      const idx = store.alerts.findIndex(a => a.id === copy.id);
+      if (idx >= 0) store.alerts[idx] = copy;
+      else store.alerts.unshift(copy);
+      return;
+    }
     const cleanId = sanitizeDocId(alert.id);
     const path = `alerts/${cleanId}`;
     try {
       const withSchool = {
         ...alert,
         id: cleanId,
-        schoolId: alert.schoolId || schoolId || DEFAULT_SCHOOL_ID
+        schoolId: targetSchoolId,
+        anoLetivo: year,
       };
       await setDoc(doc(db, 'alerts', cleanId), sanitizeForFirestore(withSchool), { merge: true });
       invalidateCollectionCache('alerts');
@@ -965,6 +1667,12 @@ export const firestoreService = {
   },
 
   async deleteAlert(alertId: string): Promise<void> {
+    if (!assertAcademicYearWritable(undefined, getActiveAcademicYear(), 'Excluir alerta')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      store.alerts = store.alerts.filter(a => a.id !== alertId);
+      return;
+    }
     const cleanId = sanitizeDocId(alertId);
     const path = `alerts/${cleanId}`;
     try {
@@ -975,19 +1683,36 @@ export const firestoreService = {
     }
   },
 
-  // === INTERVENTIONS (Isolamento Multi-Tenant Server-Side) ===
-  async getInterventions(schoolId?: string): Promise<InterventionCase[]> {
-    return querySchoolScopedCollection<InterventionCase>('interventions', schoolId);
+  // === INTERVENTIONS (Isolamento Multi-Tenant + Ano Letivo) ===
+  async getInterventions(schoolId?: string, academicYear?: number): Promise<InterventionCase[]> {
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (isDemoModeActive()) {
+      return getDemoStore().interventions.filter(i => matchesAcademicYear(i.anoLetivo, targetYear));
+    }
+    const list = await querySchoolScopedCollection<InterventionCase>('interventions', schoolId);
+    return list.filter(i => matchesAcademicYear(i.anoLetivo, targetYear));
   },
 
-  async saveIntervention(intervention: InterventionCase, schoolId?: string): Promise<void> {
+  async saveIntervention(intervention: InterventionCase, schoolId?: string, academicYear?: number): Promise<void> {
+    const year = normalizeAcademicYear(intervention.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    const targetSchoolId = isDemoModeActive() ? DEMO_SCHOOL_ID : (intervention.schoolId || schoolId || DEFAULT_SCHOOL_ID);
+    if (!assertAcademicYearWritable(targetSchoolId, year, 'Salvar busca ativa')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const copy: InterventionCase = { ...intervention, schoolId: DEMO_SCHOOL_ID, anoLetivo: year };
+      const idx = store.interventions.findIndex(i => i.id === copy.id);
+      if (idx >= 0) store.interventions[idx] = copy;
+      else store.interventions.unshift(copy);
+      return;
+    }
     const cleanId = sanitizeDocId(intervention.id);
     const path = `interventions/${cleanId}`;
     try {
       const withSchool = {
         ...intervention,
         id: cleanId,
-        schoolId: intervention.schoolId || schoolId || DEFAULT_SCHOOL_ID
+        schoolId: targetSchoolId,
+        anoLetivo: year,
       };
       await setDoc(doc(db, 'interventions', cleanId), sanitizeForFirestore(withSchool), { merge: true });
       invalidateCollectionCache('interventions');
@@ -997,6 +1722,12 @@ export const firestoreService = {
   },
 
   async deleteIntervention(id: string): Promise<void> {
+    if (!assertAcademicYearWritable(undefined, getActiveAcademicYear(), 'Excluir busca ativa')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      store.interventions = store.interventions.filter(i => i.id !== id);
+      return;
+    }
     const cleanId = sanitizeDocId(id);
     const path = `interventions/${cleanId}`;
     try {
@@ -1007,10 +1738,22 @@ export const firestoreService = {
     }
   },
 
-  // === GATE RECORDS (Isolamento Multi-Tenant Server-Side) ===
-  async getGateRecords(date?: string, schoolId?: string): Promise<GateRecord[]> {
+  // === GATE RECORDS (Tempo Real para a Portaria do Dia + Isolamento por Ano Letivo) ===
+  async getGateRecords(date?: string, schoolId?: string, academicYear?: number): Promise<GateRecord[]> {
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (isDemoModeActive()) {
+      const list = getDemoStore().gate.filter(g => matchesAcademicYear(g.anoLetivo, targetYear));
+      const filtered = date ? list.filter(g => isSameDay(g.date, date)) : list;
+      return filtered.sort((a, b) => {
+        const dateA = normalizeDateStr(a.date) || a.date || '';
+        const dateB = normalizeDateStr(b.date) || b.date || '';
+        if (dateB !== dateA) return dateB.localeCompare(dateA);
+        return (b.time || '').localeCompare(a.time || '');
+      });
+    }
     const list = await querySchoolScopedCollection<GateRecord>('gate_records', schoolId);
-    const filtered = date ? list.filter(g => isSameDay(g.date, date)) : list;
+    const byYear = list.filter(g => matchesAcademicYear(g.anoLetivo, targetYear));
+    const filtered = date ? byYear.filter(g => isSameDay(g.date, date)) : byYear;
     return filtered.sort((a, b) => {
       const dateA = normalizeDateStr(a.date) || a.date || '';
       const dateB = normalizeDateStr(b.date) || b.date || '';
@@ -1019,16 +1762,124 @@ export const firestoreService = {
     });
   },
 
-  async saveGateRecord(record: GateRecord, schoolId?: string): Promise<void> {
+  subscribeTodayGateRecords(
+    schoolId: string | undefined,
+    todayDateStr: string,
+    onUpdate: (todayRecords: GateRecord[]) => void,
+    academicYear?: number
+  ): Unsubscribe {
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (isDemoModeActive()) {
+      const normalizedToday = normalizeDateStr(todayDateStr) || todayDateStr;
+      return subscribeDemoGate(onUpdate, normalizedToday, targetYear);
+    }
+    if (!auth.currentUser || !auth.currentUser.emailVerified) {
+      return () => {};
+    }
+    const targetSchoolId = schoolId || DEFAULT_SCHOOL_ID;
+    const normalizedToday = normalizeDateStr(todayDateStr) || todayDateStr;
+    const colRef = collection(db, 'gate_records');
+    const snapshotSourceKey = `gate_today:${targetSchoolId}:${targetYear}:${normalizedToday}`;
+
+    let active = true;
+    let currentUnsub: Unsubscribe = () => {};
+
+    const handleSnapshot = (snapshot: any) => {
+      if (!active || isDemoModeActive()) return;
+      reportSnapshotPendingWrites(snapshotSourceKey, snapshot.metadata.hasPendingWrites);
+      const list: GateRecord[] = [];
+      snapshot.forEach((d: any) => {
+        const raw = d.data() as any;
+        const docDate = normalizeDateStr(raw?.date) || '';
+        if (docDate !== normalizedToday) return;
+        const docSchoolId =
+          typeof raw?.schoolId === 'string' && raw.schoolId.trim()
+            ? raw.schoolId.trim()
+            : DEFAULT_SCHOOL_ID;
+        if (docSchoolId !== targetSchoolId) return;
+        if (!matchesAcademicYear(raw?.anoLetivo, targetYear)) return;
+        list.push({
+          id: d.id,
+          ...(raw as GateRecord),
+          date: docDate || normalizedToday,
+          schoolId: docSchoolId,
+        });
+      });
+      list.sort((a, b) => (b.time || '').localeCompare(a.time || ''));
+      invalidateCollectionCache('gate_records');
+      if (active && !isDemoModeActive()) {
+        onUpdate(list);
+      }
+    };
+
+    const attachListener = (useCompositeDateFilter: boolean) => {
+      const q = useCompositeDateFilter
+        ? query(colRef, where('schoolId', '==', targetSchoolId), where('date', '==', normalizedToday))
+        : query(colRef, where('schoolId', '==', targetSchoolId));
+
+      currentUnsub = onSnapshot(
+        q,
+        { includeMetadataChanges: true },
+        handleSnapshot,
+        err => {
+          if (useCompositeDateFilter && (err as any)?.code === 'failed-precondition' && active) {
+            currentUnsub();
+            attachListener(false);
+            return;
+          }
+          reportSnapshotPendingWrites(snapshotSourceKey, false);
+          markQuotaExceededIfApplicable(err);
+          console.warn('Erro no listener em tempo real da Portaria do dia:', err);
+        }
+      );
+    };
+
+    try {
+      // Sempre exige filtro Multi-Tenant por schoolId; usa índice composto (schoolId + date) com fallback seguro por schoolId
+      attachListener(true);
+
+      return () => {
+        active = false;
+        reportSnapshotPendingWrites(snapshotSourceKey, false);
+        currentUnsub();
+      };
+    } catch (e) {
+      console.warn('Falha ao iniciar listener em tempo real da Portaria do dia:', e);
+      return () => {};
+    }
+  },
+
+  async saveGateRecord(record: GateRecord, schoolId?: string, academicYear?: number): Promise<void> {
+    const year = normalizeAcademicYear(record.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    const targetSchoolId = isDemoModeActive() ? DEMO_SCHOOL_ID : (record.schoolId || schoolId || DEFAULT_SCHOOL_ID);
+    if (!assertAcademicYearWritable(targetSchoolId, year, 'Salvar registro de entradas e saídas')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const copy: GateRecord = {
+        ...record,
+        date: normalizeDateStr(record.date) || record.date,
+        schoolId: DEMO_SCHOOL_ID,
+        anoLetivo: year,
+      };
+      const idx = store.gate.findIndex(g => g.id === copy.id);
+      if (idx >= 0) store.gate[idx] = copy;
+      else store.gate.unshift(copy);
+      notifyDemoGateUpdated();
+      return;
+    }
     const cleanId = sanitizeDocId(record.id);
     const path = `gate_records/${cleanId}`;
     try {
       const withSchool = {
         ...record,
         id: cleanId,
-        schoolId: record.schoolId || schoolId || DEFAULT_SCHOOL_ID
+        date: normalizeDateStr(record.date) || record.date,
+        schoolId: targetSchoolId,
+        anoLetivo: year,
       };
-      await setDoc(doc(db, 'gate_records', cleanId), sanitizeForFirestore(withSchool), { merge: true });
+      await trackFirestoreWrite(
+        setDoc(doc(db, 'gate_records', cleanId), sanitizeForFirestore(withSchool), { merge: true })
+      );
       invalidateCollectionCache('gate_records');
     } catch (e) {
       handleFirestoreError(e, OperationType.WRITE, path);
@@ -1036,20 +1887,31 @@ export const firestoreService = {
   },
 
   async deleteGateRecord(id: string): Promise<void> {
+    if (!assertAcademicYearWritable(undefined, getActiveAcademicYear(), 'Excluir registro de portaria')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      store.gate = store.gate.filter(g => g.id !== id);
+      notifyDemoGateUpdated();
+      return;
+    }
     const cleanId = sanitizeDocId(id);
     const path = `gate_records/${cleanId}`;
     try {
-      await deleteDoc(doc(db, 'gate_records', cleanId));
+      await trackFirestoreWrite(deleteDoc(doc(db, 'gate_records', cleanId)));
       invalidateCollectionCache('gate_records');
     } catch (e) {
       handleFirestoreError(e, OperationType.DELETE, path);
     }
   },
 
-  // === OCORRÊNCIAS & MEDIAÇÃO (Arquitetura em Subcoleções — Sem limite de 1 MB!) ===
-  async getOcorrencias(schoolId?: string, forceRefresh = false): Promise<any | null> {
+  // === OCORRÊNCIAS & MEDIAÇÃO (Arquitetura em Subcoleções + Isolamento por Ano Letivo) ===
+  async getOcorrencias(schoolId?: string, forceRefresh = false, academicYear?: number): Promise<any | null> {
+    if (isDemoModeActive()) {
+      return { ...getDemoStore().ocorrencias, schoolId: DEMO_SCHOOL_ID, anoLetivo: DEMO_ACADEMIC_YEAR };
+    }
     const sId = sanitizeDocId(schoolId || DEFAULT_SCHOOL_ID);
-    const cacheKey = `ocorrencias:${sId}`;
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    const cacheKey = `ocorrencias:${sId}:${targetYear}`;
     if (!forceRefresh) {
       const cached = getCachedDoc<any>(cacheKey);
       if (cached.hit) return cached.data;
@@ -1066,41 +1928,57 @@ export const firestoreService = {
 
         if (configSnap.exists() || !registrosSnap.empty || !tratativasSnap.empty) {
           const configData = configSnap.exists() ? configSnap.data() : {};
-          const registros = registrosSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-          const tratativasFamilia = tratativasSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+          const registros = registrosSnap.docs
+            .map(d => ({ id: d.id, ...d.data() } as any))
+            .filter(r => matchesAcademicYear(r.anoLetivo, targetYear));
+          const tratativasFamilia = tratativasSnap.docs
+            .map(d => ({ id: d.id, ...d.data() } as any))
+            .filter(t => matchesAcademicYear(t.anoLetivo, targetYear));
           const assembled = {
             ...configData,
             registros,
             tratativasFamilia,
             schoolId: sId,
+            anoLetivo: targetYear,
           };
           setCachedDoc(cacheKey, assembled);
           return assembled;
         }
 
-        // Fallback retroativo (primeira leitura antes da migração): lê documento legado system_data/ocorrencias
-        const legacyDocId = sId !== DEFAULT_SCHOOL_ID ? `ocorrencias_${sId}` : 'ocorrencias';
-        const legacySnap = await getDoc(doc(db, 'system_data', legacyDocId));
-        if (legacySnap.exists()) {
-          const legacyData = legacySnap.data();
-          setCachedDoc(cacheKey, legacyData);
-          // Migra automaticamente em segundo plano para a nova arquitetura em subcoleções
-          migrateLegacyOcorrenciasToSubcollections(sId, legacyData);
-          return legacyData;
+        // Fallback retroativo apenas para o ciclo vigente 2026
+        if (targetYear === DEFAULT_ACADEMIC_YEAR) {
+          const legacyDocId = sId !== DEFAULT_SCHOOL_ID ? `ocorrencias_${sId}` : 'ocorrencias';
+          const legacySnap = await getDoc(doc(db, 'system_data', legacyDocId));
+          if (legacySnap.exists()) {
+            const legacyData = legacySnap.data();
+            setCachedDoc(cacheKey, legacyData);
+            migrateLegacyOcorrenciasToSubcollections(sId, legacyData);
+            return legacyData;
+          }
         }
 
         setCachedDoc(cacheKey, null);
         return null;
       } catch (e) {
         markQuotaExceededIfApplicable(e);
-        console.warn(`Erro ao carregar ocorrências (${sId}) do Firestore:`, e);
+        console.warn(`Erro ao carregar ocorrências (${sId}/${targetYear}) do Firestore:`, e);
         return null;
       }
     });
   },
 
-  // Gravação atômica de 1 registro de ocorrência (1 escrita em vez de reescrever a base inteira!)
-  async saveOcorrenciaRecord(schoolId: string, record: any): Promise<void> {
+  async saveOcorrenciaRecord(schoolId: string, record: any, academicYear?: number): Promise<void> {
+    const year = normalizeAcademicYear(record?.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(schoolId, year, 'Salvar ocorrência')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const recId = record.id || `#OC-${Date.now()}`;
+      const copy = { ...record, id: recId, anoLetivo: year };
+      const idx = store.ocorrencias.registros.findIndex(r => r.id === recId);
+      if (idx >= 0) store.ocorrencias.registros[idx] = copy;
+      else store.ocorrencias.registros.unshift(copy);
+      return;
+    }
     const sId = sanitizeDocId(schoolId || DEFAULT_SCHOOL_ID);
     const recId = record.id || `#OC-${Date.now()}`;
     const docId = sanitizeDocId(recId);
@@ -1108,7 +1986,7 @@ export const firestoreService = {
     try {
       await setDoc(
         doc(db, 'schools', sId, 'ocorrencias', docId),
-        sanitizeForFirestore({ ...record, id: recId, schoolId: sId, updatedAt: new Date().toISOString() }),
+        sanitizeForFirestore({ ...record, id: recId, schoolId: sId, anoLetivo: year, updatedAt: new Date().toISOString() }),
         { merge: true }
       );
       invalidateDocCache(`ocorrencias:${sId}`);
@@ -1118,6 +1996,12 @@ export const firestoreService = {
   },
 
   async deleteOcorrenciaRecord(schoolId: string, recordId: string): Promise<void> {
+    if (!assertAcademicYearWritable(schoolId, getActiveAcademicYear(), 'Excluir ocorrência')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      store.ocorrencias.registros = store.ocorrencias.registros.filter(r => r.id !== recordId);
+      return;
+    }
     const sId = sanitizeDocId(schoolId || DEFAULT_SCHOOL_ID);
     const docId = sanitizeDocId(recordId);
     const path = `schools/${sId}/ocorrencias/${docId}`;
@@ -1129,7 +2013,18 @@ export const firestoreService = {
     }
   },
 
-  async saveTratativaFamilia(schoolId: string, tratativa: any): Promise<void> {
+  async saveTratativaFamilia(schoolId: string, tratativa: any, academicYear?: number): Promise<void> {
+    const year = normalizeAcademicYear(tratativa?.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(schoolId, year, 'Salvar tratativa com a família')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const tId = tratativa.id || `trat-${Date.now()}`;
+      const copy = { ...tratativa, id: tId, anoLetivo: year };
+      const idx = store.ocorrencias.tratativasFamilia.findIndex(t => t.id === tId);
+      if (idx >= 0) store.ocorrencias.tratativasFamilia[idx] = copy;
+      else store.ocorrencias.tratativasFamilia.unshift(copy);
+      return;
+    }
     const sId = sanitizeDocId(schoolId || DEFAULT_SCHOOL_ID);
     const tId = tratativa.id || `trat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const docId = sanitizeDocId(tId);
@@ -1137,7 +2032,7 @@ export const firestoreService = {
     try {
       await setDoc(
         doc(db, 'schools', sId, 'tratativas_familia', docId),
-        sanitizeForFirestore({ ...tratativa, id: tId, schoolId: sId, updatedAt: new Date().toISOString() }),
+        sanitizeForFirestore({ ...tratativa, id: tId, schoolId: sId, anoLetivo: year, updatedAt: new Date().toISOString() }),
         { merge: true }
       );
       invalidateDocCache(`ocorrencias:${sId}`);
@@ -1147,6 +2042,13 @@ export const firestoreService = {
   },
 
   async saveOcorrenciasConfig(schoolId: string, config: any): Promise<void> {
+    if (!assertAcademicYearWritable(schoolId, getActiveAcademicYear(), 'Alterar configurações de ocorrências')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const { registros: _r, tratativasFamilia: _t, ...cleanConfig } = config || {};
+      store.ocorrencias = { ...store.ocorrencias, ...cleanConfig };
+      return;
+    }
     const sId = sanitizeDocId(schoolId || DEFAULT_SCHOOL_ID);
     const path = `schools/${sId}/module_config/ocorrencias`;
     try {
@@ -1162,10 +2064,15 @@ export const firestoreService = {
     }
   },
 
-  // Gravação em lote completa (usada na restauração de backup)
-  async saveOcorrencias(data: any, schoolId?: string): Promise<void> {
+  async saveOcorrencias(data: any, schoolId?: string, academicYear?: number): Promise<void> {
+    const year = normalizeAcademicYear(data?.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(schoolId, year, 'Salvar ocorrências')) return;
+    if (isDemoModeActive()) {
+      getDemoStore().ocorrencias = { ...getDemoStore().ocorrencias, ...data };
+      return;
+    }
     const sId = sanitizeDocId(schoolId || DEFAULT_SCHOOL_ID);
-    const cacheKey = `ocorrencias:${sId}`;
+    const cacheKey = `ocorrencias:${sId}:${year}`;
     try {
       const { registros, tratativasFamilia, ...configFields } = data || {};
       await setDoc(
@@ -1183,7 +2090,7 @@ export const firestoreService = {
           const docId = sanitizeDocId(recId);
           batch.set(
             doc(db, 'schools', sId, 'ocorrencias', docId),
-            sanitizeForFirestore({ ...reg, id: recId, schoolId: sId }),
+            sanitizeForFirestore({ ...reg, id: recId, schoolId: sId, anoLetivo: normalizeAcademicYear(reg.anoLetivo ?? year) }),
             { merge: true }
           );
         }
@@ -1199,24 +2106,28 @@ export const firestoreService = {
           const docId = sanitizeDocId(tId);
           batch.set(
             doc(db, 'schools', sId, 'tratativas_familia', docId),
-            sanitizeForFirestore({ ...t, id: tId, schoolId: sId }),
+            sanitizeForFirestore({ ...t, id: tId, schoolId: sId, anoLetivo: normalizeAcademicYear(t.anoLetivo ?? year) }),
             { merge: true }
           );
         }
         await batch.commit();
       }
 
-      setCachedDoc(cacheKey, { ...data, schoolId: sId });
+      setCachedDoc(cacheKey, { ...data, schoolId: sId, anoLetivo: year });
     } catch (e) {
       markQuotaExceededIfApplicable(e);
       console.warn(`Erro ao salvar ocorrências (${sId}) no Firestore:`, e);
     }
   },
 
-  // === TABLETS & AGENDAMENTOS (Arquitetura em Subcoleções — Sem limite de 1 MB!) ===
-  async getTablets(schoolId?: string, forceRefresh = false): Promise<any | null> {
+  // === TABLETS & AGENDAMENTOS (Arquitetura em Subcoleções + Isolamento por Ano Letivo) ===
+  async getTablets(schoolId?: string, forceRefresh = false, academicYear?: number): Promise<any | null> {
+    if (isDemoModeActive()) {
+      return { ...getDemoStore().tablets, schoolId: DEMO_SCHOOL_ID, anoLetivo: DEMO_ACADEMIC_YEAR };
+    }
     const sId = sanitizeDocId(schoolId || DEFAULT_SCHOOL_ID);
-    const cacheKey = `tablets:${sId}`;
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    const cacheKey = `tablets:${sId}:${targetYear}`;
     if (!forceRefresh) {
       const cached = getCachedDoc<any>(cacheKey);
       if (cached.hit) return cached.data;
@@ -1232,37 +2143,55 @@ export const firestoreService = {
 
         if (configSnap.exists() || !agSnap.empty) {
           const configData = configSnap.exists() ? configSnap.data() : {};
-          const agendamentos = agSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+          const agendamentos = agSnap.docs
+            .map(d => ({ id: d.id, ...d.data() } as any))
+            .filter(ag => matchesAcademicYear(ag.anoLetivo, targetYear));
           const assembled = {
             ...configData,
             agendamentos,
             schoolId: sId,
+            anoLetivo: targetYear,
           };
           setCachedDoc(cacheKey, assembled);
           return assembled;
         }
 
-        // Fallback retroativo (primeira leitura antes da migração): lê documento legado system_data/tablets
-        const legacyDocId = sId !== DEFAULT_SCHOOL_ID ? `tablets_${sId}` : 'tablets';
-        const legacySnap = await getDoc(doc(db, 'system_data', legacyDocId));
-        if (legacySnap.exists()) {
-          const legacyData = legacySnap.data();
-          setCachedDoc(cacheKey, legacyData);
-          migrateLegacyTabletsToSubcollections(sId, legacyData);
-          return legacyData;
+        // Fallback retroativo apenas para o ciclo vigente 2026 (preserva dados legados sem anoLetivo)
+        if (targetYear === DEFAULT_ACADEMIC_YEAR) {
+          const legacyDocId = sId !== DEFAULT_SCHOOL_ID ? `tablets_${sId}` : 'tablets';
+          const legacySnap = await getDoc(doc(db, 'system_data', legacyDocId));
+          if (legacySnap.exists()) {
+            const legacyData = legacySnap.data();
+            setCachedDoc(cacheKey, legacyData);
+            migrateLegacyTabletsToSubcollections(sId, legacyData);
+            return legacyData;
+          }
         }
 
         setCachedDoc(cacheKey, null);
         return null;
       } catch (e) {
         markQuotaExceededIfApplicable(e);
-        console.warn(`Erro ao carregar tablets (${sId}) do Firestore:`, e);
+        console.warn(`Erro ao carregar tablets (${sId}/${targetYear}) do Firestore:`, e);
         return null;
       }
     });
   },
 
-  async saveTabletAgendamento(schoolId: string, agendamento: any): Promise<void> {
+  async saveTabletAgendamento(schoolId: string, agendamento: any, academicYear?: number): Promise<void> {
+    const year = normalizeAcademicYear(agendamento?.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(schoolId, year, 'Salvar agendamento de equipamento')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const agId = agendamento.id || `ag-${Date.now()}`;
+      const copy = { ...agendamento, id: agId, anoLetivo: year };
+      const list = Array.isArray(store.tablets.agendamentos) ? store.tablets.agendamentos : [];
+      const idx = list.findIndex((a: any) => a.id === agId);
+      if (idx >= 0) list[idx] = copy;
+      else list.unshift(copy);
+      store.tablets = { ...store.tablets, agendamentos: list };
+      return;
+    }
     const sId = sanitizeDocId(schoolId || DEFAULT_SCHOOL_ID);
     const agId = agendamento.id || `ag-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const docId = sanitizeDocId(agId);
@@ -1270,7 +2199,7 @@ export const firestoreService = {
     try {
       await setDoc(
         doc(db, 'schools', sId, 'tablets_agendamentos', docId),
-        sanitizeForFirestore({ ...agendamento, id: agId, schoolId: sId, updatedAt: new Date().toISOString() }),
+        sanitizeForFirestore({ ...agendamento, id: agId, schoolId: sId, anoLetivo: year, updatedAt: new Date().toISOString() }),
         { merge: true }
       );
       invalidateDocCache(`tablets:${sId}`);
@@ -1280,6 +2209,16 @@ export const firestoreService = {
   },
 
   async deleteTabletAgendamento(schoolId: string, agendamentoId: string): Promise<void> {
+    if (!assertAcademicYearWritable(schoolId, getActiveAcademicYear(), 'Excluir agendamento de equipamento')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const list = Array.isArray(store.tablets.agendamentos) ? store.tablets.agendamentos : [];
+      store.tablets = {
+        ...store.tablets,
+        agendamentos: list.filter((a: any) => a.id !== agendamentoId),
+      };
+      return;
+    }
     const sId = sanitizeDocId(schoolId || DEFAULT_SCHOOL_ID);
     const docId = sanitizeDocId(agendamentoId);
     const path = `schools/${sId}/tablets_agendamentos/${docId}`;
@@ -1292,6 +2231,13 @@ export const firestoreService = {
   },
 
   async saveTabletsConfig(schoolId: string, config: any): Promise<void> {
+    if (!assertAcademicYearWritable(schoolId, getActiveAcademicYear(), 'Alterar configurações de equipamentos')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const { agendamentos: _a, ...cleanConfig } = config || {};
+      store.tablets = { ...store.tablets, ...cleanConfig };
+      return;
+    }
     const sId = sanitizeDocId(schoolId || DEFAULT_SCHOOL_ID);
     const path = `schools/${sId}/module_config/tablets`;
     try {
@@ -1307,9 +2253,15 @@ export const firestoreService = {
     }
   },
 
-  async saveTablets(data: any, schoolId?: string): Promise<void> {
+  async saveTablets(data: any, schoolId?: string, academicYear?: number): Promise<void> {
+    const year = normalizeAcademicYear(data?.anoLetivo ?? academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(schoolId, year, 'Salvar dados de equipamentos')) return;
+    if (isDemoModeActive()) {
+      getDemoStore().tablets = { ...getDemoStore().tablets, ...data };
+      return;
+    }
     const sId = sanitizeDocId(schoolId || DEFAULT_SCHOOL_ID);
-    const cacheKey = `tablets:${sId}`;
+    const cacheKey = `tablets:${sId}:${year}`;
     try {
       const { agendamentos, ...configFields } = data || {};
       await setDoc(
@@ -1328,22 +2280,28 @@ export const firestoreService = {
           const docId = sanitizeDocId(agId);
           batch.set(
             doc(db, 'schools', sId, 'tablets_agendamentos', docId),
-            sanitizeForFirestore({ ...ag, id: agId, schoolId: sId }),
+            sanitizeForFirestore({ ...ag, id: agId, schoolId: sId, anoLetivo: normalizeAcademicYear(ag.anoLetivo ?? year) }),
             { merge: true }
           );
         }
         await batch.commit();
       }
-      setCachedDoc(cacheKey, { ...data, schoolId: sId });
+      setCachedDoc(cacheKey, { ...data, schoolId: sId, anoLetivo: year });
     } catch (e) {
       markQuotaExceededIfApplicable(e);
       console.warn(`Erro ao salvar tablets (${sId}) no Firestore:`, e);
     }
   },
 
-  // === CALENDÁRIO ESCOLAR LETIVO (Nuvem isolada por escola) ===
-  async getSchoolCalendar(schoolId?: string): Promise<SchoolCalendarConfig | null> {
-    const docId = schoolId && schoolId !== DEFAULT_SCHOOL_ID ? `calendario_${sanitizeDocId(schoolId)}` : 'calendario';
+  // === CALENDÁRIO ESCOLAR LETIVO (Nuvem isolada por escola + anoLetivo) ===
+  async getSchoolCalendar(schoolId?: string, academicYear?: number): Promise<SchoolCalendarConfig | null> {
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      return store.calendarByYear?.[year] || (year === 2026 ? store.calendar : null);
+    }
+    const sId = schoolId || DEFAULT_SCHOOL_ID;
+    const docId = getYearScopedSystemDocId('calendario', sId, DEFAULT_SCHOOL_ID, year, sanitizeDocId);
     const cacheKey = `system_data/${docId}`;
     const cached = getCachedDoc<SchoolCalendarConfig>(cacheKey);
     if (cached.hit) return cached.data;
@@ -1367,13 +2325,25 @@ export const firestoreService = {
     });
   },
 
-  async saveSchoolCalendar(calendar: SchoolCalendarConfig, schoolId?: string): Promise<void> {
+  async saveSchoolCalendar(calendar: SchoolCalendarConfig, schoolId?: string, academicYear?: number): Promise<void> {
+    const year = normalizeAcademicYear(calendar.year ?? academicYear ?? getActiveAcademicYear());
     const sId = schoolId || calendar.schoolId || DEFAULT_SCHOOL_ID;
-    const docId = sId && sId !== DEFAULT_SCHOOL_ID ? `calendario_${sanitizeDocId(sId)}` : 'calendario';
+    if (!assertAcademicYearWritable(sId, year, 'Salvar calendário letivo')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const nextCal = { ...calendar, schoolId: DEMO_SCHOOL_ID, year, updatedAt: new Date().toISOString() };
+      if (!store.calendarByYear) store.calendarByYear = {};
+      store.calendarByYear[year] = nextCal;
+      if (year === getActiveAcademicYear()) store.calendar = nextCal;
+      return;
+    }
+    const docId = getYearScopedSystemDocId('calendario', sId, DEFAULT_SCHOOL_ID, year, sanitizeDocId);
     const cacheKey = `system_data/${docId}`;
     try {
       const payload = sanitizeForFirestore({
         ...calendar,
+        year,
+        anoLetivo: year,
         schoolId: sId,
         updatedAt: new Date().toISOString()
       });
@@ -1385,9 +2355,14 @@ export const firestoreService = {
     }
   },
 
-  // === GRADE HORÁRIA DOCENTE ===
-  async getTeacherSchedules(schoolId?: string): Promise<TeacherScheduleSlot[]> {
-    const docId = schoolId && schoolId !== DEFAULT_SCHOOL_ID ? `grade_docente_${sanitizeDocId(schoolId)}` : 'grade_docente';
+  // === GRADE HORÁRIA DOCENTE (Isolada por escola + anoLetivo) ===
+  async getTeacherSchedules(schoolId?: string, academicYear?: number): Promise<TeacherScheduleSlot[]> {
+    if (isDemoModeActive()) {
+      return [...getDemoStore().teacherSchedules];
+    }
+    const sId = schoolId || DEFAULT_SCHOOL_ID;
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    const docId = getYearScopedSystemDocId('grade_docente', sId, DEFAULT_SCHOOL_ID, year, sanitizeDocId);
     const cacheKey = `system_data/${docId}`;
     const cached = getCachedDoc<TeacherScheduleSlot[]>(cacheKey);
     if (cached.hit) return cached.data || [];
@@ -1412,14 +2387,21 @@ export const firestoreService = {
     });
   },
 
-  async saveTeacherSchedules(slots: TeacherScheduleSlot[], schoolId?: string): Promise<void> {
+  async saveTeacherSchedules(slots: TeacherScheduleSlot[], schoolId?: string, academicYear?: number): Promise<void> {
     const sId = schoolId || DEFAULT_SCHOOL_ID;
-    const docId = sId && sId !== DEFAULT_SCHOOL_ID ? `grade_docente_${sanitizeDocId(sId)}` : 'grade_docente';
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (!assertAcademicYearWritable(sId, year, 'Salvar grade docente')) return;
+    if (isDemoModeActive()) {
+      getDemoStore().teacherSchedules = [...slots];
+      return;
+    }
+    const docId = getYearScopedSystemDocId('grade_docente', sId, DEFAULT_SCHOOL_ID, year, sanitizeDocId);
     const cacheKey = `system_data/${docId}`;
     try {
       await setDoc(doc(db, 'system_data', docId), sanitizeForFirestore({
         slots,
         schoolId: sId,
+        anoLetivo: year,
         updatedAt: new Date().toISOString()
       }), { merge: true });
       setCachedDoc(cacheKey, slots);
@@ -1429,10 +2411,15 @@ export const firestoreService = {
     }
   },
 
-  // === WORKSPACE DE GRADE CURRICULAR & GERADOR DE HORÁRIOS ===
-  async getTimetableWorkspace(schoolId?: string): Promise<TimetableWorkspace | null> {
+  // === WORKSPACE DE GRADE CURRICULAR & GERADOR DE HORÁRIOS (Isolado por escola + anoLetivo) ===
+  async getTimetableWorkspace(schoolId?: string, academicYear?: number): Promise<TimetableWorkspace | null> {
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      return store.timetableWorkspaceByYear?.[year] || { ...store.timetableWorkspace, activeYear: year };
+    }
     const sId = schoolId || DEFAULT_SCHOOL_ID;
-    const docId = sId && sId !== DEFAULT_SCHOOL_ID ? `timetable_workspace_${sanitizeDocId(sId)}` : 'timetable_workspace';
+    const docId = getYearScopedSystemDocId('timetable_workspace', sId, DEFAULT_SCHOOL_ID, year, sanitizeDocId);
     const cacheKey = `system_data/${docId}`;
     const cached = getCachedDoc<TimetableWorkspace>(cacheKey);
     if (cached.hit) return cached.data;
@@ -1456,17 +2443,37 @@ export const firestoreService = {
     });
   },
 
-  async saveTimetableWorkspace(workspace: TimetableWorkspace, schoolId?: string): Promise<void> {
+  async saveTimetableWorkspace(workspace: TimetableWorkspace, schoolId?: string, academicYear?: number): Promise<void> {
+    const year = normalizeAcademicYear(academicYear ?? workspace.activeYear ?? getActiveAcademicYear());
     const sId = schoolId || workspace.schoolId || DEFAULT_SCHOOL_ID;
-    const docId = sId && sId !== DEFAULT_SCHOOL_ID ? `timetable_workspace_${sanitizeDocId(sId)}` : 'timetable_workspace';
+    if (!assertAcademicYearWritable(sId, year, 'Salvar grade e horários')) return;
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const nextWs: TimetableWorkspace = {
+        ...workspace,
+        schoolId: DEMO_SCHOOL_ID,
+        activeYear: year,
+        updatedAt: new Date().toISOString(),
+      };
+      if (!store.timetableWorkspaceByYear) store.timetableWorkspaceByYear = {};
+      store.timetableWorkspaceByYear[year] = nextWs;
+      if (year === getActiveAcademicYear()) {
+        store.timetableWorkspace = nextWs;
+      }
+      notifyDemoTimetableUpdated();
+      return;
+    }
+    const docId = getYearScopedSystemDocId('timetable_workspace', sId, DEFAULT_SCHOOL_ID, year, sanitizeDocId);
     const cacheKey = `system_data/${docId}`;
     try {
       const payload = sanitizeForFirestore({
         ...workspace,
+        activeYear: year,
+        anoLetivo: year,
         schoolId: sId,
         updatedAt: new Date().toISOString(),
       });
-      await setDoc(doc(db, 'system_data', docId), payload, { merge: true });
+      await trackFirestoreWrite(setDoc(doc(db, 'system_data', docId), payload, { merge: true }));
       setCachedDoc(cacheKey, payload);
     } catch (e) {
       markQuotaExceededIfApplicable(e);
@@ -1474,11 +2481,68 @@ export const firestoreService = {
     }
   },
 
+  subscribeTimetableWorkspace(
+    schoolId: string | undefined,
+    onUpdate: (workspace: TimetableWorkspace) => void,
+    academicYear?: number
+  ): Unsubscribe {
+    const year = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+    if (isDemoModeActive()) {
+      return subscribeDemoTimetable(ws => {
+        if (ws) onUpdate(ws);
+      }, year);
+    }
+    const sId = schoolId || DEFAULT_SCHOOL_ID;
+    const docId = getYearScopedSystemDocId('timetable_workspace', sId, DEFAULT_SCHOOL_ID, year, sanitizeDocId);
+    const cacheKey = `system_data/${docId}`;
+    const snapshotSourceKey = `substitutions:${docId}`;
+
+    try {
+      const unsub = onSnapshot(
+        doc(db, 'system_data', docId),
+        { includeMetadataChanges: true },
+        (snap) => {
+          if (isDemoModeActive()) return;
+          reportSnapshotPendingWrites(snapshotSourceKey, snap.metadata.hasPendingWrites);
+          if (snap.exists()) {
+            const data = snap.data() as TimetableWorkspace;
+            if (data && data.criteriaByYear && Array.isArray(data.periods)) {
+              setCachedDoc(cacheKey, data);
+              if (!isDemoModeActive()) {
+                onUpdate(data);
+              }
+            }
+          }
+        },
+        (error) => {
+          reportSnapshotPendingWrites(snapshotSourceKey, false);
+          markQuotaExceededIfApplicable(error);
+          console.warn(`Erro no listener em tempo real de Substituições (${docId}):`, error);
+        }
+      );
+      return () => {
+        reportSnapshotPendingWrites(snapshotSourceKey, false);
+        unsub();
+      };
+    } catch (e) {
+      console.warn('Falha ao iniciar listener de Substituições:', e);
+      return () => {};
+    }
+  },
+
   // === TESTE DE CONEXÃO DIRETA COM O SERVIDOR ===
   async testConnection(): Promise<{ success: boolean; latencyMs: number; error?: string; quotaExceeded?: boolean; databaseId: string }> {
+    if (isDemoModeActive()) {
+      return {
+        success: true,
+        latencyMs: 1,
+        quotaExceeded: false,
+        databaseId: 'simulacao-local-2027 (Firebase bloqueado)',
+      };
+    }
     const start = performance.now();
     try {
-      await getDocFromServer(doc(db, 'schools', DEFAULT_SCHOOL_ID));
+      await getDocFromServer(doc(db, 'test', 'connection'));
       quotaExceededUntil = 0;
       const latencyMs = Math.round(performance.now() - start);
       return {
@@ -1503,7 +2567,7 @@ export const firestoreService = {
     }
   },
 
-  // === CARREGAMENTO TOTAL DIRETO DO FIREBASE (Isolado por Escola em 2 Ondas Paralelas) ===
+  // === CARREGAMENTO TOTAL DIRETO DO FIREBASE (Isolado por Escola + Ano Letivo) ===
   async getAllDataDirectly(
     schoolId?: string,
     forceRefresh = false,
@@ -1515,7 +2579,8 @@ export const firestoreService = {
       interventions: InterventionCase[];
       ocorrencias: any | null;
       tablets: any | null;
-    }) => void
+    }) => void,
+    academicYear?: number
   ): Promise<{
     success: boolean;
     quotaExceeded?: boolean;
@@ -1537,7 +2602,57 @@ export const firestoreService = {
     source: 'firebase_direct';
   }> {
     const start = performance.now();
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
+      const demoClasses = [...(store.classesByYear?.[targetYear] ?? (targetYear === 2026 ? store.classes : []))];
+      const demoStudents = [...(store.studentsByYear?.[targetYear] ?? (targetYear === 2026 ? store.students : []))];
+      const demoAttendance = [...(store.attendanceByYear?.[targetYear] ?? (targetYear === 2026 ? store.attendance : []))];
+      const demoAlerts = store.alerts.filter(a => matchesAcademicYear(a.anoLetivo, targetYear));
+      const demoInterventions = store.interventions.filter(i => matchesAcademicYear(i.anoLetivo, targetYear));
+      const demoGate = store.gate.filter(g => matchesAcademicYear(g.anoLetivo, targetYear));
+      const demoCalendar = store.calendarByYear?.[targetYear] ?? store.calendar;
+      const demoWs = store.timetableWorkspaceByYear?.[targetYear] || {
+        ...store.timetableWorkspace,
+        activeYear: targetYear,
+      };
+      if (onPriorityDataReady) {
+        try {
+          onPriorityDataReady({
+            schools: [...store.schools],
+            classes: demoClasses,
+            users: [...store.users],
+            alerts: demoAlerts,
+            interventions: demoInterventions,
+            ocorrencias: { ...store.ocorrencias },
+            tablets: { ...store.tablets },
+          });
+        } catch {
+          // noop
+        }
+      }
+      return {
+        success: true,
+        quotaExceeded: false,
+        schools: [...store.schools],
+        classes: demoClasses,
+        students: demoStudents,
+        users: [...store.users],
+        alerts: demoAlerts,
+        attendance: demoAttendance,
+        interventions: demoInterventions,
+        gate: demoGate,
+        ocorrencias: { ...store.ocorrencias },
+        tablets: { ...store.tablets },
+        calendar: demoCalendar,
+        teacherSchedules: [...store.teacherSchedules],
+        timetableWorkspace: demoWs,
+        latencyMs: Math.max(1, Math.round(performance.now() - start)),
+        source: 'firebase_direct',
+      };
+    }
     const targetSchoolId = schoolId || DEFAULT_SCHOOL_ID;
+    const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
     if (forceRefresh) {
       firestoreService.clearReadCache();
     } else if (isWithinQuotaCooldown()) {
@@ -1563,20 +2678,19 @@ export const firestoreService = {
       };
     }
 
-    const dedupeKey = `getAllDataDirectly:${targetSchoolId}`;
+    const dedupeKey = `getAllDataDirectly:${targetSchoolId}:${targetYear}`;
     return runDeduplicated(dedupeKey, async () => {
       try {
-        // Onda 1 (Prioritária e isolada por schoolId)
         const priorityPromise = Promise.all([
           firestoreService.getSchools(),
-          firestoreService.getClasses(targetSchoolId),
+          firestoreService.getClasses(targetSchoolId, targetYear),
           firestoreService.getUsers(targetSchoolId),
-          firestoreService.getAlerts(targetSchoolId),
-          firestoreService.getInterventions(targetSchoolId),
-          firestoreService.getOcorrencias(targetSchoolId, forceRefresh),
-          firestoreService.getTablets(targetSchoolId, forceRefresh),
+          firestoreService.getAlerts(targetSchoolId, targetYear),
+          firestoreService.getInterventions(targetSchoolId, targetYear),
+          firestoreService.getOcorrencias(targetSchoolId, forceRefresh, targetYear),
+          firestoreService.getTablets(targetSchoolId, forceRefresh, targetYear),
         ]).then(([schools, classes, users, alerts, interventions, ocorrencias, tablets]) => {
-          if (!isWithinQuotaCooldown() && onPriorityDataReady) {
+          if (!isDemoModeActive() && !isWithinQuotaCooldown() && onPriorityDataReady) {
             try {
               onPriorityDataReady({
                 schools,
@@ -1594,14 +2708,13 @@ export const firestoreService = {
           return { schools, classes, users, alerts, interventions, ocorrencias, tablets };
         });
 
-        // Onda 2 (Coleções maiores — também isoladas por schoolId no servidor!)
         const secondaryPromise = Promise.all([
-          firestoreService.getStudents(targetSchoolId),
-          firestoreService.getAttendanceRecords(undefined, targetSchoolId),
-          firestoreService.getGateRecords(undefined, targetSchoolId),
-          firestoreService.getSchoolCalendar(targetSchoolId),
-          firestoreService.getTeacherSchedules(targetSchoolId),
-          firestoreService.getTimetableWorkspace(targetSchoolId),
+          firestoreService.getStudents(targetSchoolId, targetYear),
+          firestoreService.getAttendanceRecords(undefined, targetSchoolId, forceRefresh, targetYear),
+          firestoreService.getGateRecords(undefined, targetSchoolId, targetYear),
+          firestoreService.getSchoolCalendar(targetSchoolId, targetYear),
+          firestoreService.getTeacherSchedules(targetSchoolId, targetYear),
+          firestoreService.getTimetableWorkspace(targetSchoolId, targetYear),
         ]).then(([students, attendance, gate, calendar, teacherSchedules, timetableWorkspace]) => ({
           students,
           attendance,
@@ -1612,6 +2725,40 @@ export const firestoreService = {
         }));
 
         const [priority, secondary] = await Promise.all([priorityPromise, secondaryPromise]);
+
+        if (isDemoModeActive()) {
+          const store = getDemoStore();
+          const demoClasses = [...(store.classesByYear?.[targetYear] ?? (targetYear === 2026 ? store.classes : []))];
+          const demoStudents = [...(store.studentsByYear?.[targetYear] ?? (targetYear === 2026 ? store.students : []))];
+          const demoAttendance = [...(store.attendanceByYear?.[targetYear] ?? (targetYear === 2026 ? store.attendance : []))];
+          const demoAlerts = store.alerts.filter(a => matchesAcademicYear(a.anoLetivo, targetYear));
+          const demoInterventions = store.interventions.filter(i => matchesAcademicYear(i.anoLetivo, targetYear));
+          const demoGate = store.gate.filter(g => matchesAcademicYear(g.anoLetivo, targetYear));
+          const demoCalendar = store.calendarByYear?.[targetYear] ?? store.calendar;
+          const demoWs = store.timetableWorkspaceByYear?.[targetYear] || {
+            ...store.timetableWorkspace,
+            activeYear: targetYear,
+          };
+          return {
+            success: true,
+            quotaExceeded: false,
+            schools: [...store.schools],
+            classes: demoClasses,
+            students: demoStudents,
+            users: [...store.users],
+            alerts: demoAlerts,
+            attendance: demoAttendance,
+            interventions: demoInterventions,
+            gate: demoGate,
+            ocorrencias: { ...store.ocorrencias },
+            tablets: { ...store.tablets },
+            calendar: demoCalendar,
+            teacherSchedules: [...store.teacherSchedules],
+            timetableWorkspace: demoWs,
+            latencyMs: Math.max(1, Math.round(performance.now() - start)),
+            source: 'firebase_direct',
+          };
+        }
 
         const latencyMs = Math.round(performance.now() - start);
         if (isWithinQuotaCooldown()) {

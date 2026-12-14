@@ -1,9 +1,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { toLocalIsoDate } from '../utils/dateUtils';
 import {
   Tablet,
   ChevronLeft,
   ChevronRight,
-  Plus,
   CheckCircle2,
   AlertCircle,
   Lock,
@@ -15,30 +15,56 @@ import {
   ShieldCheck,
   Shield,
   Calendar,
-  Wrench,
   AlertTriangle,
-  Trash2,
-  Edit2,
-  Search,
   Laptop,
-  Save,
-  X
+  ClipboardCheck,
+  PackageCheck,
+  RotateCcw,
+  Sparkles,
+  Clock
 } from 'lucide-react';
 import {
+  EquipmentCheckoutStatus,
   EquipmentCondition,
   EquipmentItem,
+  SchoolCalendarConfig,
+  SchoolCalendarEvent,
   SchoolClass,
-  TeacherScheduleSlot
+  Student,
+  TeacherScheduleSlot,
+  TimetableWorkspace
 } from '../types';
 import { storageService } from '../data/storageService';
 import { DEFAULT_SCHOOL_ID } from '../data/fallbackData';
 import { firestoreService } from '../lib/firestoreService';
-import { carregarTabletsSeguro, salvarReservaTabletsSeguro, lerCacheTablets } from '../lib/sheetsSyncService';
+import { GESTAO_ADMIN_ROLES, publishSchoolNotification } from '../lib/notificationService';
+import { DEFAULT_ACADEMIC_YEAR } from '../types';
+import { getActiveAcademicYear, matchesAcademicYear, normalizeAcademicYear } from '../lib/academicYearState';
+import { carregarTabletsSeguro, salvarReservaTabletsSeguro, lerCacheTablets, salvarCacheTablets } from '../lib/sheetsSyncService';
+import { isDemoModeActive } from '../lib/demoSimulationStore';
+import { registrarAuditoria } from '../lib/auditService';
 import {
-  findPlatformLockForBooking,
-  findPlatformSlotsForDateAndPeriod
+  eventCoversDate,
+  getCalendarDayStatus,
+  resolveEffectiveWeekdayForDate
+} from '../utils/calendarUtils';
+import {
+  getDayOfWeekFromDateStr,
+  isSamePeriodLabel,
+  normalizePeriodForMatch
 } from '../utils/scheduleUtils';
+import { normalizeGradeSeriesMatchKey } from '../utils/curriculumPdfCore';
+import {
+  extractGradeSeriesFromClass,
+  getActiveCriteria,
+  hasPlatformKeyword,
+  isNoteDiscipline,
+  normalizeText
+} from '../utils/timetableEngine';
+import { isStudentInClass } from './RealTimeAttendance';
 import tabletsBaseline from '../data/tabletsBaseline.json';
+import { ModuleHeaderShell } from './ModuleLayout';
+import { useAcademicYear } from '../contexts/AcademicYearContext';
 
 export interface AgendamentoTablet {
   id?: string;
@@ -50,6 +76,16 @@ export interface AgendamentoTablet {
   quantity?: number;
   equipmentType?: string;
   senha?: string;
+  checkoutStatus?: EquipmentCheckoutStatus;
+  retiradoEm?: string;
+  retiradoPor?: string;
+  quantidadeRetirada?: number;
+  devolvidoEm?: string;
+  devolvidoPor?: string;
+  ocorrenciaDevolucao?: string;
+  quantidadeAvariada?: number;
+  equipamentosAvariadosIds?: string[];
+  anoLetivo?: number;
 }
 
 export interface FeriadoBloqueio {
@@ -65,69 +101,185 @@ export interface TabletsDatabase {
   feriados: FeriadoBloqueio[];
   equipamentos?: EquipmentItem[];
   maxTablets?: number;
+  gradeEquipamentoMap?: Record<string, string>;
 }
 
 interface TabletsManagerProps {
-  currentUser?: { id: string; name: string; role: string; pin?: string; roleLabel?: string } | null;
+  schoolId?: string;
+  currentUser?: { id: string; name: string; role: string; roleLabel?: string } | null;
   classes: SchoolClass[];
+  students?: Student[];
+  calendar?: SchoolCalendarConfig | null;
+  activeAcademicYear?: number;
+}
+
+interface NotebookGradeAllocation {
+  slot: TeacherScheduleSlot;
+  slotKey: string;
+  className: string;
+  teacherName: string;
+  discipline: string;
+  studentCount: number;
+  assignedEquipmentType: string | null;
+  isExplicitOverride: boolean;
 }
 
 const DEFAULT_TABLETS_COUNT = 23;
 
-const SUGGESTED_EQUIPMENT_TYPES = [
-  'Tablet',
-  'Computador',
-  'Chromebook',
-  'Notebook',
-  'Projetor / Data Show',
-  'Caixa de Som',
-  'Kit Robótica',
+const DEFAULT_WEEKLY_HORARIOS = [
+  '1ª Aula - (07h as 7h50)',
+  '2ª Aula - (07h50 as 8h40)',
+  '3ª Aula - (08h40 as 9h30)',
+  'Intervalo - 09h30 as 9h45',
+  '4ª Aula - (09h45 as 10h35)',
+  '5ª Aula - (10h35 as 11h25)',
+  '6ª Aula - (11h25 as 12h15)',
+  'Almoço - 12h15 as 13h15',
+  '7ª Aula - (13h15 as 14h05)',
+  '8ª Aula - (14h05 as 14h55)',
+  'Intervalo - 14h55 as 15h10',
+  '9ª Aula - (15h10 as 16h)',
 ];
 
-/**
- * Aulas com plataformas digitais utilizam computadores/notebooks/chromebooks — NÃO tablets.
- * Portanto, a trava de plataforma aplica-se exclusivamente a equipamentos da categoria computador.
- */
-function isComputerEquipmentType(equipmentType?: string): boolean {
-  const norm = (equipmentType || '')
+const WEEKDAY_NAMES_PT: Record<number, string> = {
+  1: 'Segunda-feira',
+  2: 'Terça-feira',
+  3: 'Quarta-feira',
+  4: 'Quinta-feira',
+  5: 'Sexta-feira',
+  6: 'Sábado',
+};
+
+const CHECKOUT_STATUS_META: Record<
+  EquipmentCheckoutStatus,
+  { label: string; shortLabel: string; badgeClass: string }
+> = {
+  aguardando_retirada: {
+    label: 'Aguardando Retirada',
+    shortLabel: 'Aguardando',
+    badgeClass: 'bg-slate-100 text-slate-700 border-slate-300',
+  },
+  retirado: {
+    label: 'Retirado',
+    shortLabel: 'Retirado',
+    badgeClass: 'bg-sky-100 text-sky-800 border-sky-300',
+  },
+  devolvido_ok: {
+    label: 'Devolvido OK',
+    shortLabel: 'Devolvido OK',
+    badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+  },
+  devolvido_avaria: {
+    label: 'Devolvido com Ocorrência/Avaria',
+    shortLabel: 'Com Avaria',
+    badgeClass: 'bg-rose-100 text-rose-800 border-rose-300',
+  },
+};
+
+const INCIDENT_QUICK_CHIPS = [
+  'Carregador faltando',
+  'Tela trincada ou danificada',
+  'Aparelho não devolvido',
+  'Conector USB / teclado com defeito',
+  'Bateria não carrega / não liga',
+  'Cabo HDMI / acessório ausente',
+];
+
+function detectEquivalentWeekdayFromText(text?: string): number | null {
+  const norm = (text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (!norm) return null;
+  if (/\b(segunda|seg-feira|2a feira|2ª feira)\b/.test(norm)) return 1;
+  if (/\b(terca|ter-feira|3a feira|3ª feira)\b/.test(norm)) return 2;
+  if (/\b(quarta|qua-feira|4a feira|4ª feira)\b/.test(norm)) return 3;
+  if (/\b(quinta|qui-feira|5a feira|5ª feira)\b/.test(norm)) return 4;
+  if (/\b(sexta|sex-feira|6a feira|6ª feira)\b/.test(norm)) return 5;
+  return null;
+}
+
+function createInitialReferenceDate(
+  activeAcademicYear?: number,
+  calendar?: SchoolCalendarConfig | null
+): Date {
+  const now = new Date();
+  const targetYear = activeAcademicYear || calendar?.year || now.getFullYear();
+  if (targetYear === now.getFullYear()) return now;
+  const candidate = new Date(targetYear, now.getMonth(), Math.min(now.getDate(), 28), 12, 0, 0);
+  if (calendar?.bimesters && calendar.bimesters.length > 0) {
+    const valid = calendar.bimesters.filter(b => b.startDate && b.endDate);
+    if (valid.length > 0) {
+      const iso = `${candidate.getFullYear()}-${String(candidate.getMonth() + 1).padStart(2, '0')}-${String(candidate.getDate()).padStart(2, '0')}`;
+      const inRange = valid.some(b => iso >= b.startDate && iso <= b.endDate);
+      if (!inRange) {
+        const [y, m, d] = valid[0].startDate.split('-').map(Number);
+        if (y && m && d) return new Date(y, m - 1, d, 12, 0, 0);
+      }
+    }
+  }
+  return candidate;
+}
+
+function normalizeTextSimple(value?: string): string {
+  return (value || '')
     .toLowerCase()
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .trim();
-  if (!norm || norm.includes('tablet')) return false;
+}
+
+function normalizeClassKeyLocal(value?: string): string {
+  return normalizeTextSimple(value)
+    .replace(/[ºª°]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+/**
+ * Aulas com uso de notebook / plataformas digitais na Grade Horária consomem equipamentos da categoria
+ * notebook/computador (Chromebook, Notebook Samsung, Notebook, Computador, etc.) — NÃO tablets ou periféricos.
+ */
+function isComputerEquipmentType(equipmentType?: string): boolean {
+  const norm = normalizeTextSimple(equipmentType);
+  if (!norm) return false;
+  if (
+    norm.includes('tablet') ||
+    norm.includes('ipad') ||
+    norm.includes('projetor') ||
+    norm.includes('data show') ||
+    norm.includes('datashow') ||
+    norm.includes('caixa') ||
+    norm.includes('robotica') ||
+    norm.includes('lousa') ||
+    norm.includes('camera') ||
+    norm.includes('microfone') ||
+    norm.includes('impressora') ||
+    norm.includes('fone') ||
+    norm.includes('headset')
+  ) {
+    return false;
+  }
   return (
     norm.includes('computador') ||
     norm.includes('notebook') ||
     norm.includes('chromebook') ||
+    norm.includes('chrome') ||
+    norm.includes('samsung') ||
+    norm.includes('netbook') ||
+    norm.includes('ultrabook') ||
     norm.includes('desktop') ||
     norm.includes('laptop') ||
-    /\bpc\b/.test(norm)
+    norm.includes('positivo') ||
+    norm.includes('lenovo') ||
+    norm.includes('multilaser') ||
+    norm.includes('acer') ||
+    norm.includes('dell') ||
+    norm.includes('asus') ||
+    norm.includes('vaio') ||
+    norm.includes('carrinho') ||
+    /\b(pc|hp)\b/.test(norm)
   );
 }
-
-const CONDITION_META: Record<
-  EquipmentCondition,
-  { numberLabel: string; label: string; shortLabel: string; badgeClass: string }
-> = {
-  em_uso: {
-    numberLabel: '1. Em Uso',
-    label: '1. Em Uso (Disponível para agendamento)',
-    shortLabel: '1. Em Uso',
-    badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-300',
-  },
-  quebrado: {
-    numberLabel: '2. Quebrado',
-    label: '2. Quebrado (Indisponível)',
-    shortLabel: '2. Quebrado',
-    badgeClass: 'bg-rose-100 text-rose-800 border-rose-300',
-  },
-  em_manutencao: {
-    numberLabel: '3. Em manutenção',
-    label: '3. Em manutenção (Assistência)',
-    shortLabel: '3. Em manutenção',
-    badgeClass: 'bg-amber-100 text-amber-800 border-amber-300',
-  },
-};
 
 function createDefaultEquipmentList(count: number = DEFAULT_TABLETS_COUNT): EquipmentItem[] {
   return Array.from({ length: count }, (_, idx) => ({
@@ -139,23 +291,68 @@ function createDefaultEquipmentList(count: number = DEFAULT_TABLETS_COUNT): Equi
   }));
 }
 
-export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, classes }) => {
-  const [activeTab, setActiveTab] = useState<'grade' | 'equipamentos'>('grade');
-  const [dataReferencia, setDataReferencia] = useState<Date>(new Date());
+export const TabletsManager: React.FC<TabletsManagerProps & { resetToHubKey?: number }> = ({
+  schoolId: propSchoolId,
+  currentUser,
+  classes,
+  students,
+  calendar: propCalendar,
+  activeAcademicYear,
+}) => {
+
+  const effectiveSchoolId = propSchoolId || storageService.getActiveSchoolId();
+  const effectiveAcademicYear = normalizeAcademicYear(activeAcademicYear ?? getActiveAcademicYear());
+
+  // Calendário Escolar Oficial da Escola (2026/2027 e Modo Simulação)
+  const [schoolCalendar, setSchoolCalendar] = useState<SchoolCalendarConfig>(() =>
+    propCalendar || storageService.getSchoolCalendar(effectiveSchoolId)
+  );
+  useEffect(() => {
+    if (propCalendar) {
+      setSchoolCalendar(propCalendar);
+    } else {
+      setSchoolCalendar(storageService.getSchoolCalendar(effectiveSchoolId));
+    }
+  }, [propCalendar, effectiveSchoolId, activeAcademicYear]);
+
+  const [dataReferencia, setDataReferencia] = useState<Date>(() => {
+    const cached = lerCacheTablets(effectiveSchoolId, effectiveAcademicYear);
+    if (isDemoModeActive() && Array.isArray(cached?.agendamentos) && cached.agendamentos.length > 0) {
+      const firstDate = String(cached.agendamentos[0]?.data || '').slice(0, 10);
+      const parts = firstDate.split('-').map(Number);
+      if (parts.length === 3 && parts[0] && parts[1] && parts[2]) {
+        return new Date(parts[0], parts[1] - 1, parts[2], 12, 0, 0);
+      }
+    }
+    return createInitialReferenceDate(effectiveAcademicYear, propCalendar || storageService.getSchoolCalendar(effectiveSchoolId));
+  });
   const [sincronizando, setSincronizando] = useState(false);
   const [mensagem, setMensagem] = useState<{ texto: string; tipo: 'sucesso' | 'erro' | 'info' | '' }>({
     texto: '',
     tipo: '',
   });
 
-  // Grade Horária da Escola para Trava de Aulas com Plataforma Digital
+  // Grade Horária da Escola (TimetableWorkspace + TeacherSchedules) para cálculo automático de notebooks e autopreenchimento
   const [teacherSchedules, setTeacherSchedules] = useState<TeacherScheduleSlot[]>(() =>
-    storageService.getTeacherSchedules()
+    storageService.getTeacherSchedules(effectiveSchoolId)
+  );
+  const [timetableWorkspace, setTimetableWorkspace] = useState<TimetableWorkspace>(() =>
+    storageService.getTimetableWorkspace(effectiveSchoolId)
+  );
+  const [localStudents, setLocalStudents] = useState<Student[]>(() =>
+    storageService.getStudents(effectiveSchoolId)
   );
 
-  useEffect(() => {
-    const sId = storageService.getActiveSchoolId();
+  const syncTimetableAndStudents = () => {
+    const sId = effectiveSchoolId || storageService.getActiveSchoolId();
     setTeacherSchedules(storageService.getTeacherSchedules(sId));
+    setTimetableWorkspace(storageService.getTimetableWorkspace(sId));
+    setLocalStudents(storageService.getStudents(sId));
+    setSchoolCalendar(storageService.getSchoolCalendar(sId));
+
+    // No Modo Simulação, jamais cruza com dados atuais do Firestore
+    if (isDemoModeActive()) return;
+
     firestoreService
       .getTeacherSchedules(sId)
       .then(cloud => {
@@ -165,18 +362,46 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
         }
       })
       .catch(() => {});
-  }, []);
 
-  // Base de Dados (Inicializa isolada por escola ativa via cache local ou baseline apenas para escola padrão)
+    firestoreService
+      .getTimetableWorkspace(sId)
+      .then(cloudWs => {
+        if (cloudWs && Array.isArray(cloudWs.cells)) {
+          setTimetableWorkspace(cloudWs);
+        }
+      })
+      .catch(() => {});
+
+    firestoreService
+      .getSchoolCalendar(sId, activeAcademicYear)
+      .then(cloudCal => {
+        if (cloudCal && Array.isArray(cloudCal.bimesters)) {
+          storageService.setSchoolCalendar(cloudCal, sId);
+          setSchoolCalendar(cloudCal);
+        }
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    syncTimetableAndStudents();
+  }, [effectiveSchoolId, activeAcademicYear]);
+
+  // Base de Dados (Inicializa isolada por escola ativa e ano letivo via cache local ou baseline apenas para escola padrão em 2026)
   const [baseDeDados, setBaseDeDados] = useState<TabletsDatabase>(() => {
-    const sId = storageService.getActiveSchoolId();
-    const cached = lerCacheTablets(sId);
+    const sId = effectiveSchoolId;
+    const cached = lerCacheTablets(sId, effectiveAcademicYear);
     if (cached && (cached.agendamentos || cached.horarios)) {
       const equips =
         Array.isArray(cached.equipamentos) && cached.equipamentos.length > 0
           ? cached.equipamentos
           : createDefaultEquipmentList(cached.maxTablets || DEFAULT_TABLETS_COUNT);
-      return { ...cached, equipamentos: equips };
+      const filteredAgs = Array.isArray(cached.agendamentos)
+        ? cached.agendamentos.filter((ag: AgendamentoTablet) =>
+            matchesAcademicYear(ag.anoLetivo, effectiveAcademicYear)
+          )
+        : [];
+      return { ...cached, agendamentos: filteredAgs, equipamentos: equips };
     }
     const defaultEmpty: TabletsDatabase = {
       agendamentos: [],
@@ -199,7 +424,7 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
       feriados: [],
     };
     const base =
-      sId === DEFAULT_SCHOOL_ID
+      sId === DEFAULT_SCHOOL_ID && effectiveAcademicYear === DEFAULT_ACADEMIC_YEAR
         ? ((tabletsBaseline as unknown as TabletsDatabase) || defaultEmpty)
         : defaultEmpty;
     return {
@@ -213,21 +438,6 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
 
   // Tipo de Equipamento selecionado na Grade Semanal
   const [selectedEquipmentType, setSelectedEquipmentType] = useState<string>('Tablet');
-
-  // Estados do Cadastro de Equipamentos
-  const [eqFilterType, setEqFilterType] = useState<string>('todos');
-  const [eqFilterCondition, setEqFilterCondition] = useState<string>('todas');
-  const [eqSearch, setEqSearch] = useState<string>('');
-  const [newEqType, setNewEqType] = useState<string>('Tablet');
-  const [newEqCustomType, setNewEqCustomType] = useState<string>('');
-  const [newEqNamePrefix, setNewEqNamePrefix] = useState<string>('Tablet');
-  const [newEqPatrimonio, setNewEqPatrimonio] = useState<string>('');
-  const [newEqQty, setNewEqQty] = useState<number>(1);
-  const [newEqCondition, setNewEqCondition] = useState<EquipmentCondition>('em_uso');
-  const [newEqObs, setNewEqObs] = useState<string>('');
-  const [editingEqId, setEditingEqId] = useState<string | null>(null);
-  const [editingEqData, setEditingEqData] = useState<EquipmentItem | null>(null);
-  const [salvandoEquipamentos, setSalvandoEquipamentos] = useState(false);
 
   // Modal de Agendamento / Cancelamento
   const [modalAberto, setModalAberto] = useState(false);
@@ -245,12 +455,30 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
     professor: currentUser?.name || '',
     turma: '',
     quantity: 17,
-    senha: currentUser?.pin || '',
   });
 
   const [reservaSelecionadaParaCancelar, setReservaSelecionadaParaCancelar] = useState<string>('');
-  const [senhaCancelar, setSenhaCancelar] = useState<string>(currentUser?.pin || '');
   const [enviandoOperacao, setEnviandoOperacao] = useState(false);
+
+  // Estado de autopreenchimento pela Grade Horária no Modal
+  const [autoFilledTurmaInfo, setAutoFilledTurmaInfo] = useState<{
+    turma: string;
+    discipline?: string;
+    isSaturdayLetivo?: boolean;
+    equivalentWeekdayLabel?: string;
+  } | null>(null);
+
+  // Estados do Checklist Rápido de Retirada e Devolução (PROATEC / AOE / Gestão)
+  const [checklistDateIso, setChecklistDateIso] = useState<string>(() => {
+    const d = dataReferencia;
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  });
+  const [showDailyChecklist, setShowDailyChecklist] = useState<boolean>(true);
+  const [updatingCheckoutId, setUpdatingCheckoutId] = useState<string | null>(null);
+  const [avariaModalBooking, setAvariaModalBooking] = useState<AgendamentoTablet | null>(null);
+  const [avariaDescricao, setAvariaDescricao] = useState<string>('');
+  const [avariaQuantidade, setAvariaQuantidade] = useState<number>(1);
+  const [avariaSalvando, setAvariaSalvando] = useState<boolean>(false);
 
   // Identificação do Usuário Logado
   const userName = currentUser?.name || 'Professor / Docente';
@@ -269,18 +497,29 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
     userRoleLabel.toLowerCase().includes('administrador') ||
     (userRole.includes('admin') && !userRole.includes('gest'));
 
+  const { isArchived } = useAcademicYear();
   const isGestao = userRole === 'gestao_paac';
-  const canManageEquipment = isAdmin || isGestao;
+  const canManageEquipment = (isAdmin || isGestao) && !isArchived;
+
+  const normUserRoleLabel = normalizeTextSimple(userRoleLabel);
+  const canOperateCheckout =
+    !isArchived &&
+    (canManageEquipment ||
+      userRole === 'aoe' ||
+      normUserRoleLabel.includes('proatec') ||
+      normUserRoleLabel.includes('aoe') ||
+      normUserRoleLabel.includes('gest') ||
+      normUserRoleLabel.includes('coorden') ||
+      normUserRoleLabel.includes('diret'));
 
   useEffect(() => {
     if (userName && !modoAdminOutroUsuario) {
       setFormAgendar(prev => ({
         ...prev,
         professor: userName,
-        senha: currentUser?.pin || '1234',
       }));
     }
-  }, [userName, currentUser?.pin, modoAdminOutroUsuario]);
+  }, [userName, modoAdminOutroUsuario]);
 
   const formatarPrimeiroEUltimoNome = (nome: string): string => {
     if (!nome || !nome.trim()) return '';
@@ -332,12 +571,7 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
     return str;
   };
 
-  const formatarDataIso = (d: Date) => {
-    const ano = d.getFullYear();
-    const mes = String(d.getMonth() + 1).padStart(2, '0');
-    const dia = String(d.getDate()).padStart(2, '0');
-    return `${ano}-${mes}-${dia}`;
-  };
+  const formatarDataIso = (d: Date) => toLocalIsoDate(d);
 
   const formatarDataBR = (d: Date) =>
     d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
@@ -349,6 +583,85 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
     return new Date(data.setDate(diff));
   };
 
+  // Verifica se uma data é Sábado Letivo (ou Reposição) e qual dia da semana equivalente aplica
+  const getSaturdayLetivoInfo = (
+    dateIso: string
+  ): { event: SchoolCalendarEvent; equivalentWeekday: number | null; equivalentWeekdayLabel: string | null } | null => {
+    if (!dateIso || !schoolCalendar?.events) return null;
+    const dow = getDayOfWeekFromDateStr(dateIso);
+    if (dow !== 6) return null;
+    const match = schoolCalendar.events.find(
+      ev =>
+        eventCoversDate(ev, dateIso) &&
+        (ev.type === 'sabado_letivo' || ev.type === 'reposicao' || ev.countsAsSchoolDay === true)
+    );
+    if (!match) return null;
+    const eqDay =
+      typeof match.equivalentWeekday === 'number' && match.equivalentWeekday >= 1 && match.equivalentWeekday <= 5
+        ? match.equivalentWeekday
+        : detectEquivalentWeekdayFromText(`${match.title || ''} ${match.notes || ''}`);
+    return {
+      event: match,
+      equivalentWeekday: eqDay,
+      equivalentWeekdayLabel: eqDay ? WEEKDAY_NAMES_PT[eqDay] : null,
+    };
+  };
+
+  // Nota: resolveEffectiveWeekdayForDate centralizado em src/utils/calendarUtils.ts
+
+  // Verifica bloqueios de Feriado / Recesso / Férias exclusivamente no Calendário Letivo central
+  const getDayBlockInfo = (
+    dateIso: string
+  ): { blocked: boolean; badge: string; reason: string; source: 'calendar' | null } => {
+    if (schoolCalendar) {
+      const matchingEvents = (schoolCalendar.events || []).filter(ev => eventCoversDate(ev, dateIso));
+      const positiveEvent = matchingEvents.find(
+        ev => ev.type === 'sabado_letivo' || ev.type === 'reposicao' || ev.countsAsSchoolDay === true
+      );
+      if (positiveEvent) {
+        return { blocked: false, badge: '', reason: '', source: null };
+      }
+      const blockingEvent = matchingEvents.find(
+        ev =>
+          ev.type === 'feriado' ||
+          ev.type === 'recesso' ||
+          ev.type === 'ferias' ||
+          ev.countsAsSchoolDay === false
+      );
+      if (blockingEvent) {
+        const badge =
+          blockingEvent.type === 'feriado'
+            ? 'Feriado'
+            : blockingEvent.type === 'recesso'
+            ? 'Recesso'
+            : blockingEvent.type === 'ferias'
+            ? 'Férias'
+            : 'Sem Aula';
+        return {
+          blocked: true,
+          badge,
+          reason: blockingEvent.title || 'Feriado / Recesso do Calendário Escolar',
+          source: 'calendar',
+        };
+      }
+
+      const dateYear = Number(dateIso.slice(0, 4));
+      if (schoolCalendar.year === dateYear) {
+        const calStatus = getCalendarDayStatus(dateIso, schoolCalendar);
+        if (!calStatus.isSchoolDay) {
+          return {
+            blocked: true,
+            badge: 'Recesso / Férias',
+            reason: calStatus.reason || 'Dia não letivo no Calendário Oficial',
+            source: 'calendar',
+          };
+        }
+      }
+    }
+
+    return { blocked: false, badge: '', reason: '', source: null };
+  };
+
   const diasDaSemana = useMemo(() => {
     const segunda = getSegundaFeira(dataReferencia);
     const dias: Date[] = [];
@@ -357,8 +670,32 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
       dia.setDate(segunda.getDate() + i);
       dias.push(dia);
     }
+    // Inclui dinamicamente a coluna de Sábado quando houver Sábado Letivo nesta semana
+    const sabado = new Date(segunda);
+    sabado.setDate(segunda.getDate() + 5);
+    if (getSaturdayLetivoInfo(formatarDataIso(sabado))) {
+      dias.push(sabado);
+    }
     return dias;
-  }, [dataReferencia]);
+  }, [dataReferencia, schoolCalendar]);
+
+  // Mantém a data do Checklist Diário dentro da semana visível ao navegar semanas
+  useEffect(() => {
+    if (diasDaSemana.length === 0) return;
+    const isos = diasDaSemana.map(formatarDataIso);
+    if (!isos.includes(checklistDateIso)) {
+      const todayIso = formatarDataIso(new Date());
+      if (isos.includes(todayIso)) {
+        setChecklistDateIso(todayIso);
+      } else {
+        // Preferir o primeiro dia da semana que possua reservas, ou a segunda-feira
+        const firstDayWithBookings = isos.find(iso =>
+          baseDeDados.agendamentos.some(a => normalizarDataStr(a.data) === iso)
+        );
+        setChecklistDateIso(firstDayWithBookings || isos[0]);
+      }
+    }
+  }, [diasDaSemana]);
 
   const mudarSemana = (direcao: number) => {
     setDataReferencia(prev => {
@@ -368,10 +705,12 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
     });
   };
 
-  const carregarDadosDoSheets = async () => {
-    setSincronizando(true);
+  const carregarDadosDoSheets = async (forceRefresh = false) => {
+    if (forceRefresh || baseDeDados.agendamentos.length === 0) {
+      setSincronizando(true);
+    }
     try {
-      const resultado = await carregarTabletsSeguro(classes);
+      const resultado = await carregarTabletsSeguro(classes, forceRefresh, effectiveAcademicYear);
       const data = resultado.data;
 
       if (data) {
@@ -382,6 +721,7 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
 
         const agendamentosUnicosMap = new Map<string, AgendamentoTablet>();
         for (const ag of (data.agendamentos || [])) {
+          if (!matchesAcademicYear(ag?.anoLetivo, effectiveAcademicYear)) continue;
           const tipo = (ag.equipmentType || 'Tablet').trim();
           const qty = Number(ag.quantity ?? ag.tablets ?? 0);
           const key = ag.id
@@ -419,6 +759,10 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
           feriados: data.feriados || [],
           equipamentos: equips,
           maxTablets: data.maxTablets,
+          gradeEquipamentoMap:
+            data.gradeEquipamentoMap && typeof data.gradeEquipamentoMap === 'object'
+              ? data.gradeEquipamentoMap
+              : (baseDeDados.gradeEquipamentoMap || {}),
         };
 
         setBaseDeDados(novoDb);
@@ -431,13 +775,20 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
   };
 
   useEffect(() => {
-    carregarDadosDoSheets();
-    const handleAutoSync = () => {
-      carregarDadosDoSheets();
+    carregarDadosDoSheets(false);
+    const handleAutoSync = (ev: Event) => {
+      const scope = (ev as CustomEvent)?.detail?.scope;
+      if (scope === 'attendance') return;
+      if (scope === 'timetable') {
+        syncTimetableAndStudents();
+        return;
+      }
+      carregarDadosDoSheets(false);
+      syncTimetableAndStudents();
     };
     window.addEventListener('sigaescola-data-synced', handleAutoSync);
     return () => window.removeEventListener('sigaescola-data-synced', handleAutoSync);
-  }, []);
+  }, [effectiveSchoolId, effectiveAcademicYear]);
 
   // Lista de Equipamentos Consolidada
   const equipmentList = useMemo<EquipmentItem[]>(() => {
@@ -462,6 +813,21 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
       setSelectedEquipmentType(equipmentTypes[0] || 'Tablet');
     }
   }, [equipmentTypes, selectedEquipmentType]);
+
+  // Estrutura de horários lida diretamente da Grade & Calendário central (com fallback padrão se vazio)
+  const effectiveHorarios = useMemo<string[]>(() => {
+    const periods = timetableWorkspace?.periods;
+    if (Array.isArray(periods) && periods.length > 0) {
+      return periods.map(p => {
+        const label = (p.label || (p.number ? `${p.number}ª Aula` : p.id || '')).trim();
+        if (p.start && p.end) {
+          return `${label} - (${p.start} às ${p.end})`;
+        }
+        return label;
+      }).filter(Boolean);
+    }
+    return DEFAULT_WEEKLY_HORARIOS;
+  }, [timetableWorkspace?.periods]);
 
   // Resumo por Tipo e por Condição (1. Em Uso, 2. Quebrado, 3. Em manutenção)
   const inventoryStats = useMemo(() => {
@@ -499,11 +865,285 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
 
   const activeCapacitySelectedType = getActiveCapacityForType(selectedEquipmentType);
 
+  // Estudantes ativos matriculados na escola (exclui transferidos)
+  const activeStudentList = useMemo<Student[]>(() => {
+    const source = Array.isArray(students) && students.length > 0 ? students : localStudents;
+    return source.filter(s => s.status !== 'transferido');
+  }, [students, localStudents]);
+
+  // Tipos de equipamentos da categoria notebook/computador cadastrados na escola
+  const notebookEquipmentTypes = useMemo<string[]>(() => {
+    return equipmentTypes
+      .filter(t => isComputerEquipmentType(t))
+      .sort((a, b) => {
+        const capA = getActiveCapacityForType(a) > 0 ? 1 : 0;
+        const capB = getActiveCapacityForType(b) > 0 ? 1 : 0;
+        if (capA !== capB) return capB - capA;
+        return a.localeCompare(b, 'pt-BR');
+      });
+  }, [equipmentTypes, equipmentList]);
+
+  // Extrai do modelo de Grade Horária (TimetableWorkspace com fallback para teacherSchedules)
+  // todos os dias e aulas que utilizam notebook / plataformas digitais
+  const effectiveNotebookSchedules = useMemo<TeacherScheduleSlot[]>(() => {
+    const rawSlots: TeacherScheduleSlot[] = [];
+
+    if (timetableWorkspace && Array.isArray(timetableWorkspace.cells) && timetableWorkspace.cells.length > 0) {
+      const criteria = getActiveCriteria(timetableWorkspace);
+      const targetYear = timetableWorkspace.activeYear || criteria.year || getActiveAcademicYear();
+      const gradeCurriculum = (timetableWorkspace.gradeCurriculum || []).filter(gc =>
+        matchesAcademicYear(gc.anoLetivo, targetYear)
+      );
+      for (const cell of timetableWorkspace.cells) {
+        if (cell.fixedLabel) continue;
+        const matchedCurriculum = gradeCurriculum.find(gc => {
+          if (normalizeText(gc.componenteCurricular || gc.discipline) !== normalizeText(cell.discipline || '')) return false;
+          const clsSeries = extractGradeSeriesFromClass({ id: cell.classId, name: cell.className, grade: '' });
+          return normalizeGradeSeriesMatchKey(gc.gradeSeries) === normalizeGradeSeriesMatchKey(clsSeries);
+        });
+        const configuredEqType = cell.equipmentType || matchedCurriculum?.equipmentType || undefined;
+        const usesEqFromMatrix = Boolean(matchedCurriculum?.usesEquipment || configuredEqType);
+
+        const usesNotebook =
+          usesEqFromMatrix ||
+          cell.category === 'note' ||
+          cell.hasPlatform === true ||
+          isNoteDiscipline(cell.discipline, criteria) ||
+          hasPlatformKeyword(cell.discipline, criteria);
+        if (!usesNotebook) continue;
+
+        rawSlots.push({
+          id: cell.id || `tt-${cell.dayOfWeek}-${cell.periodId}-${cell.classId}`,
+          schoolId: timetableWorkspace.schoolId,
+          teacherName: cell.teacherName || 'Docente da Grade',
+          classId: cell.classId,
+          className: cell.className,
+          dayOfWeek: cell.dayOfWeek,
+          periodId: cell.periodId,
+          periodName: cell.periodLabel || (cell.periodNumber ? `${cell.periodNumber}ª Aula` : cell.periodId),
+          subject: cell.discipline || 'Uso de Notebook',
+          hasPlatform: true,
+          platformName: configuredEqType
+            ? `${cell.discipline || 'Uso de Notebook'} (${configuredEqType})`
+            : cell.platformName || cell.discipline || 'Notebook / Plataforma',
+          equipmentType: configuredEqType,
+        });
+      }
+    } else if (Array.isArray(teacherSchedules) && teacherSchedules.length > 0) {
+      for (const slot of teacherSchedules) {
+        if (!slot.hasPlatform && !slot.equipmentType) continue;
+        rawSlots.push(slot);
+      }
+    }
+
+    // Deduplica por (dia da semana, aula, turma) para nunca contabilizar a mesma turma 2x na mesma aula
+    const dedup = new Map<string, TeacherScheduleSlot>();
+    for (const slot of rawSlots) {
+      const periodKey = normalizePeriodForMatch(slot.periodName || slot.periodId);
+      const classKey = normalizeClassKeyLocal(slot.className || slot.classId);
+      if (!periodKey || !classKey) continue;
+      const key = `${slot.dayOfWeek}|${periodKey}|${classKey}`;
+      if (!dedup.has(key)) {
+        dedup.set(key, slot);
+      }
+    }
+    return Array.from(dedup.values());
+  }, [timetableWorkspace, teacherSchedules]);
+
+  // Contabiliza a quantidade de estudantes ativos matriculados em uma turma da Grade Horária
+  const getStudentCountForClass = (classId?: string, className?: string): number => {
+    const matchedCls = classes.find(
+      c =>
+        isStudentInClass({ classId, className }, c) ||
+        (classId && normalizeClassKeyLocal(c.id) === normalizeClassKeyLocal(classId)) ||
+        (className && normalizeClassKeyLocal(c.name) === normalizeClassKeyLocal(className))
+    );
+
+    if (matchedCls) {
+      const activeCount = activeStudentList.filter(s => isStudentInClass(s, matchedCls)).length;
+      if (activeCount > 0) return activeCount;
+      if (typeof matchedCls.totalStudents === 'number' && matchedCls.totalStudents > 0) {
+        return matchedCls.totalStudents;
+      }
+    }
+
+    const fallbackTarget = { id: classId || className || '', name: className || classId || '' };
+    if (fallbackTarget.id || fallbackTarget.name) {
+      const directCount = activeStudentList.filter(s => isStudentInClass(s, fallbackTarget)).length;
+      if (directCount > 0) return directCount;
+    }
+
+    return 0;
+  };
+
+  // Detecta se a disciplina/plataforma da Grade Horária cita explicitamente um modelo cadastrado (ex: Chromebook, Samsung)
+  const detectExplicitNotebookTypeFromText = (text?: string): string | null => {
+    const normText = normalizeTextSimple(text);
+    if (!normText || notebookEquipmentTypes.length === 0) return null;
+
+    // 1. Correspondência pelo nome completo do tipo cadastrado
+    for (const typeName of notebookEquipmentTypes) {
+      const normType = normalizeTextSimple(typeName);
+      if (normType && normText.includes(normType)) return typeName;
+    }
+
+    // 2. Correspondência por palavra distintiva (ex: "samsung" -> "Notebook Samsung", "chromebook" -> "Chromebook")
+    const genericWords = new Set(['notebook', 'computador', 'laptop', 'desktop', 'carrinho', 'pc', 'de', 'da', 'do']);
+    for (const typeName of notebookEquipmentTypes) {
+      const tokens = normalizeTextSimple(typeName)
+        .split(/\s+/)
+        .filter(tok => tok.length >= 3 && !genericWords.has(tok));
+      if (tokens.some(tok => normText.includes(tok))) {
+        return typeName;
+      }
+    }
+    return null;
+  };
+
+  // Aloca os slots de notebook da Grade Horária para um (dia, aula) nos equipamentos notebook cadastrados
+  const getNotebookAllocationsForSlot = (dateIso: string, aulaLabel: string): NotebookGradeAllocation[] => {
+    if (!dateIso || !aulaLabel || effectiveNotebookSchedules.length === 0) return [];
+    const { dayOfWeek } = resolveEffectiveWeekdayForDate(dateIso, schoolCalendar);
+    if (dayOfWeek < 0) return [];
+
+    const periodNorm = normalizePeriodForMatch(aulaLabel);
+    const matchingSlots = effectiveNotebookSchedules
+      .filter(
+        slot =>
+          slot.dayOfWeek === dayOfWeek &&
+          isSamePeriodLabel(slot.periodName || slot.periodId, aulaLabel)
+      )
+      .sort((a, b) => (a.className || a.classId || '').localeCompare(b.className || b.classId || '', 'pt-BR'));
+
+    if (matchingSlots.length === 0) return [];
+
+    const gradeMap = baseDeDados.gradeEquipamentoMap || {};
+    const remainingByType = new Map<string, number>();
+    const assignedClassesByType = new Map<string, number>();
+
+    for (const t of notebookEquipmentTypes) {
+      remainingByType.set(t, getActiveCapacityForType(t));
+      assignedClassesByType.set(t, 0);
+    }
+
+    const activeNotebookTypes = notebookEquipmentTypes.filter(t => getActiveCapacityForType(t) > 0);
+    const candidatePool = activeNotebookTypes.length > 0 ? activeNotebookTypes : notebookEquipmentTypes;
+
+    const draft = matchingSlots.map(slot => {
+      const classLabel = slot.className || slot.classId || 'Turma';
+      const slotKey = `${dayOfWeek}|${periodNorm}|${normalizeClassKeyLocal(slot.className || slot.classId)}`;
+      const studentCount = getStudentCountForClass(slot.classId, slot.className);
+      const savedType = gradeMap[slotKey];
+      const matchedSavedType = savedType
+        ? notebookEquipmentTypes.find(t => t.toLowerCase() === savedType.toLowerCase()) || null
+        : null;
+      const matchedCurriculumType =
+        !matchedSavedType && slot.equipmentType
+          ? notebookEquipmentTypes.find(t => t.toLowerCase() === slot.equipmentType!.toLowerCase()) ||
+            detectExplicitNotebookTypeFromText(slot.equipmentType)
+          : null;
+      const detectedFromText =
+        !matchedSavedType && !matchedCurriculumType
+          ? detectExplicitNotebookTypeFromText(`${slot.platformName || ''} ${slot.subject || ''}`)
+          : null;
+
+      return {
+        slot,
+        slotKey,
+        className: classLabel,
+        teacherName: slot.teacherName || 'Docente da Grade',
+        discipline: slot.platformName || slot.subject || 'Uso de Notebook',
+        studentCount,
+        explicitType: matchedSavedType || matchedCurriculumType || detectedFromText,
+        isExplicitOverride: Boolean(matchedSavedType),
+      };
+    });
+
+    const results: NotebookGradeAllocation[] = new Array(draft.length);
+
+    // Passo 1: aplica primeiro atribuições explícitas (definidas pela Gestão ou nomeadas na Grade)
+    draft.forEach((item, idx) => {
+      if (item.explicitType) {
+        const prevRem = remainingByType.get(item.explicitType) ?? 0;
+        remainingByType.set(item.explicitType, prevRem - item.studentCount);
+        assignedClassesByType.set(item.explicitType, (assignedClassesByType.get(item.explicitType) || 0) + 1);
+        results[idx] = {
+          slot: item.slot,
+          slotKey: item.slotKey,
+          className: item.className,
+          teacherName: item.teacherName,
+          discipline: item.discipline,
+          studentCount: item.studentCount,
+          assignedEquipmentType: item.explicitType,
+          isExplicitOverride: item.isExplicitOverride,
+        };
+      }
+    });
+
+    // Passo 2: distribui automaticamente os demais slots entre os modelos de notebook em uso cadastrados
+    draft.forEach((item, idx) => {
+      if (results[idx]) return;
+      let chosenType: string | null = null;
+
+      if (candidatePool.length > 0) {
+        const unusedTypes = candidatePool.filter(t => (assignedClassesByType.get(t) || 0) === 0);
+        if (unusedTypes.length > 0) {
+          const fitting = unusedTypes.find(t => (remainingByType.get(t) ?? 0) >= item.studentCount);
+          chosenType =
+            fitting ||
+            [...unusedTypes].sort((a, b) => (remainingByType.get(b) ?? 0) - (remainingByType.get(a) ?? 0))[0];
+        } else {
+          chosenType = [...candidatePool].sort(
+            (a, b) => (remainingByType.get(b) ?? 0) - (remainingByType.get(a) ?? 0)
+          )[0];
+        }
+      }
+
+      if (chosenType) {
+        const prevRem = remainingByType.get(chosenType) ?? 0;
+        remainingByType.set(chosenType, prevRem - item.studentCount);
+        assignedClassesByType.set(chosenType, (assignedClassesByType.get(chosenType) || 0) + 1);
+      }
+
+      results[idx] = {
+        slot: item.slot,
+        slotKey: item.slotKey,
+        className: item.className,
+        teacherName: item.teacherName,
+        discipline: item.discipline,
+        studentCount: item.studentCount,
+        assignedEquipmentType: chosenType,
+        isExplicitOverride: false,
+      };
+    });
+
+    return results;
+  };
+
+  // Retorna o total de unidades consumidas automaticamente pela Grade Horária para um (dia, aula, tipo)
+  const getGradeUsageForSlotAndType = (
+    dataIso: string,
+    aula: string,
+    tipo: string
+  ): { allocations: NotebookGradeAllocation[]; totalStudents: number } => {
+    if (!isComputerEquipmentType(tipo)) {
+      return { allocations: [], totalStudents: 0 };
+    }
+    const normType = (tipo || '').trim().toLowerCase();
+    const allAllocations = getNotebookAllocationsForSlot(dataIso, aula);
+    const matching = allAllocations.filter(
+      al => (al.assignedEquipmentType || '').trim().toLowerCase() === normType
+    );
+    const totalStudents = matching.reduce((acc, cur) => acc + cur.studentCount, 0);
+    return { allocations: matching, totalStudents };
+  };
+
   const getBookingsForSlotAndType = (dataIso: string, aula: string, tipo: string) => {
     const normType = (tipo || 'Tablet').trim().toLowerCase();
     return baseDeDados.agendamentos.filter(a => {
       if (normalizarDataStr(a.data) !== dataIso) return false;
-      if (String(a.aula).trim() !== aula) return false;
+      const storedAula = String(a.aula || '').trim();
+      if (storedAula !== aula && !isSamePeriodLabel(storedAula, aula)) return false;
       const agType = (a.equipmentType || 'Tablet').trim().toLowerCase();
       return agType === normType;
     });
@@ -512,8 +1152,42 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
   const getAvailableForSlotAndType = (dataIso: string, aula: string, tipo: string): number => {
     const cap = getActiveCapacityForType(tipo);
     const bookings = getBookingsForSlotAndType(dataIso, aula, tipo);
-    const used = bookings.reduce((acc, cur) => acc + (cur.quantity ?? cur.tablets ?? 0), 0);
-    return Math.max(0, cap - used);
+    const manualUsed = bookings.reduce((acc, cur) => acc + (cur.quantity ?? cur.tablets ?? 0), 0);
+    const gradeUsed = getGradeUsageForSlotAndType(dataIso, aula, tipo).totalStudents;
+    return Math.max(0, cap - gradeUsed - manualUsed);
+  };
+
+  const handleAssignGradeSlotEquipment = async (slotKey: string, nextEquipmentType: string) => {
+    if (!canManageEquipment) return;
+    const nextMap: Record<string, string> = {
+      ...(baseDeDados.gradeEquipamentoMap || {}),
+      [slotKey]: nextEquipmentType,
+    };
+    const updatedDb: TabletsDatabase = {
+      ...baseDeDados,
+      gradeEquipamentoMap: nextMap,
+    };
+    setBaseDeDados(updatedDb);
+    try {
+      await salvarReservaTabletsSeguro(
+        {
+          action: 'salvar_config_tablets',
+          gradeEquipamentoMap: nextMap,
+        },
+        updatedDb,
+        effectiveAcademicYear
+      );
+      setMensagem({
+        texto: `✅ Modelo "${nextEquipmentType}" vinculado à aula da Grade Horária com recálculo automático da disponibilidade.`,
+        tipo: 'sucesso',
+      });
+      setTimeout(() => setMensagem({ texto: '', tipo: '' }), 4000);
+    } catch (err: any) {
+      setMensagem({
+        texto: 'Erro ao salvar vínculo do equipamento na Grade Horária: ' + (err?.message || ''),
+        tipo: 'erro',
+      });
+    }
   };
 
   const listaProfessores = useMemo(() => {
@@ -541,13 +1215,14 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
       .sort((a, b) => a.localeCompare(b, 'pt-BR'));
   }, [baseDeDados.professores, classes, currentUser]);
 
+  // Turmas lidas exclusivamente do cadastro central de Turmas do ano letivo ativo
   const listaTurmas = useMemo(() => {
-    const doSheets = baseDeDados.turmas || [];
-    const daPlataforma = classes.map(c => c.name);
-    return Array.from(new Set([...doSheets, ...daPlataforma])).filter(Boolean).sort();
-  }, [baseDeDados.turmas, classes]);
+    return Array.from(
+      new Set<string>(classes.map(c => (c.name || '').trim()).filter(Boolean))
+    ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  }, [classes]);
 
-  // A trava de plataforma aplica-se apenas a computadores/notebooks/chromebooks (Tablets ficam livres)
+  // A dedução automática da Grade Horária aplica-se apenas a notebooks/computadores (Chromebooks, Samsung, etc.)
   const selectedTypeUsesPlatformLock = useMemo(
     () => isComputerEquipmentType(selectedEquipmentType),
     [selectedEquipmentType]
@@ -558,30 +1233,77 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
     [formAgendar.equipmentType]
   );
 
-  // Verifica trava de plataforma para o agendamento atual dentro do Modal (somente para computadores)
-  const modalPlatformSlotsForPeriod = useMemo(() => {
+  // Alocações da Grade Horária para o horário aberto no Modal (somente para notebooks/computadores)
+  const modalAllNotebookAllocations = useMemo(() => {
     if (!modalContext || !formTypeUsesPlatformLock) return [];
-    return findPlatformSlotsForDateAndPeriod({
-      dateStr: modalContext.dataIso,
-      aulaLabel: modalContext.aula,
-      teacherSchedules,
-    });
-  }, [modalContext, formTypeUsesPlatformLock, teacherSchedules]);
+    return getNotebookAllocationsForSlot(modalContext.dataIso, modalContext.aula);
+  }, [
+    modalContext,
+    formTypeUsesPlatformLock,
+    effectiveNotebookSchedules,
+    equipmentList,
+    activeStudentList,
+    classes,
+    baseDeDados.gradeEquipamentoMap,
+  ]);
 
-  const activePlatformLock = useMemo(() => {
-    if (!modalContext || !formTypeUsesPlatformLock) return null;
-    const professorAtual =
-      modoAdminOutroUsuario && formAgendar.professor === '__OUTRO__'
-        ? professorCustomizado.trim()
-        : formAgendar.professor.trim();
-    return findPlatformLockForBooking({
-      dateStr: modalContext.dataIso,
-      aulaLabel: modalContext.aula,
-      className: formAgendar.turma,
-      teacherName: professorAtual,
-      teacherSchedules,
-    });
-  }, [modalContext, formTypeUsesPlatformLock, formAgendar.turma, formAgendar.professor, modoAdminOutroUsuario, professorCustomizado, teacherSchedules]);
+  const modalGradeUsageForSelectedType = useMemo(() => {
+    if (!modalContext || !formTypeUsesPlatformLock) {
+      return { allocations: [] as NotebookGradeAllocation[], totalStudents: 0 };
+    }
+    return getGradeUsageForSlotAndType(
+      modalContext.dataIso,
+      modalContext.aula,
+      formAgendar.equipmentType
+    );
+  }, [
+    modalContext,
+    formTypeUsesPlatformLock,
+    formAgendar.equipmentType,
+    effectiveNotebookSchedules,
+    equipmentList,
+    activeStudentList,
+    classes,
+    baseDeDados.gradeEquipamentoMap,
+  ]);
+
+  // Evita duplicidade caso a MESMA turma tente agendar novamente o MESMO modelo já reservado automaticamente na Grade
+  const activeDuplicateGradeAllocation = useMemo(() => {
+    if (!modalContext || !formTypeUsesPlatformLock || !formAgendar.turma) return null;
+    const targetClassNorm = normalizeClassKeyLocal(formAgendar.turma);
+    return (
+      modalGradeUsageForSelectedType.allocations.find(al => {
+        const alClassNorm = normalizeClassKeyLocal(al.className);
+        const alIdNorm = normalizeClassKeyLocal(al.slot.classId);
+        return (
+          alClassNorm === targetClassNorm ||
+          alIdNorm === targetClassNorm ||
+          (alClassNorm && targetClassNorm && (alClassNorm.includes(targetClassNorm) || targetClassNorm.includes(alClassNorm)))
+        );
+      }) || null
+    );
+  }, [modalContext, formTypeUsesPlatformLock, formAgendar.turma, modalGradeUsageForSelectedType]);
+
+  const modalSlotBookings = useMemo(() => {
+    if (!modalContext) return [];
+    return getBookingsForSlotAndType(
+      modalContext.dataIso,
+      modalContext.aula,
+      formAgendar.equipmentType
+    );
+  }, [modalContext, formAgendar.equipmentType, baseDeDados.agendamentos]);
+
+  const modalManualUsedQty = useMemo(() => {
+    return modalSlotBookings.reduce((acc, cur) => acc + (cur.quantity ?? cur.tablets ?? 0), 0);
+  }, [modalSlotBookings]);
+
+  const modalInventoryStatsForSelectedType = useMemo(() => {
+    const st = inventoryStats.byType.get(formAgendar.equipmentType);
+    const total = st?.total ?? getActiveCapacityForType(formAgendar.equipmentType);
+    const emUso = st?.em_uso ?? getActiveCapacityForType(formAgendar.equipmentType);
+    const manutencaoIndisp = (st?.em_manutencao ?? 0) + (st?.quebrado ?? 0);
+    return { total, emUso, manutencaoIndisp };
+  }, [inventoryStats, formAgendar.equipmentType]);
 
   const modalAvailableQty = useMemo(() => {
     if (!modalContext) return 0;
@@ -590,16 +1312,135 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
       modalContext.aula,
       formAgendar.equipmentType
     );
-  }, [modalContext, formAgendar.equipmentType, baseDeDados.agendamentos, equipmentList]);
+  }, [
+    modalContext,
+    formAgendar.equipmentType,
+    baseDeDados.agendamentos,
+    baseDeDados.gradeEquipamentoMap,
+    equipmentList,
+    effectiveNotebookSchedules,
+    activeStudentList,
+    classes,
+    schoolCalendar,
+  ]);
+
+  const isOverbookingRequested = useMemo(() => {
+    const reqQty = Number(formAgendar.quantity) || 0;
+    return modalAvailableQty <= 0 || reqQty > modalAvailableQty;
+  }, [formAgendar.quantity, modalAvailableQty]);
+
+  // Busca automaticamente na Grade Horária qual turma o docente leciona nesta data e aula (respeitando Sábados Letivos)
+  const findTeacherClassForSlot = (
+    teacherName: string,
+    dateIso: string,
+    aulaLabel: string
+  ): {
+    turma: string;
+    discipline?: string;
+    isSaturdayLetivo: boolean;
+    equivalentWeekdayLabel?: string;
+  } | null => {
+    if (!teacherName || !dateIso || !aulaLabel) return null;
+    const { dayOfWeek, isSaturdayLetivo, equivalentWeekdayLabel } =
+      resolveEffectiveWeekdayForDate(dateIso, schoolCalendar);
+    if (dayOfWeek <= 0) return null;
+
+    const targetNorm = normalizeTextSimple(teacherName);
+    const targetShort = normalizeTextSimple(formatarPrimeiroEUltimoNome(teacherName));
+
+    const isSameTeacher = (candidate?: string): boolean => {
+      if (!candidate) return false;
+      const candNorm = normalizeTextSimple(candidate);
+      if (candNorm === targetNorm) return true;
+      const candShort = normalizeTextSimple(formatarPrimeiroEUltimoNome(candidate));
+      return Boolean(candShort && targetShort && candShort === targetShort);
+    };
+
+    const resolveTurmaInList = (className?: string, classId?: string): string => {
+      const candidates = [className, classId].filter(Boolean) as string[];
+      for (const raw of candidates) {
+        const rawNorm = normalizeClassKeyLocal(raw);
+        const exact = listaTurmas.find(t => normalizeClassKeyLocal(t) === rawNorm);
+        if (exact) return exact;
+      }
+      const clsById = classes.find(
+        c =>
+          (classId && normalizeClassKeyLocal(c.id) === normalizeClassKeyLocal(classId)) ||
+          (className && normalizeClassKeyLocal(c.name) === normalizeClassKeyLocal(className))
+      );
+      if (clsById) {
+        const found = listaTurmas.find(t => normalizeClassKeyLocal(t) === normalizeClassKeyLocal(clsById.name));
+        return found || clsById.name;
+      }
+      return (className || classId || '').trim();
+    };
+
+    // 1. Procura na Grade Horária Principal (TimetableWorkspace)
+    if (timetableWorkspace && Array.isArray(timetableWorkspace.cells) && timetableWorkspace.cells.length > 0) {
+      const matchedCell = timetableWorkspace.cells.find(
+        cell =>
+          !cell.fixedLabel &&
+          cell.dayOfWeek === dayOfWeek &&
+          isSamePeriodLabel(cell.periodLabel || (cell.periodNumber ? `${cell.periodNumber}ª Aula` : cell.periodId), aulaLabel) &&
+          isSameTeacher(cell.teacherName)
+      );
+      if (matchedCell) {
+        const turmaResolvida = resolveTurmaInList(matchedCell.className, matchedCell.classId);
+        if (turmaResolvida) {
+          return {
+            turma: turmaResolvida,
+            discipline: matchedCell.discipline,
+            isSaturdayLetivo,
+            equivalentWeekdayLabel: equivalentWeekdayLabel || undefined,
+          };
+        }
+      }
+    }
+
+    // 2. Fallback para teacherSchedules individuais
+    if (Array.isArray(teacherSchedules) && teacherSchedules.length > 0) {
+      const matchedSlot = teacherSchedules.find(
+        slot =>
+          slot.dayOfWeek === dayOfWeek &&
+          isSamePeriodLabel(slot.periodName || slot.periodId, aulaLabel) &&
+          isSameTeacher(slot.teacherName)
+      );
+      if (matchedSlot) {
+        const turmaResolvida = resolveTurmaInList(matchedSlot.className, matchedSlot.classId);
+        if (turmaResolvida) {
+          return {
+            turma: turmaResolvida,
+            discipline: matchedSlot.subject || matchedSlot.platformName,
+            isSaturdayLetivo,
+            equivalentWeekdayLabel: equivalentWeekdayLabel || undefined,
+          };
+        }
+      }
+    }
+
+    return null;
+  };
 
   // Abre Modal de Agendamento/Cancelamento
   const abrirModal = (dataIso: string, dataBr: string, aula: string) => {
+    const blockInfo = getDayBlockInfo(dataIso);
+    if (blockInfo.blocked) {
+      setMensagem({
+        texto: `⛔ Agendamento bloqueado em ${dataBr}: ${blockInfo.badge} — ${blockInfo.reason}.`,
+        tipo: 'erro',
+      });
+      setTimeout(() => setMensagem({ texto: '', tipo: '' }), 4500);
+      return;
+    }
+
     setModalContext({ dataIso, dataBr, aula });
 
     const disponiveis = getAvailableForSlotAndType(dataIso, aula, selectedEquipmentType);
-    const agendadosTodosTipos = baseDeDados.agendamentos.filter(
-      a => normalizarDataStr(a.data) === dataIso && String(a.aula).trim() === aula
-    );
+    const agendadosTodosTipos = baseDeDados.agendamentos.filter(a => {
+      if (normalizarDataStr(a.data) !== dataIso) return false;
+      const storedAula = String(a.aula || '').trim();
+      return storedAula === aula || isSamePeriodLabel(storedAula, aula);
+    });
 
     const permitidasParaCancelar = isAdmin
       ? agendadosTodosTipos
@@ -613,14 +1454,17 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
       setOperacao('agendar');
     }
 
+    const defaultProf = currentUser?.name || '';
+    const autoTurmaMatch = findTeacherClassForSlot(defaultProf, dataIso, aula);
+    setAutoFilledTurmaInfo(autoTurmaMatch);
+
     setModoAdminOutroUsuario(false);
     setProfessorCustomizado('');
     setFormAgendar({
       equipmentType: selectedEquipmentType,
       quantity: disponiveis > 0 ? Math.min(17, disponiveis) : 1,
-      professor: currentUser?.name || '',
-      senha: currentUser?.pin || '',
-      turma: '',
+      professor: defaultProf,
+      turma: autoTurmaMatch?.turma || '',
     });
 
     if (permitidasParaCancelar.length > 0) {
@@ -629,7 +1473,6 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
       setReservaSelecionadaParaCancelar('');
     }
 
-    setSenhaCancelar(currentUser?.pin || '');
     setModalAberto(true);
   };
 
@@ -638,12 +1481,29 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
     setModalContext(null);
     setModoAdminOutroUsuario(false);
     setProfessorCustomizado('');
+    setAutoFilledTurmaInfo(null);
   };
 
-  // Submit: Agendar Equipamento
+  // Submit: Agendar Equipamento (com bloqueio anti-overbooking e respeito ao Calendário)
   const handleAgendar = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isArchived) {
+      setMensagem({
+        texto: `Ano Letivo ${effectiveAcademicYear} arquivado (somente consulta). Altere para um ano ativo para agendar.`,
+        tipo: 'erro',
+      });
+      return;
+    }
     if (!modalContext) return;
+
+    const blockInfo = getDayBlockInfo(modalContext.dataIso);
+    if (blockInfo.blocked) {
+      setMensagem({
+        texto: `⛔ Não é possível agendar em ${modalContext.dataBr}: ${blockInfo.badge} (${blockInfo.reason}).`,
+        tipo: 'erro',
+      });
+      return;
+    }
 
     const professorFinal =
       modoAdminOutroUsuario && formAgendar.professor === '__OUTRO__'
@@ -660,20 +1520,10 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
       return;
     }
 
-    // Trava de segurança para aulas com plataformas na Grade Horária (aplicada apenas a computadores; Tablets liberados)
-    const platformLock = isComputerEquipmentType(formAgendar.equipmentType)
-      ? findPlatformLockForBooking({
-          dateStr: modalContext.dataIso,
-          aulaLabel: modalContext.aula,
-          className: formAgendar.turma,
-          teacherName: professorFinal,
-          teacherSchedules,
-        })
-      : null;
-
-    if (platformLock) {
+    // Evita reserva duplicada para a mesma turma que já possui uso automático deste mesmo equipamento na Grade Horária
+    if (activeDuplicateGradeAllocation) {
       setMensagem({
-        texto: `🔒 Agendamento de ${formAgendar.equipmentType} bloqueado: a turma ${formAgendar.turma} possui aula com plataforma digital (${platformLock.platformName || 'Plataforma'}) cadastrada na Grade Horária para este horário.`,
+        texto: `A turma ${formAgendar.turma} já possui ${activeDuplicateGradeAllocation.studentCount} unidade(s) de ${formAgendar.equipmentType} reservada(s) automaticamente pela Grade Horária (${activeDuplicateGradeAllocation.discipline}) nesta aula.`,
         tipo: 'erro',
       });
       return;
@@ -684,17 +1534,28 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
       modalContext.aula,
       formAgendar.equipmentType
     );
+    const qtySolicitada = Math.max(1, Number(formAgendar.quantity) || 1);
+    const reservasExistentes = getBookingsForSlotAndType(
+      modalContext.dataIso,
+      modalContext.aula,
+      formAgendar.equipmentType
+    );
 
-    if (disponiveisTipo <= 0) {
+    if (disponiveisTipo <= 0 || qtySolicitada > disponiveisTipo) {
+      const quemReservou = reservasExistentes
+        .map(r => `${formatarPrimeiroEUltimoNome(r.professor)} (${r.turma}: ${r.quantity ?? r.tablets} un.)`)
+        .join(', ');
       setMensagem({
-        texto: `Não há unidades de "${formAgendar.equipmentType}" na condição "1. Em Uso" disponíveis neste horário.`,
+        texto: `⛔ Bloqueio anti-overbooking: você solicitou ${qtySolicitada} un. de "${formAgendar.equipmentType}", mas há apenas ${disponiveisTipo} livre(s) neste horário.${
+          quemReservou ? ` Reservado por: ${quemReservou}.` : ''
+        }`,
         tipo: 'erro',
       });
       return;
     }
 
-    const qtySolicitada = Math.max(1, Math.min(Number(formAgendar.quantity) || 1, disponiveisTipo));
     const bookingId = `ag-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const anoReserva = effectiveAcademicYear;
 
     setEnviandoOperacao(true);
     const payload = {
@@ -707,15 +1568,17 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
       equipmentType: formAgendar.equipmentType,
       quantity: qtySolicitada,
       tablets: qtySolicitada,
-      senha: formAgendar.senha || currentUser?.pin || '1234',
+      checkoutStatus: 'aguardando_retirada' as EquipmentCheckoutStatus,
+      anoLetivo: anoReserva,
     };
 
     try {
-      const res = await salvarReservaTabletsSeguro(payload);
+      const res = await salvarReservaTabletsSeguro(payload, undefined, effectiveAcademicYear);
       if (!res.ok) {
         setMensagem({ texto: 'Erro ao registrar reserva: ' + (res.msg || 'Verifique os dados.'), tipo: 'erro' });
       } else {
         setSelectedEquipmentType(formAgendar.equipmentType);
+        setChecklistDateIso(modalContext.dataIso);
         setMensagem({
           texto: `✅ Agendamento de ${qtySolicitada}x ${formAgendar.equipmentType} confirmado para ${formAgendar.turma}!`,
           tipo: 'sucesso',
@@ -731,20 +1594,32 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
           equipmentType: formAgendar.equipmentType,
           quantity: qtySolicitada,
           tablets: qtySolicitada,
+          checkoutStatus: 'aguardando_retirada',
+          anoLetivo: anoReserva,
         };
         setBaseDeDados(prev => {
           const atualizados = [novaReserva, ...prev.agendamentos];
           const novoDb = { ...prev, agendamentos: atualizados };
-          try {
-            const sId = storageService.getActiveSchoolId();
-            const cacheKey = sId === 'ee-arlindo-silvestre' ? 'CACHE_TABLET_APP' : `CACHE_TABLET_APP_${sId}`;
-            localStorage.setItem(cacheKey, JSON.stringify(novoDb));
-          } catch {}
+          salvarCacheTablets(novoDb, effectiveSchoolId, effectiveAcademicYear);
           return novoDb;
         });
 
         setTimeout(() => setMensagem({ texto: '', tipo: '' }), 5000);
         carregarDadosDoSheets();
+
+        publishSchoolNotification({
+          schoolId: effectiveSchoolId,
+          category: 'equipamentos',
+          priority: 'baixa',
+          title: `Reserva de equipamento: ${qtySolicitada}x ${formAgendar.equipmentType} (${formAgendar.turma})`,
+          message: `${professorFinal} agendou para ${modalContext.dataIso.split('-').reverse().join('/')} · ${modalContext.aula}.`,
+          createdBy: professorFinal,
+          targetRoles: [...GESTAO_ADMIN_ROLES],
+          excludeActorName: professorFinal,
+          actionModule: 'tablets',
+          actionLabel: 'Ver Grade',
+          referenceId: bookingId,
+        });
       }
     } catch (err: any) {
       setMensagem({ texto: 'Erro de comunicação ao salvar a reserva: ' + err.message, tipo: 'erro' });
@@ -756,6 +1631,13 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
   // Submit: Cancelar Agendamento
   const handleCancelar = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isArchived) {
+      setMensagem({
+        texto: `Ano Letivo ${effectiveAcademicYear} arquivado (somente consulta).`,
+        tipo: 'erro',
+      });
+      return;
+    }
     if (!reservaSelecionadaParaCancelar) {
       setMensagem({ texto: 'Selecione o agendamento a cancelar.', tipo: 'erro' });
       return;
@@ -781,12 +1663,11 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
         professor: reservaObj.professor,
         turma: reservaObj.turma,
         equipmentType: reservaObj.equipmentType || 'Tablet',
-        senha: senhaCancelar,
       };
 
-      const res = await salvarReservaTabletsSeguro(payload);
+      const res = await salvarReservaTabletsSeguro(payload, undefined, effectiveAcademicYear);
       if (!res.ok) {
-        setMensagem({ texto: 'Erro ao cancelar: ' + (res.msg || 'Verifique a senha.'), tipo: 'erro' });
+        setMensagem({ texto: 'Erro ao cancelar: ' + (res.msg || 'Não foi possível concluir o cancelamento.'), tipo: 'erro' });
       } else {
         setMensagem({
           texto: `✅ Agendamento de ${reservaObj.professor} (${reservaObj.turma}) cancelado com sucesso!`,
@@ -807,16 +1688,26 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
             );
           });
           const novoDb = { ...prev, agendamentos: filtrados };
-          try {
-            const sId = storageService.getActiveSchoolId();
-            const cacheKey = sId === 'ee-arlindo-silvestre' ? 'CACHE_TABLET_APP' : `CACHE_TABLET_APP_${sId}`;
-            localStorage.setItem(cacheKey, JSON.stringify(novoDb));
-          } catch {}
+          salvarCacheTablets(novoDb, effectiveSchoolId, effectiveAcademicYear);
           return novoDb;
         });
 
         setTimeout(() => setMensagem({ texto: '', tipo: '' }), 5000);
         carregarDadosDoSheets();
+
+        publishSchoolNotification({
+          schoolId: storageService.getActiveSchoolId(),
+          category: 'equipamentos',
+          priority: 'baixa',
+          title: `Reserva cancelada: ${reservaObj.equipmentType || 'Tablet'} (${reservaObj.turma})`,
+          message: `Reserva de ${reservaObj.professor} para ${reservaObj.data} (${reservaObj.aula}) foi cancelada.`,
+          createdBy: currentUser?.name || reservaObj.professor,
+          targetRoles: [...GESTAO_ADMIN_ROLES],
+          targetUserNames: reservaObj.professor ? [reservaObj.professor] : undefined,
+          excludeActorName: currentUser?.name,
+          actionModule: 'tablets',
+          actionLabel: 'Ver Grade',
+        });
       }
     } catch (err: any) {
       setMensagem({ texto: 'Erro ao cancelar reserva: ' + err.message, tipo: 'erro' });
@@ -825,219 +1716,310 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
     }
   };
 
-  // Salvar Inventário de Equipamentos
-  const persistEquipamentos = async (nextEquipamentos: EquipmentItem[], feedbackMsg: string) => {
-    setSalvandoEquipamentos(true);
+  // Lista consolidada das reservas do dia selecionado para o Checklist Rápido
+  const checklistBookingsOfDay = useMemo(() => {
+    const resolvePeriodIndex = (aulaVal: string) => {
+      const clean = String(aulaVal || '').trim();
+      const idx = effectiveHorarios.findIndex(
+        h => h === clean || isSamePeriodLabel(h, clean)
+      );
+      return idx >= 0 ? idx : 999;
+    };
+    return baseDeDados.agendamentos
+      .filter(a => normalizarDataStr(a.data) === checklistDateIso)
+      .sort((a, b) => {
+        const idxA = resolvePeriodIndex(a.aula);
+        const idxB = resolvePeriodIndex(b.aula);
+        if (idxA !== idxB) return idxA - idxB;
+        return (a.equipmentType || 'Tablet').localeCompare(b.equipmentType || 'Tablet', 'pt-BR');
+      });
+  }, [baseDeDados.agendamentos, effectiveHorarios, checklistDateIso]);
+
+  const canReportAvariaForBooking = (ag: AgendamentoTablet): boolean => {
+    if (isArchived) return false;
+    return canOperateCheckout || isMinhaReserva(ag);
+  };
+
+  // Atualiza status rápido de retirada / devolução OK (PROATEC / AOE / Gestão)
+  const handleUpdateCheckoutStatus = async (
+    ag: AgendamentoTablet,
+    nextStatus: EquipmentCheckoutStatus
+  ) => {
+    if (!canOperateCheckout) return;
+    const agKey = ag.id || `${ag.data}-${ag.aula}-${ag.turma}-${ag.professor}`;
+    setUpdatingCheckoutId(agKey);
+
+    const nowIso = new Date().toISOString();
+    const qty = ag.quantity ?? ag.tablets ?? 1;
+    const statusPatch: Partial<AgendamentoTablet> = {
+      checkoutStatus: nextStatus,
+      ...(nextStatus === 'retirado'
+        ? { retiradoEm: nowIso, retiradoPor: userName, quantidadeRetirada: qty }
+        : {}),
+      ...(nextStatus === 'devolvido_ok'
+        ? {
+            devolvidoEm: nowIso,
+            devolvidoPor: userName,
+            ocorrenciaDevolucao: '',
+            quantidadeAvariada: 0,
+          }
+        : {}),
+      ...(nextStatus === 'aguardando_retirada'
+        ? {
+            retiradoEm: '',
+            retiradoPor: '',
+            devolvidoEm: '',
+            devolvidoPor: '',
+            ocorrenciaDevolucao: '',
+            quantidadeAvariada: 0,
+          }
+        : {}),
+    };
+
     try {
-      const tabletsEmUso = nextEquipamentos.filter(
-        e => e.tipo.toLowerCase() === 'tablet' && e.condicao === 'em_uso'
-      ).length;
-      const updatedDb: TabletsDatabase = {
-        ...baseDeDados,
-        equipamentos: nextEquipamentos,
-        maxTablets: tabletsEmUso || baseDeDados.maxTablets || DEFAULT_TABLETS_COUNT,
-      };
+      const updatedAgs = baseDeDados.agendamentos.map(item => {
+        const isSame = ag.id && item.id
+          ? item.id === ag.id
+          : normalizarDataStr(item.data) === normalizarDataStr(ag.data) &&
+            isSamePeriodLabel(item.aula, ag.aula) &&
+            item.turma === ag.turma &&
+            item.professor === ag.professor &&
+            (item.equipmentType || 'Tablet') === (ag.equipmentType || 'Tablet');
+        return isSame ? { ...item, ...statusPatch } : item;
+      });
+      const updatedDb: TabletsDatabase = { ...baseDeDados, agendamentos: updatedAgs };
       setBaseDeDados(updatedDb);
+
       await salvarReservaTabletsSeguro(
         {
-          action: 'salvar_config_tablets',
-          equipamentos: nextEquipamentos,
-          maxTablets: updatedDb.maxTablets,
+          action: 'atualizar_status_agendamento',
+          id: ag.id,
+          data: ag.data,
+          aula: ag.aula,
+          professor: ag.professor,
+          turma: ag.turma,
+          equipmentType: ag.equipmentType || 'Tablet',
+          ...statusPatch,
         },
-        updatedDb
+        updatedDb,
+        effectiveAcademicYear
       );
-      setMensagem({ texto: feedbackMsg, tipo: 'sucesso' });
-      setTimeout(() => setMensagem({ texto: '', tipo: '' }), 4500);
+
+      registrarAuditoria(
+        'ATUALIZOU_CHECKLIST_EQUIPAMENTO',
+        'tablets',
+        ag.id || agKey,
+        `${ag.equipmentType || 'Tablet'} (${qty} un., ${ag.turma}, ${ag.professor}) → ${CHECKOUT_STATUS_META[nextStatus].label}`
+      );
+
+      setMensagem({
+        texto: `✅ Status atualizado para "${
+          nextStatus === 'retirado'
+            ? `Retirado (${qty} aparelho${qty > 1 ? 's' : ''})`
+            : CHECKOUT_STATUS_META[nextStatus].label
+        }" — ${ag.turma} (${ag.equipmentType || 'Tablet'}).`,
+        tipo: 'sucesso',
+      });
+      setTimeout(() => setMensagem({ texto: '', tipo: '' }), 4000);
     } catch (err: any) {
       setMensagem({
-        texto: 'Erro ao salvar cadastro de equipamentos: ' + (err?.message || 'Erro desconhecido'),
+        texto: 'Erro ao atualizar status de retirada/devolução: ' + (err?.message || ''),
         tipo: 'erro',
       });
     } finally {
-      setSalvandoEquipamentos(false);
+      setUpdatingCheckoutId(null);
     }
   };
 
-  const handleAddEquipamento = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!canManageEquipment) return;
+  // Abre modal rápido de Reportar Avaria (durante o uso diário ou na devolução)
+  const openAvariaModal = (ag: AgendamentoTablet) => {
+    if (!canReportAvariaForBooking(ag)) return;
+    setAvariaModalBooking(ag);
+    setAvariaDescricao(ag.ocorrenciaDevolucao || '');
+    const maxQty = Math.max(1, ag.quantity ?? ag.tablets ?? 1);
+    setAvariaQuantidade(Math.min(1, maxQty));
+  };
 
-    const tipoFinal = newEqType === '__OUTRO__' ? newEqCustomType.trim() : newEqType.trim();
-    if (!tipoFinal) {
-      setMensagem({ texto: 'Informe o tipo do equipamento.', tipo: 'erro' });
+  // Confirma reporte de avaria: grava ocorrência, altera status da unidade para "Quebrado/Avariado" no inventário central e notifica Gestão/PROATEC
+  const handleConfirmarDevolucaoComAvaria = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!avariaModalBooking || !canReportAvariaForBooking(avariaModalBooking)) return;
+    const descClean = avariaDescricao.trim();
+    if (!descClean) {
+      setMensagem({
+        texto: 'Descreva brevemente a avaria ou ocorrência identificada.',
+        tipo: 'erro',
+      });
       return;
     }
 
-    const prefixo = newEqNamePrefix.trim() || tipoFinal;
-    const qty = Math.max(1, Math.min(50, Number(newEqQty) || 1));
-    const nowIso = new Date().toISOString();
+    setAvariaSalvando(true);
+    try {
+      const ag = avariaModalBooking;
+      const eqType = ag.equipmentType || 'Tablet';
+      const maxQtyBooking = Math.max(1, ag.quantity ?? ag.tablets ?? 1);
+      const qtyAvariada = Math.max(0, Math.min(maxQtyBooking, Math.round(Number(avariaQuantidade) || 0)));
+      const nowIso = new Date().toISOString();
+      const dataBr = normalizarDataStr(ag.data).split('-').reverse().join('/');
 
-    const existingSameType = equipmentList.filter(
-      eq => eq.tipo.trim().toLowerCase() === tipoFinal.toLowerCase()
-    ).length;
+      // 1. Abate automático do inventário central: "Em uso" -> "Quebrado/Avariado" ('quebrado')
+      const damagedIds: string[] = [];
+      let nextEquipList = equipmentList;
+      if (qtyAvariada > 0) {
+        let remainingToDeduct = qtyAvariada;
+        nextEquipList = equipmentList.map(eq => {
+          if (
+            remainingToDeduct > 0 &&
+            (eq.tipo || 'Tablet').trim().toLowerCase() === eqType.trim().toLowerCase() &&
+            eq.condicao === 'em_uso'
+          ) {
+            remainingToDeduct -= 1;
+            damagedIds.push(eq.id);
+            return {
+              ...eq,
+              condicao: 'quebrado' as EquipmentCondition,
+              observacao: `Avaria reportada (${dataBr} · ${ag.turma} · ${formatarPrimeiroEUltimoNome(ag.professor)}): ${descClean}`,
+              atualizadoEm: nowIso,
+              atualizadoPor: userName,
+            };
+          }
+          return eq;
+        });
+      }
 
-    const novos: EquipmentItem[] = Array.from({ length: qty }, (_, idx) => {
-      const seqNum = existingSameType + idx + 1;
-      const nomeItem = qty === 1 && newEqNamePrefix.trim()
-        ? (/\d/.test(prefixo) ? prefixo : `${prefixo} ${String(seqNum).padStart(2, '0')}`)
-        : `${prefixo} ${String(seqNum).padStart(2, '0')}`;
-      return {
-        id: `eq-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
-        nome: nomeItem,
-        tipo: tipoFinal,
-        patrimonio: qty === 1 ? newEqPatrimonio.trim() : '',
-        condicao: newEqCondition,
-        observacao: newEqObs.trim() || undefined,
-        atualizadoEm: nowIso,
-        atualizadoPor: userName,
+      // 2. Atualiza o agendamento com status devolvido_avaria
+      const statusPatch: Partial<AgendamentoTablet> = {
+        checkoutStatus: 'devolvido_avaria',
+        devolvidoEm: nowIso,
+        devolvidoPor: userName,
+        ocorrenciaDevolucao: descClean,
+        quantidadeAvariada: damagedIds.length,
+        equipamentosAvariadosIds: damagedIds,
       };
-    });
 
-    const nextList = [...equipmentList, ...novos];
-    await persistEquipamentos(
-      nextList,
-      `✅ ${qty} equipamento(s) do tipo "${tipoFinal}" cadastrado(s) com condição "${CONDITION_META[newEqCondition].numberLabel}".`
-    );
+      const updatedAgs = baseDeDados.agendamentos.map(item => {
+        const isSame = ag.id && item.id
+          ? item.id === ag.id
+          : normalizarDataStr(item.data) === normalizarDataStr(ag.data) &&
+            (String(item.aula).trim() === String(ag.aula).trim() ||
+              isSamePeriodLabel(String(item.aula).trim(), String(ag.aula).trim())) &&
+            item.turma === ag.turma &&
+            item.professor === ag.professor &&
+            (item.equipmentType || 'Tablet') === eqType;
+        return isSame ? { ...item, ...statusPatch } : item;
+      });
 
-    setNewEqPatrimonio('');
-    setNewEqObs('');
-    setNewEqQty(1);
-    if (newEqType === '__OUTRO__') {
-      setNewEqType(tipoFinal);
-      setNewEqCustomType('');
+      const tabletsEmUso = nextEquipList.filter(
+        eq => eq.tipo.toLowerCase() === 'tablet' && eq.condicao === 'em_uso'
+      ).length;
+
+      const updatedDb: TabletsDatabase = {
+        ...baseDeDados,
+        agendamentos: updatedAgs,
+        equipamentos: nextEquipList,
+        maxTablets: tabletsEmUso || baseDeDados.maxTablets || DEFAULT_TABLETS_COUNT,
+      };
+      setBaseDeDados(updatedDb);
+
+      await salvarReservaTabletsSeguro(
+        {
+          action: 'atualizar_status_agendamento',
+          id: ag.id,
+          data: ag.data,
+          aula: ag.aula,
+          professor: ag.professor,
+          turma: ag.turma,
+          equipmentType: eqType,
+          ...statusPatch,
+        },
+        updatedDb,
+        effectiveAcademicYear
+      );
+
+      if (damagedIds.length > 0) {
+        await salvarReservaTabletsSeguro(
+          {
+            action: 'salvar_config_tablets',
+            equipamentos: nextEquipList,
+            maxTablets: updatedDb.maxTablets,
+          },
+          updatedDb,
+          effectiveAcademicYear
+        );
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('sigaescola-data-synced', { detail: { scope: 'tablets' } })
+        );
+      }
+
+      // 3. Notificação para Gestão e PROATEC/AOE
+      publishSchoolNotification({
+        schoolId: effectiveSchoolId,
+        category: 'equipamentos',
+        priority: 'alta',
+        title: `Avaria reportada: ${eqType} (${ag.turma})${
+          damagedIds.length > 0 ? ` — ${damagedIds.length} marcado(s) como Quebrado/Avariado` : ''
+        }`,
+        message: `${descClean} • Reserva de ${formatarPrimeiroEUltimoNome(ag.professor)} (${dataBr}, ${ag.aula}). Reportado por ${userName}.${
+          damagedIds.length > 0
+            ? ` ${damagedIds.length} unidade(s) alterada(s) automaticamente para "Quebrado/Avariado" no inventário central.`
+            : ''
+        }`,
+        createdBy: userName,
+        targetRoles: [...GESTAO_ADMIN_ROLES],
+        actionModule: 'tablets',
+        actionLabel: 'Ver Grade Semanal',
+        referenceId: ag.id || `avaria-${Date.now()}`,
+      });
+
+      registrarAuditoria(
+        'REPORTAR_AVARIA_EQUIPAMENTO',
+        'tablets',
+        ag.id || `${ag.data}-${ag.aula}`,
+        `Avaria reportada em ${eqType} (${ag.turma}, ${ag.professor}): "${descClean}". Unidades alteradas para Quebrado/Avariado: ${damagedIds.length}.`
+      );
+
+      setAvariaModalBooking(null);
+      setAvariaDescricao('');
+      setAvariaQuantidade(1);
+      setMensagem({
+        texto: `⚠️ Avaria reportada com sucesso.${
+          damagedIds.length > 0
+            ? ` ${damagedIds.length} unidade(s) de "${eqType}" alterada(s) para "Quebrado/Avariado" no inventário central.`
+            : ' Gestão notificada.'
+        }`,
+        tipo: 'info',
+      });
+      setTimeout(() => setMensagem({ texto: '', tipo: '' }), 6000);
+    } catch (err: any) {
+      setMensagem({
+        texto: 'Erro ao reportar avaria: ' + (err?.message || ''),
+        tipo: 'erro',
+      });
+    } finally {
+      setAvariaSalvando(false);
     }
   };
 
-  const handleUpdateCondition = async (itemId: string, novaCondicao: EquipmentCondition) => {
-    if (!canManageEquipment) return;
-    const nowIso = new Date().toISOString();
-    const nextList = equipmentList.map(eq =>
-      eq.id === itemId
-        ? { ...eq, condicao: novaCondicao, atualizadoEm: nowIso, atualizadoPor: userName }
-        : eq
-    );
-    const target = equipmentList.find(eq => eq.id === itemId);
-    await persistEquipamentos(
-      nextList,
-      `Condição de "${target?.nome || 'Equipamento'}" alterada para ${CONDITION_META[novaCondicao].numberLabel}.`
-    );
-  };
-
-  const handleSaveEditedEquipment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!canManageEquipment || !editingEqData) return;
-    const nowIso = new Date().toISOString();
-    const nextList = equipmentList.map(eq =>
-      eq.id === editingEqData.id
-        ? { ...editingEqData, atualizadoEm: nowIso, atualizadoPor: userName }
-        : eq
-    );
-    setEditingEqId(null);
-    setEditingEqData(null);
-    await persistEquipamentos(nextList, `Equipamento "${editingEqData.nome}" atualizado com sucesso.`);
-  };
-
-  const handleDeleteEquipment = async (itemId: string) => {
-    if (!canManageEquipment) return;
-    const target = equipmentList.find(eq => eq.id === itemId);
-    const nextList = equipmentList.filter(eq => eq.id !== itemId);
-    await persistEquipamentos(nextList, `Equipamento "${target?.nome || 'Item'}" removido do inventário.`);
-  };
-
-  const filteredEquipments = useMemo(() => {
-    const q = eqSearch.trim().toLowerCase();
-    return equipmentList.filter(eq => {
-      if (eqFilterType !== 'todos' && eq.tipo.trim() !== eqFilterType) return false;
-      if (eqFilterCondition !== 'todas' && eq.condicao !== eqFilterCondition) return false;
-      if (q) {
-        const match =
-          eq.nome.toLowerCase().includes(q) ||
-          eq.tipo.toLowerCase().includes(q) ||
-          (eq.patrimonio || '').toLowerCase().includes(q) ||
-          (eq.observacao || '').toLowerCase().includes(q);
-        if (!match) return false;
-      }
-      return true;
-    });
-  }, [equipmentList, eqFilterType, eqFilterCondition, eqSearch]);
-
-  const nomesDias = ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta'];
+  const nomesDias = ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado Letivo'];
 
   return (
     <div className="space-y-6">
-      {/* Top Institutional Banner */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-xl bg-sky-600 text-white flex items-center justify-center shadow-xs shrink-0">
-            <Laptop className="w-6 h-6" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-lg font-bold text-slate-900 tracking-tight leading-tight">
-                Agendamento de Equipamentos Escolares
-              </h1>
-              <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-sky-100 text-sky-800 border border-sky-200">
-                {selectedEquipmentType.toUpperCase()}: {activeCapacitySelectedType} EM USO
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 font-medium mt-0.5">
-              Reserva por tipo de equipamento, controle de condição (1. Em Uso / 2. Quebrado / 3. Em manutenção) e trava automática de plataformas para computadores (Tablets liberados).
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-3 bg-slate-50 border border-slate-200 p-2 sm:px-3 rounded-xl self-start md:self-auto">
-          <div className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-bold text-xs shrink-0 shadow-2xs">
-            {userName.slice(0, 2).toUpperCase()}
-          </div>
-          <div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-[11px] font-bold text-slate-900 leading-none">{userName}</span>
-              <span
-                className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded-full border ${
-                  isAdmin
-                    ? 'bg-purple-100 text-purple-800 border-purple-300'
-                    : 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                }`}
-              >
-                {userRoleLabel}
-              </span>
-            </div>
-            <span className="text-[10px] text-slate-500 font-medium block mt-0.5">
-              {isAdmin ? '🛡️ Privilégio de Direção / Admin' : isGestao ? '📋 Gestão / Inventário' : '👤 Usuário Ativo'}
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Sub-abas: Grade de Agendamento vs Cadastro de Equipamentos */}
-      <div className="flex flex-wrap border-b border-slate-200 bg-white rounded-t-2xl px-2">
-        <button
-          type="button"
-          onClick={() => setActiveTab('grade')}
-          className={`py-3 px-5 text-xs sm:text-sm font-bold border-b-2 flex items-center gap-2 transition-all cursor-pointer ${
-            activeTab === 'grade'
-              ? 'border-sky-600 text-sky-700 bg-sky-50/40'
-              : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
-          }`}
-        >
-          <Calendar className="w-4 h-4" />
-          <span>Grade Semanal de Agendamento</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setActiveTab('equipamentos')}
-          className={`py-3 px-5 text-xs sm:text-sm font-bold border-b-2 flex items-center gap-2 transition-all cursor-pointer ${
-            activeTab === 'equipamentos'
-              ? 'border-indigo-600 text-indigo-700 bg-indigo-50/40'
-              : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
-          }`}
-        >
-          <Wrench className="w-4 h-4" />
-          <span>Cadastro & Condição de Equipamentos ({equipmentList.length})</span>
-        </button>
-      </div>
+      {/* Cabeçalho Padronizado do Módulo — Exclusivamente Grade Semanal */}
+      <ModuleHeaderShell
+        icon={<Laptop className="w-5 h-5" />}
+        title="Equipamentos — Grade Semanal"
+        helpTitle="Agendamento de Equipamentos"
+        helpContent="Reserve equipamentos por tipo na grade semanal com bloqueio anti-overbooking, leitura automática das Turmas do ano, horários da Grade & Calendário, feriados do Calendário Letivo e ação rápida para Reportar Avaria no uso diário. O cadastro patrimonial fica no Gerenciador Central."
+        meta={
+          <span className="text-xs font-medium text-slate-500 tabular-nums">
+            {activeAcademicYear ? `${activeAcademicYear} · ` : ''}
+            {selectedEquipmentType}: {activeCapacitySelectedType} em uso
+          </span>
+        }
+      />
 
       {/* Mensagem Toast */}
       {mensagem.texto && (
@@ -1069,16 +2051,15 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
       )}
 
       {/* ========================================================================= */}
-      {/* ABA 1: GRADE SEMANAL DE AGENDAMENTO                                       */}
+      {/* GRADE SEMANAL DE AGENDAMENTO                                              */}
       {/* ========================================================================= */}
-      {activeTab === 'grade' && (
-        <div className="space-y-4">
+      <div className="space-y-4">
           {/* Seletor de Tipo de Equipamento + Navegação de Semana */}
           <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-3">
               <div className="flex items-center gap-2">
                 <label className="text-xs font-bold text-slate-700 uppercase tracking-wider">
-                  Tipo de Equipamento:
+                  Equipamento:
                 </label>
                 <select
                   value={selectedEquipmentType}
@@ -1102,16 +2083,16 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                 return (
                   <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold">
                     <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
-                      1. Em Uso: {st.em_uso}
+                      Em uso: {st.em_uso}
                     </span>
-                    {st.quebrado > 0 && (
-                      <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200">
-                        2. Quebrado: {st.quebrado}
-                      </span>
-                    )}
                     {st.em_manutencao > 0 && (
                       <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
-                        3. Em manutenção: {st.em_manutencao}
+                        Em reparo: {st.em_manutencao}
+                      </span>
+                    )}
+                    {st.quebrado > 0 && (
+                      <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200">
+                        Quebrado/Avariado: {st.quebrado}
                       </span>
                     )}
                   </div>
@@ -1130,7 +2111,7 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                   <ChevronLeft className="w-4 h-4" />
                 </button>
                 <span className="text-xs font-bold text-slate-800 px-2 select-none">
-                  Semana: {formatarDataBR(diasDaSemana[0])} a {formatarDataBR(diasDaSemana[4])}
+                  Semana: {formatarDataBR(diasDaSemana[0])} a {formatarDataBR(diasDaSemana[diasDaSemana.length - 1])}
                 </span>
                 <button
                   type="button"
@@ -1144,13 +2125,225 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
 
               <button
                 type="button"
-                onClick={() => setDataReferencia(new Date())}
+                onClick={() =>
+                  setDataReferencia(createInitialReferenceDate(activeAcademicYear, schoolCalendar))
+                }
                 className="text-xs font-bold text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 px-3 py-1.5 rounded-xl border border-indigo-200/60 transition-colors cursor-pointer flex items-center gap-1.5"
               >
                 <Calendar className="w-3.5 h-3.5 text-indigo-600" />
                 <span>Semana Atual</span>
               </button>
             </div>
+          </div>
+
+          {/* Checklist Rápido de Retirada e Devolução do Dia (PROATEC / AOE / Gestão) */}
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+            <div className="px-4 py-3 bg-slate-50/90 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2">
+                <ClipboardCheck className="w-4 h-4 text-sky-600 shrink-0" />
+                <div>
+                  <h3 className="text-xs font-black text-slate-900 uppercase tracking-wide">
+                    Checklist de Retirada e Devolução do Dia
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    {canOperateCheckout
+                      ? 'Acompanhamento rápido para PROATEC / AOE / Gestão: confirme retiradas e devoluções (avarias abatem o saldo automaticamente).'
+                      : 'Acompanhe em tempo real o status de entrega e devolução dos equipamentos agendados no dia.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {diasDaSemana.map((dia, idx) => {
+                  const iso = formatarDataIso(dia);
+                  const countDia = baseDeDados.agendamentos.filter(
+                    a => normalizarDataStr(a.data) === iso
+                  ).length;
+                  const isSelected = checklistDateIso === iso;
+                  return (
+                    <button
+                      key={`chk-${iso}`}
+                      type="button"
+                      onClick={() => {
+                        setChecklistDateIso(iso);
+                        setShowDailyChecklist(true);
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors cursor-pointer flex items-center gap-1 border ${
+                        isSelected
+                          ? 'bg-sky-600 text-white border-sky-600 shadow-2xs'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      <span>{idx === 5 ? 'Sáb. Letivo' : nomesDias[idx].slice(0, 3)}</span>
+                      <span className="opacity-80">{formatarDataBR(dia)}</span>
+                      {countDia > 0 && (
+                        <span
+                          className={`px-1.5 py-0.2 rounded-full text-[10px] font-black tabular-nums ${
+                            isSelected ? 'bg-white/20 text-white' : 'bg-sky-100 text-sky-800'
+                          }`}
+                        >
+                          {countDia}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setShowDailyChecklist(prev => !prev)}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-bold text-slate-600 hover:text-slate-900 bg-white border border-slate-200 cursor-pointer"
+                >
+                  {showDailyChecklist ? 'Ocultar' : 'Mostrar'}
+                </button>
+              </div>
+            </div>
+
+            {showDailyChecklist && (
+              <div className="p-3.5">
+                {checklistBookingsOfDay.length === 0 ? (
+                  <div className="text-center py-4 text-xs text-slate-500 bg-slate-50/70 rounded-xl border border-dashed border-slate-200">
+                    Nenhuma reserva para{' '}
+                    <strong>{checklistDateIso.split('-').reverse().join('/')}</strong>.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+                    {checklistBookingsOfDay.map((ag, idx) => {
+                      const status: EquipmentCheckoutStatus =
+                        ag.checkoutStatus || 'aguardando_retirada';
+                      const statusMeta = CHECKOUT_STATUS_META[status];
+                      const qty = ag.quantity ?? ag.tablets ?? 1;
+                      const eqType = ag.equipmentType || 'Tablet';
+                      const agKey = ag.id || `${ag.data}-${ag.aula}-${ag.turma}-${idx}`;
+                      const isBusy = updatingCheckoutId === agKey;
+
+                      return (
+                        <div
+                          key={agKey}
+                          className={`rounded-xl border p-3 flex flex-col gap-2.5 transition-colors ${
+                            status === 'devolvido_avaria'
+                              ? 'bg-rose-50/70 border-rose-200'
+                              : status === 'devolvido_ok'
+                              ? 'bg-emerald-50/50 border-emerald-200'
+                              : status === 'retirado'
+                              ? 'bg-sky-50/50 border-sky-200'
+                              : 'bg-white border-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-[11px] font-black text-slate-900">
+                                  {eqType} ({qty} un.)
+                                </span>
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">
+                                  {ag.turma}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-600 mt-0.5 flex flex-wrap items-center gap-1.5">
+                                <span className="font-semibold text-slate-800">
+                                  {formatarPrimeiroEUltimoNome(ag.professor)}
+                                </span>
+                                <span className="text-slate-300">•</span>
+                                <span className="inline-flex items-center gap-1">
+                                  <Clock className="w-3 h-3 text-slate-400" />
+                                  {ag.aula}
+                                </span>
+                              </div>
+                            </div>
+
+                            <span
+                              className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border shrink-0 ${statusMeta.badgeClass}`}
+                            >
+                              {status === 'retirado'
+                                ? `Retirado (${ag.quantidadeRetirada ?? qty} ap.)`
+                                : statusMeta.label}
+                            </span>
+                          </div>
+
+                          {status === 'devolvido_avaria' && ag.ocorrenciaDevolucao && (
+                            <div className="text-[11px] bg-white/90 border border-rose-200 rounded-lg px-2.5 py-1.5 text-rose-900">
+                              <span className="font-bold">Avaria registrada:</span>{' '}
+                              {ag.ocorrenciaDevolucao}
+                              {(ag.quantidadeAvariada ?? 0) > 0 && (
+                                <span className="ml-1.5 font-extrabold text-rose-700">
+                                  ({ag.quantidadeAvariada} marcado(s) como Quebrado/Avariado)
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {(canOperateCheckout || canReportAvariaForBooking(ag)) && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-200/70">
+                              {canOperateCheckout && status === 'aguardando_retirada' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleUpdateCheckoutStatus(ag, 'retirado')}
+                                  className="px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
+                                >
+                                  <PackageCheck className="w-3.5 h-3.5" />
+                                  <span>
+                                    Retirado ({qty} {qty === 1 ? 'aparelho' : 'aparelhos'})
+                                  </span>
+                                </button>
+                              )}
+
+                              {canOperateCheckout && status === 'retirado' && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => handleUpdateCheckoutStatus(ag, 'devolvido_ok')}
+                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>Devolvido OK</span>
+                                </button>
+                              )}
+
+                              {canReportAvariaForBooking(ag) &&
+                                (status === 'retirado' || status === 'aguardando_retirada') && (
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => openAvariaModal(ag)}
+                                    className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition-colors cursor-pointer inline-flex items-center gap-1.5 disabled:opacity-50"
+                                  >
+                                    <AlertTriangle className="w-3.5 h-3.5" />
+                                    <span>Reportar Avaria</span>
+                                  </button>
+                                )}
+
+                              {(status === 'devolvido_ok' || status === 'devolvido_avaria') && (
+                                <div className="flex items-center justify-between w-full gap-2">
+                                  <span className="text-[10px] text-slate-500">
+                                    Conferido por{' '}
+                                    <strong>{ag.devolvidoPor || 'Equipe Escolar'}</strong>
+                                  </span>
+                                  {canManageEquipment && (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() =>
+                                        handleUpdateCheckoutStatus(ag, 'aguardando_retirada')
+                                      }
+                                      className="px-2 py-1 rounded-md text-[10px] font-bold text-slate-600 hover:text-slate-900 bg-white border border-slate-200 cursor-pointer inline-flex items-center gap-1"
+                                      title="Reabrir checklist para Aguardando Retirada"
+                                    >
+                                      <RotateCcw className="w-3 h-3" />
+                                      <span>Reabrir</span>
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Legenda */}
@@ -1170,13 +2363,13 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
             </div>
             <div className="flex items-center gap-1.5">
               <span className="w-3 h-3 rounded-full bg-rose-500" />
-              <span className="font-medium text-slate-700">Esgotado / Indisponível</span>
+              <span className="font-medium text-slate-700">Esgotado / Feriado ou Recesso</span>
             </div>
             {selectedTypeUsesPlatformLock && (
               <div className="flex items-center gap-1.5">
-                <Lock className="w-3.5 h-3.5 text-amber-700" />
+                <Laptop className="w-3.5 h-3.5 text-indigo-700" />
                 <span className="font-medium text-slate-700">
-                  Trava de Plataforma (Bloqueado para computadores em aula c/ plataforma na Grade Horária)
+                  Uso da Grade Horária (desconta automaticamente os estudantes matriculados das turmas com notebook)
                 </span>
               </div>
             )}
@@ -1194,31 +2387,39 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                     {diasDaSemana.map((dia, idx) => {
                       const strData = formatarDataIso(dia);
                       const isHoje = strData === formatarDataIso(new Date());
-                      const bloqueioDia = baseDeDados.feriados.find(
-                        f => normalizarDataStr(f.data) === strData
-                      );
+                      const blockInfo = getDayBlockInfo(strData);
+                      const satInfo = getSaturdayLetivoInfo(strData);
 
                       return (
                         <th
                           key={strData}
                           className={`p-3 text-center border-r border-slate-200 ${
-                            isHoje
-                              ? 'bg-sky-100/70 text-sky-950 font-black'
-                              : bloqueioDia
+                            blockInfo.blocked
                               ? 'bg-rose-100 text-rose-950'
+                              : satInfo
+                              ? 'bg-indigo-100/80 text-indigo-950 font-black'
+                              : isHoje
+                              ? 'bg-sky-100/70 text-sky-950 font-black'
                               : 'bg-slate-50 text-slate-800'
                           }`}
                         >
                           <div className="font-bold text-xs uppercase tracking-wider">
-                            {nomesDias[idx]}
+                            {nomesDias[idx] || 'Dia'}
                           </div>
                           <div className="text-[11px] font-medium text-slate-500 mt-0.5">
                             {formatarDataBR(dia)}
                           </div>
-                          {bloqueioDia && (
-                            <div className="text-[10px] font-bold text-rose-600 uppercase mt-0.5 flex items-center justify-center gap-1">
+                          {blockInfo.blocked && (
+                            <div className="text-[10px] font-bold text-rose-700 uppercase mt-0.5 flex items-center justify-center gap-1">
                               <Lock className="w-3 h-3" />
-                              <span>Bloqueado</span>
+                              <span>{blockInfo.badge}</span>
+                            </div>
+                          )}
+                          {satInfo && !blockInfo.blocked && (
+                            <div className="text-[10px] font-bold text-indigo-700 mt-0.5 leading-tight">
+                              {satInfo.equivalentWeekdayLabel
+                                ? `Grade: ${satInfo.equivalentWeekdayLabel}`
+                                : 'Dia Letivo Extra'}
                             </div>
                           )}
                         </th>
@@ -1227,7 +2428,7 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                   </tr>
                 </thead>
                 <tbody className="text-xs">
-                  {baseDeDados.horarios.map(aula => {
+                  {effectiveHorarios.map(aula => {
                     const aulaStr = String(aula || '').trim();
                     const aulaLower = aulaStr.toLowerCase();
                     const isPausa =
@@ -1247,7 +2448,7 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
 
                         {isPausa ? (
                           <td
-                            colSpan={5}
+                            colSpan={diasDaSemana.length}
                             className="p-3 text-center bg-slate-100 text-slate-500 font-semibold select-none border-r border-slate-200"
                           >
                             <div className="flex items-center justify-center gap-2 text-xs">
@@ -1262,22 +2463,21 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                         ) : (
                           diasDaSemana.map(dia => {
                             const strData = formatarDataIso(dia);
-                            const bloqueioDia = baseDeDados.feriados.find(
-                              f => normalizarDataStr(f.data) === strData
-                            );
+                            const blockInfo = getDayBlockInfo(strData);
 
-                            if (bloqueioDia) {
+                            if (blockInfo.blocked) {
                               return (
                                 <td
                                   key={strData}
-                                  className="p-2.5 border-r border-slate-200 text-center bg-rose-50/60 text-rose-700 cursor-not-allowed align-middle"
+                                  className="p-2.5 border-r border-slate-200 text-center bg-rose-50/70 text-rose-700 cursor-not-allowed align-middle select-none"
+                                  title={`${blockInfo.badge}: ${blockInfo.reason}`}
                                 >
-                                  <div className="text-rose-600 font-bold text-xs flex items-center justify-center gap-1">
+                                  <div className="text-rose-700 font-bold text-xs flex items-center justify-center gap-1">
                                     <Ban className="w-3.5 h-3.5" />
-                                    <span>Bloqueado</span>
+                                    <span>{blockInfo.badge}</span>
                                   </div>
-                                  <div className="text-[11px] text-rose-500 mt-1 leading-tight">
-                                    {bloqueioDia.motivo}
+                                  <div className="text-[11px] text-rose-600/90 mt-1 leading-tight">
+                                    {blockInfo.reason}
                                   </div>
                                 </td>
                               );
@@ -1288,22 +2488,23 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                               aulaStr,
                               selectedEquipmentType
                             );
-                            const totalUso = agendadosAqui.reduce(
+                            const totalUsoManual = agendadosAqui.reduce(
                               (acc, curr) => acc + (curr.quantity ?? curr.tablets ?? 0),
                               0
                             );
-                            const disponiveis = Math.max(0, activeCapacitySelectedType - totalUso);
+                            const gradeUsage = selectedTypeUsesPlatformLock
+                              ? getGradeUsageForSlotAndType(strData, aulaStr, selectedEquipmentType)
+                              : { allocations: [] as NotebookGradeAllocation[], totalStudents: 0 };
+                            const disponiveis = Math.max(
+                              0,
+                              activeCapacitySelectedType - gradeUsage.totalStudents - totalUsoManual
+                            );
                             const isTotalmenteLivre =
-                              activeCapacitySelectedType > 0 && disponiveis === activeCapacitySelectedType;
+                              activeCapacitySelectedType > 0 &&
+                              disponiveis === activeCapacitySelectedType &&
+                              gradeUsage.allocations.length === 0 &&
+                              agendadosAqui.length === 0;
                             const isEsgotado = disponiveis === 0;
-
-                            const platformSlotsHere = selectedTypeUsesPlatformLock
-                              ? findPlatformSlotsForDateAndPeriod({
-                                  dateStr: strData,
-                                  aulaLabel: aulaStr,
-                                  teacherSchedules,
-                                })
-                              : [];
 
                             return (
                               <td
@@ -1317,25 +2518,15 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                                     : 'bg-amber-50/70 hover:bg-amber-100'
                                 }`}
                               >
-                                {platformSlotsHere.length > 0 && (
-                                  <div
-                                    className="mb-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-bold"
-                                    title={`Trava de plataforma ativa para: ${platformSlotsHere
-                                      .map(s => `${s.className || s.classId} (${s.platformName || 'Plataforma'})`)
-                                      .join(', ')}`}
-                                  >
-                                    <Lock className="w-2.5 h-2.5 text-amber-700" />
-                                    <span>
-                                      {platformSlotsHere.length} turma(s) c/ Plataforma
-                                    </span>
-                                  </div>
-                                )}
-
                                 {isTotalmenteLivre ? (
                                   <div className="py-1.5">
                                     <div className="text-emerald-600 font-black text-base flex items-center justify-center gap-1">
                                       <span>{disponiveis}</span>
-                                      <Tablet className="w-4 h-4" />
+                                      {selectedTypeUsesPlatformLock ? (
+                                        <Laptop className="w-4 h-4" />
+                                      ) : (
+                                        <Tablet className="w-4 h-4" />
+                                      )}
                                     </div>
                                     <div className="text-[10px] text-slate-400 font-semibold uppercase mt-0.5">
                                       Livres ({selectedEquipmentType})
@@ -1346,10 +2537,29 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                                     <div className="text-rose-600 font-black text-xs flex items-center justify-center gap-1 mb-1">
                                       <Ban className="w-3.5 h-3.5" />
                                       <span>
-                                        {activeCapacitySelectedType === 0 ? 'Sem unid. Em Uso' : 'Esgotado'}
+                                        {activeCapacitySelectedType === 0 ? 'Sem unid. Em Uso' : '0 disponíveis'}
                                       </span>
                                     </div>
                                     <div className="space-y-1 text-left text-[11px]">
+                                      {gradeUsage.allocations.map(al => (
+                                        <div
+                                          key={al.slotKey}
+                                          className="p-1.5 rounded-lg border bg-indigo-50/90 border-indigo-300 leading-tight"
+                                          title={`Grade Horária: ${al.className} (${al.studentCount} alunos matriculados) — ${al.discipline}`}
+                                        >
+                                          <div className="flex items-center justify-between gap-1">
+                                            <span className="font-bold text-indigo-950">
+                                              Grade: {al.className} ({al.studentCount} alunos)
+                                            </span>
+                                            <span className="text-[9px] font-black px-1 bg-indigo-600 text-white rounded shrink-0">
+                                              Auto
+                                            </span>
+                                          </div>
+                                          <span className="text-[10px] block font-medium text-indigo-700 truncate">
+                                            {al.discipline}
+                                          </span>
+                                        </div>
+                                      ))}
                                       {agendadosAqui.map((ag, i) => {
                                         const ehMinha = isMinhaReserva(ag);
                                         const qty = ag.quantity ?? ag.tablets ?? 0;
@@ -1376,63 +2586,104 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                                                 </span>
                                               )}
                                             </div>
-                                            <span
-                                              className={`text-[10px] block font-medium ${
-                                                ehMinha ? 'text-emerald-700' : 'text-rose-700'
-                                              }`}
-                                            >
-                                              Turma: {ag.turma}
-                                            </span>
-                                          </div>
-                                        );
-                                      })}
-                                    </div>
-                                  </div>
-                                ) : (
-                                  <div className="py-1">
-                                    <div className="text-amber-700 font-black text-sm flex items-center justify-center gap-1 mb-1">
-                                      <span>{disponiveis} livres</span>
-                                      <Tablet className="w-3.5 h-3.5" />
-                                    </div>
-                                    <div className="space-y-1 text-left text-[11px]">
-                                      {agendadosAqui.map((ag, i) => {
-                                        const ehMinha = isMinhaReserva(ag);
-                                        const qty = ag.quantity ?? ag.tablets ?? 0;
-                                        return (
-                                          <div
-                                            key={ag.id || i}
-                                            className={`p-1.5 rounded-lg border leading-tight ${
-                                              ehMinha
-                                                ? 'bg-emerald-50 border-emerald-300 shadow-2xs'
-                                                : 'bg-white/90 border-amber-200'
-                                            }`}
-                                          >
-                                            <div className="flex items-center justify-between gap-1">
                                               <span
-                                                className={`font-bold ${
-                                                  ehMinha ? 'text-emerald-900' : 'text-slate-800'
+                                                className={`text-[10px] block font-medium ${
+                                                  ehMinha ? 'text-emerald-700' : 'text-rose-700'
                                                 }`}
                                               >
-                                                • {formatarPrimeiroEUltimoNome(ag.professor)} ({qty} un.)
+                                                Turma: {ag.turma}
                                               </span>
-                                              {ehMinha && (
-                                                <span className="text-[9px] font-black px-1.5 py-0.2 bg-emerald-600 text-white rounded">
-                                                  Você
+                                              {ag.checkoutStatus && ag.checkoutStatus !== 'aguardando_retirada' && (
+                                                <span
+                                                  className={`mt-1 inline-block text-[9px] font-extrabold px-1.5 py-0.2 rounded border ${
+                                                    CHECKOUT_STATUS_META[ag.checkoutStatus].badgeClass
+                                                  }`}
+                                                >
+                                                  {CHECKOUT_STATUS_META[ag.checkoutStatus].shortLabel}
                                                 </span>
                                               )}
                                             </div>
-                                            <span
-                                              className={`text-[10px] block ${
-                                                ehMinha ? 'text-emerald-700 font-medium' : 'text-slate-600'
-                                              }`}
-                                            >
-                                              Turma: {ag.turma}
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  ) : (
+                                    <div className="py-1">
+                                      <div className="text-amber-700 font-black text-sm flex items-center justify-center gap-1 mb-1">
+                                        <span>{disponiveis} disponíveis</span>
+                                        {selectedTypeUsesPlatformLock ? (
+                                          <Laptop className="w-3.5 h-3.5" />
+                                        ) : (
+                                          <Tablet className="w-3.5 h-3.5" />
+                                        )}
+                                      </div>
+                                      <div className="space-y-1 text-left text-[11px]">
+                                        {gradeUsage.allocations.map(al => (
+                                          <div
+                                            key={al.slotKey}
+                                            className="p-1.5 rounded-lg border bg-indigo-50/90 border-indigo-200 leading-tight"
+                                            title={`Grade Horária: ${al.className} (${al.studentCount} alunos matriculados) — ${al.discipline}`}
+                                          >
+                                            <div className="flex items-center justify-between gap-1">
+                                              <span className="font-bold text-indigo-950">
+                                                Grade: {al.className} ({al.studentCount} alunos)
+                                              </span>
+                                              <span className="text-[9px] font-black px-1 bg-indigo-600 text-white rounded shrink-0">
+                                                Auto
+                                              </span>
+                                            </div>
+                                            <span className="text-[10px] block font-medium text-indigo-700 truncate">
+                                              {al.discipline}
                                             </span>
                                           </div>
-                                        );
-                                      })}
+                                        ))}
+                                        {agendadosAqui.map((ag, i) => {
+                                          const ehMinha = isMinhaReserva(ag);
+                                          const qty = ag.quantity ?? ag.tablets ?? 0;
+                                          return (
+                                            <div
+                                              key={ag.id || i}
+                                              className={`p-1.5 rounded-lg border leading-tight ${
+                                                ehMinha
+                                                  ? 'bg-emerald-50 border-emerald-300 shadow-2xs'
+                                                  : 'bg-white/90 border-amber-200'
+                                              }`}
+                                            >
+                                              <div className="flex items-center justify-between gap-1">
+                                                <span
+                                                  className={`font-bold ${
+                                                    ehMinha ? 'text-emerald-900' : 'text-slate-800'
+                                                  }`}
+                                                >
+                                                  • {formatarPrimeiroEUltimoNome(ag.professor)} ({qty} un.)
+                                                </span>
+                                                {ehMinha && (
+                                                  <span className="text-[9px] font-black px-1.5 py-0.2 bg-emerald-600 text-white rounded">
+                                                    Você
+                                                  </span>
+                                                )}
+                                              </div>
+                                              <span
+                                                className={`text-[10px] block ${
+                                                  ehMinha ? 'text-emerald-700 font-medium' : 'text-slate-600'
+                                                }`}
+                                              >
+                                                Turma: {ag.turma}
+                                              </span>
+                                              {ag.checkoutStatus && ag.checkoutStatus !== 'aguardando_retirada' && (
+                                                <span
+                                                  className={`mt-1 inline-block text-[9px] font-extrabold px-1.5 py-0.2 rounded border ${
+                                                    CHECKOUT_STATUS_META[ag.checkoutStatus].badgeClass
+                                                  }`}
+                                                >
+                                                  {CHECKOUT_STATUS_META[ag.checkoutStatus].shortLabel}
+                                                </span>
+                                              )}
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
                                     </div>
-                                  </div>
                                 )}
                               </td>
                             );
@@ -1446,403 +2697,7 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
             </div>
           </div>
         </div>
-      )}
-
-      {/* ========================================================================= */}
-      {/* ABA 2: CADASTRO DE EQUIPAMENTOS & CONTROLE DE CONDIÇÃO                    */}
-      {/* ========================================================================= */}
-      {activeTab === 'equipamentos' && (
-        <div className="space-y-5">
-          {/* KPIs de Condição */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="bg-white border border-slate-200 rounded-xl p-4 shadow-xs">
-              <span className="text-[11px] font-bold text-slate-500 uppercase">Total Cadastrado</span>
-              <div className="text-2xl font-black text-slate-900 mt-1">{inventoryStats.total}</div>
-              <span className="text-[11px] text-slate-500">{equipmentTypes.length} tipo(s) de equipamento</span>
-            </div>
-
-            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-4 shadow-xs">
-              <span className="text-[11px] font-bold text-emerald-800 uppercase">1. Em Uso</span>
-              <div className="text-2xl font-black text-emerald-900 mt-1">{inventoryStats.byCondition.em_uso}</div>
-              <span className="text-[11px] text-emerald-700">Liberados para agendamento</span>
-            </div>
-
-            <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 shadow-xs">
-              <span className="text-[11px] font-bold text-rose-800 uppercase">2. Quebrado</span>
-              <div className="text-2xl font-black text-rose-900 mt-1">{inventoryStats.byCondition.quebrado}</div>
-              <span className="text-[11px] text-rose-700">Indisponíveis / Avariados</span>
-            </div>
-
-            <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 shadow-xs">
-              <span className="text-[11px] font-bold text-amber-800 uppercase">3. Em manutenção</span>
-              <div className="text-2xl font-black text-amber-900 mt-1">{inventoryStats.byCondition.em_manutencao}</div>
-              <span className="text-[11px] text-amber-700">Em reparo ou assistência</span>
-            </div>
-          </div>
-
-          {/* Resumo por Tipo */}
-          <div className="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs">
-            <h3 className="text-xs font-extrabold text-slate-700 uppercase tracking-wider mb-3">
-              Resumo por Tipo de Equipamento
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {equipmentTypes.map(tipo => {
-                const st = inventoryStats.byType.get(tipo) || {
-                  total: 0,
-                  em_uso: 0,
-                  quebrado: 0,
-                  em_manutencao: 0,
-                };
-                return (
-                  <div
-                    key={tipo}
-                    className="p-3 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between gap-2"
-                  >
-                    <div>
-                      <div className="text-xs font-extrabold text-slate-900">{tipo}</div>
-                      <div className="text-[11px] text-slate-500">Total: {st.total} unidade(s)</div>
-                    </div>
-                    <div className="flex flex-wrap justify-end gap-1 text-[10px] font-bold">
-                      <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-200">
-                        Em Uso: {st.em_uso}
-                      </span>
-                      <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-200">
-                        Quebrado: {st.quebrado}
-                      </span>
-                      <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
-                        Manutenção: {st.em_manutencao}
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Formulário de Novo Equipamento (Gestão/PAAC & Admin) */}
-          {canManageEquipment ? (
-            <form
-              onSubmit={handleAddEquipamento}
-              className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4"
-            >
-              <div className="flex items-center justify-between">
-                <div>
-                  <h3 className="text-sm font-black text-slate-900 flex items-center gap-2">
-                    <Plus className="w-4 h-4 text-indigo-600" />
-                    <span>Cadastrar Novo Equipamento na Escola</span>
-                  </h3>
-                  <p className="text-xs text-slate-500 mt-0.5">
-                    Adicione unidades individuais ou em lote informando o tipo e a condição atual.
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
-                <div>
-                  <label className="text-[11px] font-bold text-slate-600 block mb-1">Tipo de Equipamento *</label>
-                  <select
-                    value={newEqType}
-                    onChange={e => {
-                      setNewEqType(e.target.value);
-                      if (e.target.value !== '__OUTRO__') {
-                        setNewEqNamePrefix(e.target.value);
-                      }
-                    }}
-                    className="w-full text-xs px-2.5 py-2 border border-slate-300 rounded-lg bg-white font-semibold text-slate-800"
-                  >
-                    {Array.from(new Set([...SUGGESTED_EQUIPMENT_TYPES, ...equipmentTypes])).map(t => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    ))}
-                    <option value="__OUTRO__">+ Outro Tipo (Digitar)</option>
-                  </select>
-                </div>
-
-                {newEqType === '__OUTRO__' && (
-                  <div>
-                    <label className="text-[11px] font-bold text-slate-600 block mb-1">Nome do Novo Tipo *</label>
-                    <input
-                      type="text"
-                      required
-                      value={newEqCustomType}
-                      onChange={e => {
-                        setNewEqCustomType(e.target.value);
-                        setNewEqNamePrefix(e.target.value);
-                      }}
-                      placeholder="Ex: Lousa Digital"
-                      className="w-full text-xs px-2.5 py-2 border border-indigo-300 rounded-lg bg-white font-semibold"
-                    />
-                  </div>
-                )}
-
-                <div>
-                  <label className="text-[11px] font-bold text-slate-600 block mb-1">Identificação / Prefixo *</label>
-                  <input
-                    type="text"
-                    required
-                    value={newEqNamePrefix}
-                    onChange={e => setNewEqNamePrefix(e.target.value)}
-                    placeholder="Ex: Chromebook Sala 1"
-                    className="w-full text-xs px-2.5 py-2 border border-slate-300 rounded-lg bg-white font-medium"
-                  />
-                </div>
-
-                <div>
-                  <label className="text-[11px] font-bold text-slate-600 block mb-1">Condição *</label>
-                  <select
-                    value={newEqCondition}
-                    onChange={e => setNewEqCondition(e.target.value as EquipmentCondition)}
-                    className="w-full text-xs px-2.5 py-2 border border-slate-300 rounded-lg bg-white font-bold text-slate-800"
-                  >
-                    <option value="em_uso">1. Em Uso</option>
-                    <option value="quebrado">2. Quebrado</option>
-                    <option value="em_manutencao">3. Em manutenção</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="text-[11px] font-bold text-slate-600 block mb-1">Quantidade</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={50}
-                    value={newEqQty}
-                    onChange={e => setNewEqQty(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
-                    className="w-full text-xs px-2.5 py-2 border border-slate-300 rounded-lg bg-white font-bold"
-                  />
-                </div>
-
-                <div>
-                  <label className="text-[11px] font-bold text-slate-600 block mb-1">Patrimônio (Opcional)</label>
-                  <input
-                    type="text"
-                    value={newEqPatrimonio}
-                    onChange={e => setNewEqPatrimonio(e.target.value)}
-                    disabled={newEqQty > 1}
-                    placeholder={newEqQty > 1 ? 'Individual apenas' : 'Ex: PAT-0042'}
-                    className="w-full text-xs px-2.5 py-2 border border-slate-300 rounded-lg bg-white disabled:bg-slate-100"
-                  />
-                </div>
-              </div>
-
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-                <input
-                  type="text"
-                  value={newEqObs}
-                  onChange={e => setNewEqObs(e.target.value)}
-                  placeholder="Observação sobre o equipamento ou estado físico (opcional)..."
-                  className="flex-1 text-xs px-3 py-2 border border-slate-300 rounded-lg bg-white"
-                />
-                <button
-                  type="submit"
-                  disabled={salvandoEquipamentos}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-lg shadow-xs transition-colors cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  <span>{salvandoEquipamentos ? 'Salvando...' : 'Cadastrar Equipamento(s)'}</span>
-                </button>
-              </div>
-            </form>
-          ) : (
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs text-slate-600 flex items-center gap-2">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-              <span>
-                Modo visualização: apenas <strong>Gestão/PAAC</strong> e <strong>Administrador</strong> podem cadastrar equipamentos ou alterar a condição.
-              </span>
-            </div>
-          )}
-
-          {/* Lista de Equipamentos com Controle de Condição */}
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
-            <div className="p-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={eqSearch}
-                    onChange={e => setEqSearch(e.target.value)}
-                    placeholder="Buscar nome, patrimônio ou obs..."
-                    className="pl-8 pr-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white w-56"
-                  />
-                </div>
-
-                <select
-                  value={eqFilterType}
-                  onChange={e => setEqFilterType(e.target.value)}
-                  className="text-xs px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-semibold text-slate-700"
-                >
-                  <option value="todos">Todos os Tipos</option>
-                  {equipmentTypes.map(t => (
-                    <option key={t} value={t}>
-                      {t}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  value={eqFilterCondition}
-                  onChange={e => setEqFilterCondition(e.target.value)}
-                  className="text-xs px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white font-semibold text-slate-700"
-                >
-                  <option value="todas">Todas as Condições</option>
-                  <option value="em_uso">1. Em Uso</option>
-                  <option value="quebrado">2. Quebrado</option>
-                  <option value="em_manutencao">3. Em manutenção</option>
-                </select>
-              </div>
-
-              <span className="text-[11px] font-bold text-slate-500">
-                Exibindo {filteredEquipments.length} de {equipmentList.length} equipamentos
-              </span>
-            </div>
-
-            <div className="overflow-x-auto max-h-[520px] overflow-y-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase text-[10px] font-bold sticky top-0 z-10">
-                  <tr>
-                    <th className="py-3 px-4">Equipamento</th>
-                    <th className="py-3 px-3">Tipo</th>
-                    <th className="py-3 px-3">Patrimônio</th>
-                    <th className="py-3 px-3">Condição</th>
-                    <th className="py-3 px-3">Observação</th>
-                    {canManageEquipment && <th className="py-3 px-4 text-right">Ações</th>}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {filteredEquipments.map(eq => {
-                    const isEditing = editingEqId === eq.id && editingEqData;
-                    const condMeta = CONDITION_META[eq.condicao] || CONDITION_META.em_uso;
-
-                    return (
-                      <tr key={eq.id} className="hover:bg-slate-50/80 transition-colors">
-                        <td className="py-2.5 px-4 font-bold text-slate-900">
-                          {isEditing ? (
-                            <input
-                              type="text"
-                              value={editingEqData.nome}
-                              onChange={e =>
-                                setEditingEqData({ ...editingEqData, nome: e.target.value })
-                              }
-                              className="px-2 py-1 text-xs border border-indigo-300 rounded bg-white w-40"
-                            />
-                          ) : (
-                            eq.nome
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <span className="px-2 py-0.5 rounded-md bg-sky-50 text-sky-800 border border-sky-200 font-bold text-[11px]">
-                            {eq.tipo}
-                          </span>
-                        </td>
-                        <td className="py-2.5 px-3 font-mono text-slate-600">
-                          {isEditing ? (
-                            <input
-                              type="text"
-                              value={editingEqData.patrimonio || ''}
-                              onChange={e =>
-                                setEditingEqData({ ...editingEqData, patrimonio: e.target.value })
-                              }
-                              className="px-2 py-1 text-xs border border-indigo-300 rounded bg-white w-28"
-                            />
-                          ) : (
-                            eq.patrimonio || '—'
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          {canManageEquipment ? (
-                            <select
-                              value={eq.condicao}
-                              disabled={salvandoEquipamentos}
-                              onChange={e =>
-                                handleUpdateCondition(eq.id, e.target.value as EquipmentCondition)
-                              }
-                              className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border cursor-pointer ${condMeta.badgeClass}`}
-                            >
-                              <option value="em_uso">1. Em Uso</option>
-                              <option value="quebrado">2. Quebrado</option>
-                              <option value="em_manutencao">3. Em manutenção</option>
-                            </select>
-                          ) : (
-                            <span
-                              className={`inline-block text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${condMeta.badgeClass}`}
-                            >
-                              {condMeta.numberLabel}
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 text-slate-600">
-                          {isEditing ? (
-                            <input
-                              type="text"
-                              value={editingEqData.observacao || ''}
-                              onChange={e =>
-                                setEditingEqData({ ...editingEqData, observacao: e.target.value })
-                              }
-                              placeholder="Observação..."
-                              className="px-2 py-1 text-xs border border-indigo-300 rounded bg-white w-full"
-                            />
-                          ) : (
-                            eq.observacao || '—'
-                          )}
-                        </td>
-                        {canManageEquipment && (
-                          <td className="py-2.5 px-4 text-right whitespace-nowrap">
-                            {isEditing ? (
-                              <div className="inline-flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={handleSaveEditedEquipment}
-                                  className="px-2 py-1 bg-emerald-600 text-white rounded text-[11px] font-bold cursor-pointer"
-                                >
-                                  Salvar
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setEditingEqId(null);
-                                    setEditingEqData(null);
-                                  }}
-                                  className="p-1 text-slate-500 hover:bg-slate-100 rounded cursor-pointer"
-                                >
-                                  <X className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            ) : (
-                              <div className="inline-flex items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setEditingEqId(eq.id);
-                                    setEditingEqData({ ...eq });
-                                  }}
-                                  className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg cursor-pointer"
-                                  title="Editar equipamento"
-                                >
-                                  <Edit2 className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleDeleteEquipment(eq.id)}
-                                  className="p-1.5 text-rose-600 hover:bg-rose-50 rounded-lg cursor-pointer"
-                                  title="Excluir equipamento"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            )}
-                          </td>
-                        )}
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Fim Grade Semanal */}
 
       {/* ========================================================================= */}
       {/* MODAL DE RESERVA / CANCELAMENTO                                           */}
@@ -1865,34 +2720,104 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
             </div>
 
             <div className="p-5 space-y-4">
-              <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs">
-                <p className="text-slate-800 font-bold">
-                  Data: <span className="font-normal">{modalContext.dataBr}</span>
-                </p>
-                <p className="text-slate-800 font-bold mt-0.5">
-                  Horário: <span className="font-normal">{modalContext.aula}</span>
-                </p>
-                <p className="text-sky-700 font-bold mt-1">
-                  Disponíveis ({formAgendar.equipmentType}): {modalAvailableQty} de{' '}
-                  {getActiveCapacityForType(formAgendar.equipmentType)} em uso
-                </p>
+              <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <p className="text-slate-800 font-bold">
+                    Data: <span className="font-normal">{modalContext.dataBr}</span> •{' '}
+                    Horário: <span className="font-normal">{modalContext.aula}</span>
+                  </p>
+                  {(() => {
+                    const satInfo = getSaturdayLetivoInfo(modalContext.dataIso);
+                    if (!satInfo) return null;
+                    return (
+                      <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 border border-indigo-200">
+                        Sábado Letivo
+                        {satInfo.equivalentWeekdayLabel
+                          ? ` (${satInfo.equivalentWeekdayLabel})`
+                          : ''}
+                      </span>
+                    );
+                  })()}
+                </div>
+                <div className="pt-1 border-t border-slate-200/80 space-y-0.5 text-[11px]">
+                  <p className="text-slate-700 font-semibold">
+                    Inventário ({formAgendar.equipmentType}):{' '}
+                    <strong>{modalInventoryStatsForSelectedType.total}</strong> total •{' '}
+                    <span className="text-emerald-700">
+                      <strong>{modalInventoryStatsForSelectedType.emUso}</strong> em uso
+                    </span>
+                    {modalInventoryStatsForSelectedType.manutencaoIndisp > 0 && (
+                      <span className="text-amber-700">
+                        {' '}
+                        • <strong>-{modalInventoryStatsForSelectedType.manutencaoIndisp}</strong> em reparo / quebrado
+                      </span>
+                    )}
+                  </p>
+                  {modalGradeUsageForSelectedType.totalStudents > 0 && (
+                    <p className="text-indigo-700 font-semibold">
+                      Desconto Grade Horária:{' '}
+                      <strong>-{modalGradeUsageForSelectedType.totalStudents}</strong> un. (
+                      {modalGradeUsageForSelectedType.allocations
+                        .map(al => `${al.className}: ${al.studentCount} alunos`)
+                        .join(', ')}
+                      )
+                    </p>
+                  )}
+                  {modalManualUsedQty > 0 && (
+                    <p className="text-amber-700 font-semibold">
+                      Já reservado nesta aula: <strong>-{modalManualUsedQty}</strong> un.
+                    </p>
+                  )}
+                  <p
+                    className={`font-black text-xs pt-0.5 ${
+                      modalAvailableQty > 0 ? 'text-sky-700' : 'text-rose-700'
+                    }`}
+                  >
+                    Saldo livre no horário ({formAgendar.equipmentType}): {modalAvailableQty} un.
+                  </p>
+                </div>
               </div>
 
-              {/* Alerta informativo se existem turmas com plataforma neste dia/horário */}
-              {modalPlatformSlotsForPeriod.length > 0 && (
-                <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-[11px] text-amber-950 space-y-1">
-                  <div className="font-extrabold flex items-center gap-1.5 text-amber-900">
-                    <Lock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
-                    <span>Aulas com Plataforma Digital nesta aula (Grade Horária):</span>
+              {/* Detalhamento das aulas com notebook da Grade Horária neste dia/horário */}
+              {modalAllNotebookAllocations.length > 0 && (
+                <div className="bg-indigo-50/90 border border-indigo-200 rounded-xl p-3 text-[11px] text-indigo-950 space-y-2">
+                  <div className="font-extrabold flex items-center gap-1.5 text-indigo-900">
+                    <Laptop className="w-3.5 h-3.5 text-indigo-700 shrink-0" />
+                    <span>Uso de Notebooks pela Grade Horária nesta aula:</span>
                   </div>
-                  <div className="flex flex-wrap gap-1 pt-0.5">
-                    {modalPlatformSlotsForPeriod.map(s => (
-                      <span
-                        key={s.id}
-                        className="px-2 py-0.5 rounded bg-white border border-amber-300 font-semibold text-[10px]"
+                  <div className="space-y-1.5">
+                    {modalAllNotebookAllocations.map(al => (
+                      <div
+                        key={al.slotKey}
+                        className="flex flex-wrap items-center justify-between gap-2 bg-white border border-indigo-200 rounded-lg px-2.5 py-1.5"
                       >
-                        {s.className || s.classId}: {s.platformName || 'Plataforma'}
-                      </span>
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-900">
+                            {al.className} — <span className="text-indigo-700">{al.studentCount} estudantes</span>
+                          </div>
+                          <div className="text-[10px] text-slate-500 truncate">
+                            {al.discipline} {al.teacherName ? `• ${formatarPrimeiroEUltimoNome(al.teacherName)}` : ''}
+                          </div>
+                        </div>
+                        {canManageEquipment && notebookEquipmentTypes.length > 1 ? (
+                          <select
+                            value={al.assignedEquipmentType || ''}
+                            onChange={e => handleAssignGradeSlotEquipment(al.slotKey, e.target.value)}
+                            className="text-[10px] font-bold px-2 py-1 rounded-md border border-indigo-300 bg-indigo-50 text-indigo-900 cursor-pointer"
+                            title="Definir qual modelo de notebook esta turma utiliza nesta aula"
+                          >
+                            {notebookEquipmentTypes.map(nt => (
+                              <option key={nt} value={nt}>
+                                {nt} ({getActiveCapacityForType(nt)} em uso)
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 border border-indigo-200 font-bold text-[10px]">
+                            {al.assignedEquipmentType || 'Notebook'}
+                          </span>
+                        )}
+                      </div>
                     ))}
                   </div>
                 </div>
@@ -1988,7 +2913,6 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                             setFormAgendar(prev => ({
                               ...prev,
                               professor: userName,
-                              senha: currentUser?.pin || '1234',
                             }));
                           }}
                           className={`py-2 px-2.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
@@ -2007,7 +2931,6 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                             setFormAgendar(prev => ({
                               ...prev,
                               professor: '',
-                              senha: currentUser?.pin || '1234',
                             }));
                           }}
                           className={`py-2 px-2.5 rounded-lg text-[11px] font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
@@ -2047,7 +2970,19 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                       </label>
                       <select
                         value={formAgendar.professor}
-                        onChange={e => setFormAgendar({ ...formAgendar, professor: e.target.value })}
+                        onChange={e => {
+                          const nextProf = e.target.value;
+                          const matched =
+                            nextProf && nextProf !== '__OUTRO__'
+                              ? findTeacherClassForSlot(nextProf, modalContext.dataIso, modalContext.aula)
+                              : null;
+                          setAutoFilledTurmaInfo(matched);
+                          setFormAgendar(prev => ({
+                            ...prev,
+                            professor: nextProf,
+                            turma: matched?.turma || prev.turma,
+                          }));
+                        }}
                         required
                         className="w-full p-2.5 text-xs border border-purple-300 rounded-xl focus:ring-2 focus:ring-purple-500 font-semibold text-slate-800 bg-purple-50/30"
                       >
@@ -2075,9 +3010,17 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
 
                   {/* Seleção de Turma */}
                   <div>
-                    <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
-                      Turma *
-                    </label>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="block text-xs font-bold text-slate-700 uppercase">
+                        Turma *
+                      </label>
+                      {autoFilledTurmaInfo && formAgendar.turma === autoFilledTurmaInfo.turma && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
+                          <Sparkles className="w-3 h-3" />
+                          <span>Preenchido pela Grade</span>
+                        </span>
+                      )}
+                    </div>
                     <select
                       value={formAgendar.turma}
                       onChange={e => setFormAgendar({ ...formAgendar, turma: e.target.value })}
@@ -2086,40 +3029,54 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                     >
                       <option value="">Selecione a turma...</option>
                       {listaTurmas.map(t => {
-                        const slotPlat = formTypeUsesPlatformLock
-                          ? findPlatformLockForBooking({
-                              dateStr: modalContext.dataIso,
-                              aulaLabel: modalContext.aula,
-                              className: t,
-                              teacherSchedules,
+                        const tNorm = normalizeClassKeyLocal(t);
+                        const matchedAlloc = formTypeUsesPlatformLock
+                          ? modalGradeUsageForSelectedType.allocations.find(al => {
+                              const alNorm = normalizeClassKeyLocal(al.className);
+                              const alIdNorm = normalizeClassKeyLocal(al.slot.classId);
+                              return alNorm === tNorm || alIdNorm === tNorm;
                             })
                           : null;
                         return (
                           <option key={t} value={t}>
                             {t}
-                            {slotPlat ? ` (🔒 Trava Plataforma: ${slotPlat.platformName || 'Plataforma'})` : ''}
+                            {matchedAlloc
+                              ? ` (Já reservado pela Grade: ${matchedAlloc.studentCount} un. de ${formAgendar.equipmentType})`
+                              : ''}
                           </option>
                         );
                       })}
                     </select>
+                    {autoFilledTurmaInfo && formAgendar.turma === autoFilledTurmaInfo.turma && (
+                      <p className="text-[10px] text-emerald-700 mt-1 font-medium">
+                        Grade Horária detectada:{' '}
+                        <strong>{autoFilledTurmaInfo.turma}</strong>
+                        {autoFilledTurmaInfo.discipline
+                          ? ` (${autoFilledTurmaInfo.discipline})`
+                          : ''}
+                        {autoFilledTurmaInfo.isSaturdayLetivo && autoFilledTurmaInfo.equivalentWeekdayLabel
+                          ? ` • Sábado Letivo seguindo horário de ${autoFilledTurmaInfo.equivalentWeekdayLabel}`
+                          : ''}
+                        . Você pode alterar se necessário.
+                      </p>
+                    )}
                   </div>
 
-                  {/* Aviso de Trava de Uso em Aula com Plataforma (apenas para computadores) */}
-                  {activePlatformLock && (
-                    <div className="bg-rose-50 border-2 border-rose-300 rounded-xl p-3.5 text-xs text-rose-950 space-y-1">
-                      <div className="font-extrabold flex items-center gap-1.5 text-rose-800">
-                        <Lock className="w-4 h-4 text-rose-600 shrink-0" />
-                        <span>Trava de Uso Ativada — Aula com Plataforma (Computadores)</span>
+                  {/* Aviso de reserva automática existente para a MESMA turma e MESMO equipamento */}
+                  {activeDuplicateGradeAllocation && (
+                    <div className="bg-amber-50 border-2 border-amber-300 rounded-xl p-3.5 text-xs text-amber-950 space-y-1">
+                      <div className="font-extrabold flex items-center gap-1.5 text-amber-900">
+                        <Laptop className="w-4 h-4 text-amber-700 shrink-0" />
+                        <span>Turma já atendida automaticamente pela Grade Horária</span>
                       </div>
-                      <p className="leading-relaxed text-rose-900">
-                        A Grade Horária indica que nesta aula a turma{' '}
-                        <strong>{activePlatformLock.className || formAgendar.turma}</strong> utiliza a plataforma{' '}
-                        <strong>{activePlatformLock.platformName || 'Plataforma Digital'}</strong>
-                        {activePlatformLock.subject ? ` (${activePlatformLock.subject})` : ''} com{' '}
-                        <strong>{activePlatformLock.teacherName}</strong>.
+                      <p className="leading-relaxed text-amber-900">
+                        A turma <strong>{activeDuplicateGradeAllocation.className}</strong> já possui{' '}
+                        <strong>{activeDuplicateGradeAllocation.studentCount} unidade(s)</strong> de{' '}
+                        <strong>{formAgendar.equipmentType}</strong> contabilizada(s) automaticamente para{' '}
+                        <strong>{activeDuplicateGradeAllocation.discipline}</strong> nesta aula.
                       </p>
-                      <p className="text-[11px] font-bold text-rose-700">
-                        Não é possível agendar {formAgendar.equipmentType} neste horário para esta turma/aula. Para Tablets, o agendamento permanece liberado.
+                      <p className="text-[11px] font-bold text-amber-800">
+                        As {modalAvailableQty} unidade(s) restante(s) ficam livres para agendamento de outras turmas. Para agendar outro modelo para esta turma, altere o Tipo de Equipamento acima.
                       </p>
                     </div>
                   )}
@@ -2130,43 +3087,121 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                       <label className="text-xs font-bold text-slate-700 uppercase">
                         Quantidade ({formAgendar.equipmentType})
                       </label>
-                      <span className="text-[11px] font-bold text-sky-600">
-                        (Máx: {modalAvailableQty} disponíveis em uso)
+                      <span
+                        className={`text-[11px] font-bold ${
+                          isOverbookingRequested ? 'text-rose-600' : 'text-sky-600'
+                        }`}
+                      >
+                        (Saldo livre: {modalAvailableQty} un.)
                       </span>
                     </div>
                     <input
                       type="number"
                       min={1}
-                      max={Math.max(1, modalAvailableQty)}
-                      disabled={modalAvailableQty <= 0 || Boolean(activePlatformLock)}
+                      max={Math.max(1, modalInventoryStatsForSelectedType.total || 200)}
+                      disabled={Boolean(activeDuplicateGradeAllocation)}
                       value={formAgendar.quantity}
                       onChange={e =>
-                        setFormAgendar({ ...formAgendar, quantity: parseInt(e.target.value) || 1 })
+                        setFormAgendar({ ...formAgendar, quantity: parseInt(e.target.value, 10) || 1 })
                       }
                       required
-                      className="w-full p-2.5 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-sky-500 font-bold text-slate-800 disabled:bg-slate-100"
+                      className={`w-full p-2.5 text-xs border rounded-xl focus:ring-2 font-bold text-slate-800 disabled:bg-slate-100 ${
+                        isOverbookingRequested
+                          ? 'border-rose-400 bg-rose-50/50 focus:ring-rose-500 text-rose-900'
+                          : 'border-slate-300 focus:ring-sky-500'
+                      }`}
                     />
                   </div>
 
+                  {/* Alerta de Bloqueio Anti-Overbooking com quem já reservou nesta aula */}
+                  {isOverbookingRequested && !activeDuplicateGradeAllocation && (
+                    <div className="bg-rose-50 border-2 border-rose-300 rounded-xl p-3.5 text-xs text-rose-950 space-y-2">
+                      <div className="font-extrabold flex items-center gap-1.5 text-rose-800">
+                        <Ban className="w-4 h-4 text-rose-600 shrink-0" />
+                        <span>Bloqueio Anti-Overbooking — Saldo Insuficiente</span>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-rose-900">
+                        Quantidade solicitada (<strong>{formAgendar.quantity} un.</strong>) excede o saldo livre (
+                        <strong>{modalAvailableQty} un.</strong>) de{' '}
+                        <strong>{formAgendar.equipmentType}</strong> nesta aula
+                        {modalInventoryStatsForSelectedType.manutencaoIndisp > 0
+                          ? ` (${modalInventoryStatsForSelectedType.manutencaoIndisp} em reparo ou quebrado/avariado).`
+                          : '.'}
+                      </p>
+
+                      {modalSlotBookings.length > 0 && (
+                        <div className="bg-white/90 border border-rose-200 rounded-lg p-2.5 space-y-1">
+                          <p className="text-[10px] font-extrabold uppercase text-rose-700">
+                            Quem já reservou neste horário:
+                          </p>
+                          {modalSlotBookings.map((ag, idx) => (
+                            <div
+                              key={ag.id || idx}
+                              className="flex items-center justify-between gap-2 text-[11px] text-slate-800"
+                            >
+                              <span>
+                                <strong>{formatarPrimeiroEUltimoNome(ag.professor)}</strong> — Turma{' '}
+                                {ag.turma}
+                              </span>
+                              <span className="font-black text-rose-700 tabular-nums shrink-0">
+                                {ag.quantity ?? ag.tablets} un.
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {modalGradeUsageForSelectedType.allocations.length > 0 && (
+                        <div className="bg-white/90 border border-indigo-200 rounded-lg p-2 space-y-1">
+                          <p className="text-[10px] font-extrabold uppercase text-indigo-700">
+                            Alocado pela Grade Horária:
+                          </p>
+                          {modalGradeUsageForSelectedType.allocations.map(al => (
+                            <div
+                              key={al.slotKey}
+                              className="flex items-center justify-between gap-2 text-[11px] text-slate-800"
+                            >
+                              <span>
+                                <strong>{al.className}</strong> ({al.discipline})
+                              </span>
+                              <span className="font-black text-indigo-700 tabular-nums shrink-0">
+                                {al.studentCount} un.
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <button
                     type="submit"
-                    disabled={enviandoOperacao || modalAvailableQty <= 0 || Boolean(activePlatformLock)}
+                    disabled={
+                      enviandoOperacao ||
+                      isOverbookingRequested ||
+                      Boolean(activeDuplicateGradeAllocation)
+                    }
                     className="w-full bg-sky-600 hover:bg-sky-700 text-white font-bold py-3 rounded-xl transition-all shadow-md text-xs cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed mt-3"
                   >
-                    {activePlatformLock ? (
+                    {activeDuplicateGradeAllocation ? (
                       <>
-                        <Lock className="w-4 h-4" />
-                        <span>Bloqueado (Aula com Plataforma)</span>
+                        <Laptop className="w-4 h-4" />
+                        <span>Já reservado pela Grade Horária</span>
+                      </>
+                    ) : isOverbookingRequested ? (
+                      <>
+                        <Ban className="w-4 h-4" />
+                        <span>
+                          {modalAvailableQty <= 0
+                            ? 'Bloqueado — Sem Unidades Livres'
+                            : `Bloqueado — Máximo ${modalAvailableQty} un. livre(s)`}
+                        </span>
                       </>
                     ) : (
                       <>
                         <ShieldCheck className="w-4 h-4" />
                         <span>
-                          {enviandoOperacao
-                            ? 'Gravando Reserva...'
-                            : modalAvailableQty <= 0
-                            ? 'Sem Unidades Disponíveis'
-                            : 'Confirmar Agendamento'}
+                          {enviandoOperacao ? 'Gravando Reserva...' : 'Confirmar Agendamento'}
                         </span>
                       </>
                     )}
@@ -2178,11 +3213,11 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
               {operacao === 'cancelar' && (
                 <form onSubmit={handleCancelar} className="space-y-3.5 pt-2 border-t border-slate-200">
                   {(() => {
-                    const agendadosAqui = baseDeDados.agendamentos.filter(
-                      a =>
-                        normalizarDataStr(a.data) === modalContext.dataIso &&
-                        String(a.aula).trim() === modalContext.aula
-                    );
+                    const agendadosAqui = baseDeDados.agendamentos.filter(a => {
+                      if (normalizarDataStr(a.data) !== modalContext.dataIso) return false;
+                      const storedAula = String(a.aula || '').trim();
+                      return storedAula === modalContext.aula || isSamePeriodLabel(storedAula, modalContext.aula);
+                    });
 
                     if (agendadosAqui.length === 0) {
                       return (
@@ -2256,6 +3291,146 @@ export const TabletsManager: React.FC<TabletsManagerProps> = ({ currentUser, cla
                 </form>
               )}
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL RÁPIDO: REPORTAR AVARIA (DURANTE O USO DIÁRIO / DEVOLUÇÃO)          */}
+      {/* ========================================================================= */}
+      {avariaModalBooking && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden border border-rose-200 animate-in zoom-in-95">
+            <div className="bg-rose-600 text-white px-5 py-4 flex justify-between items-center">
+              <h2 className="font-black text-sm flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4" />
+                <span>Reportar Avaria de Equipamento</span>
+              </h2>
+              <button
+                type="button"
+                onClick={() => setAvariaModalBooking(null)}
+                className="font-bold text-lg hover:text-rose-200 cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmarDevolucaoComAvaria} className="p-5 space-y-4">
+              <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs space-y-0.5">
+                <div className="font-black text-slate-900">
+                  {avariaModalBooking.equipmentType || 'Tablet'} (
+                  {avariaModalBooking.quantity ?? avariaModalBooking.tablets} un.) — Turma{' '}
+                  {avariaModalBooking.turma}
+                </div>
+                <div className="text-[11px] text-slate-600">
+                  Docente: <strong>{formatarPrimeiroEUltimoNome(avariaModalBooking.professor)}</strong> •{' '}
+                  {avariaModalBooking.aula}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">
+                  Atalhos Rápidos de Avaria
+                </label>
+                <div className="flex flex-wrap gap-1.5">
+                  {INCIDENT_QUICK_CHIPS.map(chip => (
+                    <button
+                      key={chip}
+                      type="button"
+                      onClick={() =>
+                        setAvariaDescricao(prev =>
+                          prev.trim() ? `${prev.trim()}; ${chip}` : chip
+                        )
+                      }
+                      className="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200 text-[11px] font-semibold transition-colors cursor-pointer"
+                    >
+                      + {chip}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                  Descrição da avaria *
+                </label>
+                <textarea
+                  required
+                  rows={3}
+                  value={avariaDescricao}
+                  onChange={e => setAvariaDescricao(e.target.value)}
+                  placeholder="Ex: Tablet 04 com tela trincada ou carregador faltando..."
+                  className="w-full p-2.5 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-rose-500 text-slate-800"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
+                  Unidades avariadas (alterar para Quebrado/Avariado)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={Math.max(1, avariaModalBooking.quantity ?? avariaModalBooking.tablets ?? 1)}
+                  value={avariaQuantidade}
+                  onChange={e =>
+                    setAvariaQuantidade(
+                      Math.max(
+                        0,
+                        Math.min(
+                          Math.max(1, avariaModalBooking.quantity ?? avariaModalBooking.tablets ?? 1),
+                          parseInt(e.target.value, 10) || 0
+                        )
+                      )
+                    )
+                  }
+                  className="w-full p-2.5 text-xs border border-rose-300 rounded-xl focus:ring-2 focus:ring-rose-500 font-bold text-rose-900 bg-rose-50/40"
+                />
+                {(() => {
+                  const eqType = avariaModalBooking.equipmentType || 'Tablet';
+                  const currentFree = getActiveCapacityForType(eqType);
+                  const deducted = Math.min(currentFree, Math.max(0, avariaQuantidade));
+                  return (
+                    <p className="text-[11px] text-slate-600 mt-1.5 leading-relaxed">
+                      {deducted > 0 ? (
+                        <>
+                          Atualização no inventário central:{' '}
+                          <strong className="text-rose-700">
+                            {deducted} unidade(s) de {eqType}
+                          </strong>{' '}
+                          passarão para <strong>Quebrado/Avariado</strong> (Em uso:{' '}
+                          <strong>{currentFree}</strong> →{' '}
+                          <strong className="text-rose-700">{currentFree - deducted}</strong>) com alerta à{' '}
+                          <strong>Gestão</strong>.
+                        </>
+                      ) : (
+                        <>
+                          Sem alteração no saldo (apenas registro e notificação à <strong>Gestão</strong>).
+                        </>
+                      )}
+                    </p>
+                  );
+                })()}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setAvariaModalBooking(null)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={avariaSalvando}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 shadow-sm cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <span>{avariaSalvando ? 'Registrando...' : 'Reportar Avaria'}</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

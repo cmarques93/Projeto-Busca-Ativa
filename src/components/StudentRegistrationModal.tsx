@@ -15,18 +15,27 @@ import {
   UserCheck,
   GraduationCap,
   Hash,
-  Smartphone
+  Smartphone,
+  Lock
 } from 'lucide-react';
-import { SchoolClass, Student, UserAccount } from '../types';
+import { SchoolClass, Student, UserAccount, UserSession, canEditStudentTutor } from '../types';
 import { InfoTooltip } from './InfoTooltip';
 import { storageService } from '../data/storageService';
 import { firestoreService } from '../lib/firestoreService';
+import { registrarAuditoria } from '../lib/auditService';
 import { getStudentPhones, parsePhoneNumbers } from '../utils/phoneUtils';
+import { DUA_ADAPTATION_PRESETS } from '../utils/studentRiskUtils';
+import {
+  ArchivedYearReadOnlyBanner,
+  GlobalAcademicYearSelector,
+  useAcademicYear,
+} from '../contexts/AcademicYearContext';
 
 interface StudentRegistrationModalProps {
   isOpen: boolean;
   onClose: () => void;
   classes: SchoolClass[];
+  currentUser?: UserSession | null;
   onStudentRegistered: () => Promise<void>;
   onOpenStudentDetail?: (id: string) => void;
 }
@@ -35,9 +44,16 @@ export const StudentRegistrationModal: React.FC<StudentRegistrationModalProps> =
   isOpen,
   onClose,
   classes,
+  currentUser,
   onStudentRegistered,
   onOpenStudentDetail,
 }) => {
+  const canEditTutor = canEditStudentTutor(currentUser?.role);
+  const canDeleteClass =
+    currentUser?.role === 'admin' ||
+    currentUser?.role === 'admin_escola' ||
+    currentUser?.role === 'super_admin' ||
+    currentUser?.role === 'gestao_paac';
   const [tab, setTab] = useState<'individual' | 'batch' | 'class'>('individual');
 
   // Form states - Individual: Only Nome, Turma, RA, Telefone, Tutor
@@ -46,29 +62,33 @@ export const StudentRegistrationModal: React.FC<StudentRegistrationModalProps> =
   const [classId, setClassId] = useState(classes[0]?.id || '9A');
   const [tutor, setTutor] = useState('');
   const [guardianPhone, setGuardianPhone] = useState('');
+  const [duaEnabled, setDuaEnabled] = useState(false);
+  const [duaTags, setDuaTags] = useState<string[]>([]);
+  const [duaNeeds, setDuaNeeds] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  const { activeYear, isArchived } = useAcademicYear();
   // Usuários cadastrados da unidade escolar para seleção de tutoria
   const [registeredUsers, setRegisteredUsers] = useState<UserAccount[]>(() => {
-    return storageService.getUsers(storageService.getActiveSchoolId());
+    return storageService.getUsers(storageService.getActiveSchoolId(), activeYear);
   });
   const [customTutorMode, setCustomTutorMode] = useState(false);
 
   useEffect(() => {
     const sId = storageService.getActiveSchoolId();
-    const local = storageService.getUsers(sId);
+    const local = storageService.getUsers(sId, activeYear);
     if (local && local.length > 0) {
       setRegisteredUsers(local);
     }
     firestoreService.getUsers(sId).then(cloudUsers => {
       if (cloudUsers && cloudUsers.length > 0) {
         storageService.setUsers(cloudUsers);
-        setRegisteredUsers(storageService.getUsers(sId));
+        setRegisteredUsers(storageService.getUsers(sId, activeYear));
       }
     }).catch(() => {});
-  }, []);
+  }, [activeYear]);
 
   const { professoresList, gestaoList } = useMemo(() => {
     const active = registeredUsers.filter(u => u.active !== false && !u.isUniversal && u.role !== 'super_admin');
@@ -108,6 +128,11 @@ export const StudentRegistrationModal: React.FC<StudentRegistrationModalProps> =
     setErrorMessage(null);
     setSuccessMessage(null);
 
+    if (isArchived) {
+      setErrorMessage(`Ano Letivo ${activeYear} arquivado (somente consulta). Altere para um ano ativo para cadastrar.`);
+      return;
+    }
+
     const cleanName = name.trim();
     if (!cleanName) {
       setErrorMessage('O nome completo do estudante é obrigatório.');
@@ -126,23 +151,35 @@ export const StudentRegistrationModal: React.FC<StudentRegistrationModalProps> =
       ra: ra.trim() || undefined,
       classId,
       className: selectedClassObj ? selectedClassObj.name : classId,
-      tutor: tutor.trim() || undefined,
+      tutor: canEditTutor ? tutor.trim() || undefined : undefined,
       guardianPhone: guardianPhone.trim() || '(11) 90000-0000',
       guardianName: 'Responsável',
       guardianRelationship: 'Responsável',
       address: 'Conforme matrícula escolar',
       neighborhood: 'Bairro escolar',
       vulnerabilityFactors: [],
+      duaEnabled,
+      duaTags: duaEnabled ? duaTags : [],
+      duaNeeds: duaEnabled ? duaNeeds.trim() : '',
       notes: 'Cadastrado no sistema escolar.',
     };
 
-    storageService.createStudent(newStudentData);
+    const createdStudent = storageService.createStudent(newStudentData);
+    void registrarAuditoria(
+      'CADASTROU_ESTUDANTE',
+      'turmas_estudantes',
+      createdStudent.id,
+      `Cadastrou o(a) estudante ${cleanName} (RA: ${createdStudent.ra}, turma: ${createdStudent.className}).`
+    );
     await onStudentRegistered();
     setSuccessMessage(`Estudante "${cleanName}" cadastrado(a) com sucesso no banco de dados!`);
     setName('');
     setRa('');
     setTutor('');
     setGuardianPhone('');
+    setDuaEnabled(false);
+    setDuaTags([]);
+    setDuaNeeds('');
     setIsSubmitting(false);
   };
 
@@ -211,7 +248,7 @@ export const StudentRegistrationModal: React.FC<StudentRegistrationModalProps> =
             guardianPhone: studentPhone || '(11) 90000-0000',
             guardianName: 'Responsável',
             classId: studentClass,
-            tutor: studentTutor || '',
+            tutor: canEditTutor ? studentTutor || '' : '',
           });
         }
       }
@@ -230,6 +267,10 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
   };
 
   const handleBatchSubmit = async () => {
+    if (isArchived) {
+      setErrorMessage(`Ano Letivo ${activeYear} arquivado (somente consulta).`);
+      return;
+    }
     if (parsedPreview.length === 0) return;
     setIsSubmitting(true);
     setErrorMessage(null);
@@ -238,6 +279,7 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
     const selectedClassObj = classes.find(c => c.id === batchTargetClass);
     const payload = parsedPreview.map(p => ({
       ...p,
+      tutor: canEditTutor ? p.tutor : undefined,
       classId: p.classId || batchTargetClass,
       className: (classes.find(c => c.id === (p.classId || batchTargetClass)) || selectedClassObj)?.name || batchTargetClass,
       guardianName: 'Responsável',
@@ -253,6 +295,12 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
     }));
 
     const insertedCount = storageService.batchCreateStudents(payload);
+    void registrarAuditoria(
+      'IMPORTOU_ESTUDANTES_CSV',
+      'turmas_estudantes',
+      batchTargetClass,
+      `Importou ${insertedCount} estudante(s) em lote via CSV (turma padrão: ${selectedClassObj?.name || batchTargetClass}).`
+    );
     await onStudentRegistered();
     setSuccessMessage(`${insertedCount} estudantes importados com sucesso!`);
     setCsvText('');
@@ -264,6 +312,11 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
     e.preventDefault();
     setErrorMessage(null);
     setSuccessMessage(null);
+
+    if (isArchived) {
+      setErrorMessage(`Ano Letivo ${activeYear} arquivado (somente consulta).`);
+      return;
+    }
 
     const cleanId = newClassId.trim().toUpperCase();
     const cleanName = newClassName.trim();
@@ -286,6 +339,12 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
     };
 
     storageService.createClass(classData);
+    void registrarAuditoria(
+      'CRIOU_TURMA',
+      'turmas_estudantes',
+      classData.id,
+      `Cadastrou a turma ${classData.name} (${classData.id} — ${classData.grade}, turno ${classData.shift}).`
+    );
     setClassList(prev => [...prev.filter(c => c.id.toLowerCase() !== cleanId.toLowerCase()), classData]);
     await onStudentRegistered();
     setSuccessMessage(`Turma "${cleanName}" (${cleanId}) salva com sucesso no banco de dados!`);
@@ -296,18 +355,25 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
 
   // Open in-app deletion confirmation modal
   const handleDeleteClass = (clsId: string, clsName: string) => {
+    if (!canDeleteClass || isArchived) return;
     setClassToDelete({ id: clsId, name: clsName });
   };
 
   // Confirm delete class (immune to iframe restrictions)
   const confirmDeleteClass = async () => {
-    if (!classToDelete) return;
+    if (!classToDelete || !canDeleteClass || isArchived) return;
     const { id: clsId, name: clsName } = classToDelete;
     setIsDeletingClass(true);
     setErrorMessage(null);
     setSuccessMessage(null);
 
     storageService.deleteClass(clsId);
+    void registrarAuditoria(
+      'EXCLUIU_TURMA',
+      'turmas_estudantes',
+      clsId,
+      `Excluiu a turma ${clsName} (${clsId}).`
+    );
     setClassList(prev => prev.filter(c => c.id.toLowerCase() !== clsId.toLowerCase()));
 
     // Adjust selected class if it was the deleted one
@@ -329,7 +395,7 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
       <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[92vh] overflow-hidden flex flex-col shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
         {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between bg-indigo-50/50">
+        <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-indigo-50/50">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs">
               <UserPlus className="w-5 h-5" />
@@ -347,13 +413,22 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
             </div>
           </div>
 
-          <button
-            onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200 transition-colors cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-2">
+            <GlobalAcademicYearSelector compact label="Ano" />
+            <button
+              onClick={onClose}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200 transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
+
+        {isArchived && (
+          <div className="px-6 pt-3">
+            <ArchivedYearReadOnlyBanner compact />
+          </div>
+        )}
 
         {/* Tab selection */}
         <div className="px-6 pt-3 border-b border-slate-200 flex gap-2 bg-white">
@@ -480,22 +555,32 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
                       <UserCheck className="w-3.5 h-3.5 text-indigo-600" />
                       <span>Professor(a) Tutor(a):</span>
                     </label>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setCustomTutorMode(!customTutorMode)}
-                        className="text-[11px] text-indigo-600 hover:text-indigo-800 underline font-medium cursor-pointer"
-                      >
-                        {customTutorMode ? 'Selecionar de usuários' : 'Ou digitar outro nome'}
-                      </button>
-                      <InfoTooltip
-                        title="Tutoria Pedagógica"
-                        content="Selecione o(a) professor(a) tutor(a) responsável pelo acompanhamento pedagógico entre os usuários cadastrados na escola."
-                      />
-                    </div>
+                    {canEditTutor && (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setCustomTutorMode(!customTutorMode)}
+                          className="text-[11px] text-indigo-600 hover:text-indigo-800 underline font-medium cursor-pointer"
+                        >
+                          {customTutorMode ? 'Selecionar de usuários' : 'Ou digitar outro nome'}
+                        </button>
+                        <InfoTooltip
+                          title="Tutoria Pedagógica"
+                          content="Selecione o(a) professor(a) tutor(a) responsável pelo acompanhamento pedagógico entre os usuários cadastrados na escola."
+                        />
+                      </div>
+                    )}
                   </div>
 
-                  {!customTutorMode ? (
+                  {!canEditTutor ? (
+                    <div className="w-full bg-slate-100 border border-slate-200 rounded-lg p-2.5 text-xs text-slate-600 flex items-center justify-between gap-2">
+                      <span>{tutor || 'Sem tutor vinculado'}</span>
+                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-500">
+                        <Lock className="w-3 h-3" />
+                        Vínculo manual restrito ao Admin Geral
+                      </span>
+                    </div>
+                  ) : !customTutorMode ? (
                     <select
                       value={tutor}
                       onChange={e => setTutor(e.target.value)}
@@ -603,6 +688,62 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
                   <p className="text-[11px] text-slate-500 mt-1">
                     💡 <strong>Múltiplos números:</strong> Separe com barra <code className="bg-slate-100 text-indigo-700 px-1 py-0.5 rounded font-mono font-bold">/</code> (ex: <span className="font-mono text-slate-700">19 99999-0000 / +55 19 90000-9999</span>). O sistema gerenciará ambos os contatos.
                   </p>
+                </div>
+
+                {/* Inclusão / Educação Especial (DUA) — Opcional, sem laudo */}
+                <div className="sm:col-span-2 p-3.5 rounded-xl bg-violet-50/50 border border-violet-200/80 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={duaEnabled}
+                        onChange={e => setDuaEnabled(e.target.checked)}
+                        className="rounded border-violet-300 text-violet-600 focus:ring-violet-500"
+                      />
+                      <span className="font-bold text-violet-950 text-xs">
+                        Necessidades Específicas / Adaptação Curricular (DUA)
+                      </span>
+                    </label>
+                    <span className="text-[10px] font-semibold text-violet-700 bg-white px-2 py-0.5 rounded-full border border-violet-200">
+                      Opcional • Sem laudo
+                    </span>
+                  </div>
+
+                  {duaEnabled && (
+                    <div className="space-y-2 pt-1">
+                      <div className="flex flex-wrap gap-1.5">
+                        {DUA_ADAPTATION_PRESETS.map(tag => {
+                          const active = duaTags.includes(tag);
+                          return (
+                            <button
+                              key={tag}
+                              type="button"
+                              onClick={() =>
+                                setDuaTags(prev =>
+                                  prev.includes(tag) ? prev.filter(t => t !== tag) : [...prev, tag]
+                                )
+                              }
+                              className={`text-[11px] px-2 py-0.5 rounded-md border font-semibold transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-violet-600 text-white border-violet-600'
+                                  : 'bg-white text-violet-900 border-violet-200 hover:bg-violet-100/70'
+                              }`}
+                            >
+                              {active ? '✓ ' : '+ '}
+                              {tag}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <textarea
+                        rows={2}
+                        value={duaNeeds}
+                        onChange={e => setDuaNeeds(e.target.value)}
+                        placeholder="Orientações pedagógicas práticas (ex: adaptações de avaliação, apoio de PAEE/cuidador, recursos visuais, tempo estendido)..."
+                        className="w-full bg-white border border-violet-200 rounded-lg p-2 text-xs text-slate-800 focus:ring-2 focus:ring-violet-500 focus:outline-hidden"
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -895,16 +1036,18 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteClass(cls.id, cls.name)}
-                        disabled={isSubmitting || isDeletingClass}
-                        className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 flex items-center gap-1.5 text-xs font-semibold cursor-pointer transition-colors"
-                        title={`Excluir turma ${cls.name}`}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">Excluir Turma</span>
-                      </button>
+                      {canDeleteClass && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteClass(cls.id, cls.name)}
+                          disabled={isSubmitting || isDeletingClass}
+                          className="p-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 flex items-center gap-1.5 text-xs font-semibold cursor-pointer transition-colors"
+                          title={`Excluir turma ${cls.name}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Excluir Turma</span>
+                        </button>
+                      )}
                     </div>
                   ))}
                 </div>

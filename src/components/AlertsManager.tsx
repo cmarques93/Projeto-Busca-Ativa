@@ -25,7 +25,10 @@ import {
   UserX,
   AlertTriangle,
   RefreshCw,
-  Trash2
+  Trash2,
+  PhoneOff,
+  SlidersHorizontal,
+  ChevronDown
 } from 'lucide-react';
 import {
   ParentAlert,
@@ -41,8 +44,11 @@ import {
 import { BulkWhatsAppModal } from './BulkWhatsAppModal';
 import { storageService } from '../data/storageService';
 import { firestoreService, isSameDay, deduplicateAttendanceRecords } from '../lib/firestoreService';
+import { registrarAuditoria } from '../lib/auditService';
 import { findActiveAbsenceForDate } from '../utils/atestadoUtils';
 import { getLocalTodayStr } from '../utils/reportCalculator';
+import { ModuleSubTabs } from './ModuleLayout';
+import { useAcademicYear } from '../contexts/AcademicYearContext';
 
 interface DailyAbsenteeItem {
   studentId: string;
@@ -56,6 +62,7 @@ interface DailyAbsenteeItem {
   guardianName: string;
   guardianPhone: string;
   guardianRelationship?: string;
+  phoneOutdated?: boolean;
   consecutiveAbsences: number;
   attendanceRate: number;
   existingAlert?: ParentAlert;
@@ -77,6 +84,9 @@ interface AlertsManagerProps {
     triggerLabel?: string;
   }) => Promise<void>;
   onRefresh?: () => Promise<void>;
+  rondaFilterStudentIds?: string[] | null;
+  rondaFilterDate?: string | null;
+  onClearRondaFilter?: () => void;
 }
 
 export const AlertsManager: React.FC<AlertsManagerProps> = ({
@@ -89,10 +99,16 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
   currentUser,
   onSendAlertDirect,
   onRefresh,
+  rondaFilterStudentIds,
+  rondaFilterDate,
+  onClearRondaFilter,
 }) => {
+  const { activeYear, isArchived } = useAcademicYear();
   const todayStr = getLocalTodayStr();
 
   // Sub-tabs: "Ausências do Dia para WhatsApp" vs "Histórico de Alertas"
+  const [showDailyFilters, setShowDailyFilters] = useState(false);
+  const [showHistoryFilters, setShowHistoryFilters] = useState(false);
   const [activeSubTab, setActiveSubTab] = useState<'daily_absences' | 'all_alerts'>('daily_absences');
 
   // Daily absences state
@@ -163,20 +179,26 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
     }
   };
 
-  // Load daily attendance records and gate records for the chosen date (Firestore + storageService multi-tenant)
-  const loadDailyAbsences = async (date: string) => {
-    setIsLoadingDaily(true);
+  // Load daily attendance records and gate records for the chosen date (instant local render + cached Firestore sync)
+  const loadDailyAbsences = async (date: string, forceRefresh = false) => {
     const sId = storageService.getActiveSchoolId();
 
-    const localAtt = storageService.getAttendanceRecords(undefined, date, sId);
-    const localGate = storageService.getGateRecords(date, undefined, sId);
+    const localAtt = storageService.getAttendanceRecords(undefined, date, sId, activeYear);
+    const localGate = storageService.getGateRecords(date, undefined, sId, activeYear);
     let fetchedAttendance: AttendanceRecord[] = localAtt;
     let fetchedGate: GateRecord[] = localGate;
 
+    // Atualiza a UI imediatamente com os dados locais (0ms) antes da consulta à nuvem
+    setDailyRecords(localAtt);
+    setDailyGateRecords(localGate);
+    if (forceRefresh || localAtt.length === 0) {
+      setIsLoadingDaily(true);
+    }
+
     try {
       const [allCloudAtt, cloudGate] = await Promise.all([
-        firestoreService.getAttendanceRecords(undefined, sId, true).catch(() => null),
-        firestoreService.getGateRecords(date, sId).catch(() => []),
+        firestoreService.getAttendanceRecords(undefined, sId, forceRefresh, activeYear).catch(() => null),
+        firestoreService.getGateRecords(date, sId, activeYear).catch(() => []),
       ]);
 
       if (Array.isArray(allCloudAtt) && (allCloudAtt.length > 0 || !firestoreService.isQuotaCurrentlyExceeded())) {
@@ -203,26 +225,41 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
   };
 
   useEffect(() => {
-    loadDailyAbsences(selectedDate);
-  }, [selectedDate]);
+    if (rondaFilterStudentIds && rondaFilterStudentIds.length > 0) {
+      setActiveSubTab('daily_absences');
+      if (rondaFilterDate) {
+        setSelectedDate(rondaFilterDate);
+      }
+      setSelectedClassFilter('todas');
+      setSelectedTypeFilter('falta_injustificada');
+      setDailySearch('');
+    }
+  }, [rondaFilterStudentIds, rondaFilterDate]);
 
-  // Atualiza ausências do dia em tempo real quando a secretaria lançar frequência
+  useEffect(() => {
+    loadDailyAbsences(selectedDate);
+  }, [selectedDate, activeYear]);
+
+  // Atualiza ausências do dia e portaria em tempo real quando a AOE/Portaria lançar registros
   useEffect(() => {
     const handleLiveSync = () => {
       const sId = storageService.getActiveSchoolId();
       setDailyRecords(
-        deduplicateAttendanceRecords(storageService.getAttendanceRecords(undefined, selectedDate, sId))
+        deduplicateAttendanceRecords(
+          storageService.getAttendanceRecords(undefined, selectedDate, sId, activeYear)
+        )
       );
+      setDailyGateRecords(storageService.getGateRecords(selectedDate, undefined, sId, activeYear));
     };
     window.addEventListener('sigaescola-data-synced', handleLiveSync);
     return () => window.removeEventListener('sigaescola-data-synced', handleLiveSync);
-  }, [selectedDate]);
+  }, [selectedDate, activeYear]);
 
   // Combine attendance records and gate entries to build list of absent students
   const dailyAbsentees: DailyAbsenteeItem[] = useMemo(() => {
     const list: DailyAbsenteeItem[] = [];
-    const allStudents = students.length > 0 ? students : storageService.getStudents();
-    const allAttendanceRecords = storageService.getAttendanceRecords();
+    const allStudents = students.length > 0 ? students : storageService.getStudents(undefined, undefined, activeYear);
+    const allAttendanceRecords = storageService.getAttendanceRecords(undefined, undefined, undefined, activeYear);
 
     // 1. Process attendance records where status is not "presente"
     const effectiveRecordMap = new Map<string, AttendanceRecord>();
@@ -276,7 +313,8 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
           detail = rec.medicalCertificate || rec.justification || 'Atestado médico de 1 dia';
         }
       } else if (rec.status === 'atraso') {
-        absenceLabel = 'Atraso em Sala';
+        absenceLabel = 'Atraso (Entradas & Saídas • Fora da fila de falta)';
+        detail = rec.justification || 'Entrada tardia regularizada em Entradas & Saídas';
       }
 
       // Check if an alert was already triggered for this student on this date
@@ -320,6 +358,7 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
         guardianName,
         guardianPhone,
         guardianRelationship: student?.guardianRelationship || 'Responsável',
+        phoneOutdated: Boolean(student?.phoneOutdated),
         consecutiveAbsences: consAbs,
         attendanceRate: calculatedRate,
         existingAlert,
@@ -344,7 +383,7 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
             classId: gate.classId,
             ra: student?.ra,
             absenceType: 'atraso_portaria',
-            absenceLabel: 'Atraso na Portaria',
+            absenceLabel: 'Atraso (Entradas & Saídas)',
             detail: `Entrada às ${gate.time} • Motivo: ${gate.reason}`,
             guardianName: student?.guardianName || gate.guardianOrAuthorizedPerson || 'Responsável',
             guardianPhone: student?.guardianPhone || gate.guardianPhone || '(11) 99999-9999',
@@ -359,11 +398,17 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
     return list;
   }, [dailyRecords, dailyGateRecords, students, alerts, selectedDate]);
 
-  // Filtered daily absentees according to class, type, and search query
+  // Filtered daily absentees according to Ronda AOE filter, class, type, and search query
+  const hasActiveRondaFilter = Boolean(rondaFilterStudentIds && rondaFilterStudentIds.length > 0);
   const filteredDailyAbsentees = useMemo(() => {
+    const rondaSet = hasActiveRondaFilter ? new Set(rondaFilterStudentIds!) : null;
     return dailyAbsentees.filter(item => {
+      if (rondaSet && !rondaSet.has(item.studentId)) return false;
       const matchesClass = selectedClassFilter === 'todas' || item.classId === selectedClassFilter;
-      const matchesType = selectedTypeFilter === 'todas' || item.absenceType === selectedTypeFilter;
+      const matchesType =
+        selectedTypeFilter === 'todas' ||
+        item.absenceType === selectedTypeFilter ||
+        (selectedTypeFilter === 'atraso_portaria' && (item.absenceType as string) === 'atraso');
       const matchesSearch =
         dailySearch.trim() === '' ||
         item.studentName.toLowerCase().includes(dailySearch.toLowerCase()) ||
@@ -373,7 +418,7 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
 
       return matchesClass && matchesType && matchesSearch;
     });
-  }, [dailyAbsentees, selectedClassFilter, selectedTypeFilter, dailySearch]);
+  }, [dailyAbsentees, selectedClassFilter, selectedTypeFilter, dailySearch, hasActiveRondaFilter, rondaFilterStudentIds]);
 
   // Counts for the daily dashboard metrics
   const totalDailyAbsences = dailyAbsentees.length;
@@ -407,8 +452,19 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
     const cleanPhone = rawPhone.startsWith('55') ? rawPhone : `55${rawPhone}`;
     const url = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(message)}`;
 
-    // Open WhatsApp Web or mobile app in a new tab
-    window.open(url, '_blank');
+    // Abre conversa WhatsApp em nova guia via link seguro (compatível com iframe)
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    anchor.click();
+
+    void registrarAuditoria(
+      'DISPAROU_WHATSAPP_INDIVIDUAL',
+      'busca_ativa',
+      item.studentId,
+      `Comunicado WhatsApp enviado para responsável de ${item.studentName} (${item.className}).`
+    );
 
     // Persist alert in database
     if (onSendAlertDirect) {
@@ -512,9 +568,14 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
     const unjustifiedCount = (dailyRecords || []).filter(r => r.status === 'falta_injustificada').length;
     const justifiedCount = (dailyRecords || []).filter(r => r.status === 'falta_justificada').length;
     const medicalCount = (dailyRecords || []).filter(r => r.status === 'atestado_medico').length;
-    const lateCount =
-      (dailyRecords || []).filter(r => r.status === 'atraso').length +
-      (dailyGateRecords || []).length;
+    const lateStudentIds = new Set<string>();
+    (dailyRecords || [])
+      .filter(r => r.status === 'atraso')
+      .forEach(r => lateStudentIds.add(r.studentId));
+    (dailyGateRecords || [])
+      .filter(g => g.type === 'entrada_tardia')
+      .forEach(g => lateStudentIds.add(g.studentId));
+    const lateCount = lateStudentIds.size;
 
     return {
       presentes: presentCount,
@@ -541,99 +602,89 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Top Banner with Sub-Tab Navigation */}
-      <div className="bg-white rounded-xl border border-slate-200 p-4 sm:p-6 shadow-xs">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div>
-            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-700 uppercase tracking-wider">
-              <span>Painel de Gestão & Notificações de Ausências</span>
-              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
-            </div>
-            <h2 className="text-xl font-bold text-slate-900 mt-1">
-              Painel de Ausências do Dia & Disparo WhatsApp aos Pais
-            </h2>
-            <p className="text-sm text-slate-500 mt-0.5">
-              Visualização unificada de faltas injustificadas, justificadas, atestados e atrasos para contato direto com as famílias.
-            </p>
-          </div>
+      {/* Submenus Nível 2 padronizados + Ações */}
+      <ModuleSubTabs
+        tabs={[
+          {
+            id: 'daily_absences',
+            label: 'Ausências do Dia',
+            icon: <Calendar className="w-3.5 h-3.5" />,
+            badge: totalDailyAbsences > 0 ? totalDailyAbsences : undefined,
+            badgeTone: totalDailyAbsences > 0 ? 'danger' : 'neutral',
+          },
+          {
+            id: 'all_alerts',
+            label: 'Histórico',
+            icon: <BellRing className="w-3.5 h-3.5" />,
+            badge: totalAlerts,
+          },
+        ]}
+        activeTabId={activeSubTab}
+        onSelectTab={id => setActiveSubTab(id as 'daily_absences' | 'all_alerts')}
+        helpTitle="Ausências & Comunicados"
+        helpContent="Visualize faltas injustificadas, justificadas, atestados e atrasos do dia para envio direto de comunicados aos responsáveis e consulte todo o histórico de respostas."
+        rightContent={
+          !isArchived ? (
+            <>
+              {activeSubTab === 'daily_absences' && filteredDailyAbsentees.some(i => i.absenceType === 'falta_injustificada') && (
+                <button
+                  type="button"
+                  onClick={handleOpenBulkForDaily}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-xs flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer whitespace-nowrap"
+                  title="Abrir Fila Guiada de WhatsApp 1-a-1 (anti-bloqueio) com modelos e variáveis automáticas"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                  <span>
+                    Fila WhatsApp ({filteredDailyAbsentees.filter(i => i.absenceType === 'falta_injustificada').length})
+                  </span>
+                </button>
+              )}
 
-          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-            {activeSubTab === 'daily_absences' && filteredDailyAbsentees.some(i => i.absenceType === 'falta_injustificada') && (
               <button
                 type="button"
-                onClick={handleOpenBulkForDaily}
-                className="px-4 py-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs sm:text-sm flex items-center gap-2 shadow-xs transition-all cursor-pointer"
-                title="Disparar mensagens em lote no WhatsApp para estudantes com ausência injustificada"
+                onClick={onOpenNewAlertModal}
+                className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer whitespace-nowrap"
               >
-                <Smartphone className="w-4 h-4" />
-                <span>
-                  Disparo em Lote WhatsApp ({filteredDailyAbsentees.filter(i => i.absenceType === 'falta_injustificada').length} injustificadas)
-                </span>
+                <Send className="w-3.5 h-3.5" />
+                <span>Novo comunicado</span>
               </button>
-            )}
-
-            <button
-              type="button"
-              onClick={onOpenNewAlertModal}
-              className="px-4 py-2.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs sm:text-sm flex items-center gap-2 shadow-xs transition-all cursor-pointer"
-            >
-              <Send className="w-4 h-4" />
-              <span>Emitir Alerta Manual</span>
-            </button>
-          </div>
-        </div>
-
-        {/* View Switcher: Daily Absences vs All History */}
-        <div className="flex items-center gap-2 mt-6 pt-4 border-t border-slate-100">
-          <button
-            type="button"
-            onClick={() => setActiveSubTab('daily_absences')}
-            className={`px-4 py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center gap-2 transition-all cursor-pointer ${
-              activeSubTab === 'daily_absences'
-                ? 'bg-emerald-600 text-white shadow-xs'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            <Calendar className="w-4 h-4" />
-            <span>Ausências Registradas na Data</span>
-            {totalDailyAbsences > 0 && (
-              <span
-                className={`text-[11px] font-extrabold px-2 py-0.2 rounded-full ${
-                  activeSubTab === 'daily_absences' ? 'bg-emerald-800 text-white' : 'bg-rose-100 text-rose-800'
-                }`}
-              >
-                {totalDailyAbsences}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveSubTab('all_alerts')}
-            className={`px-4 py-2 rounded-lg text-xs sm:text-sm font-bold flex items-center gap-2 transition-all cursor-pointer ${
-              activeSubTab === 'all_alerts'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-            }`}
-          >
-            <BellRing className="w-4 h-4" />
-            <span>Histórico de Alertas & Respostas</span>
-            <span
-              className={`text-[11px] font-extrabold px-2 py-0.2 rounded-full ${
-                activeSubTab === 'all_alerts' ? 'bg-indigo-800 text-white' : 'bg-slate-200 text-slate-700'
-              }`}
-            >
-              {totalAlerts}
-            </span>
-          </button>
-        </div>
-      </div>
+            </>
+          ) : undefined
+        }
+      />
 
       {/* ============================================================== */}
       {/* SUB-VIEW 1: PAINEL DE AUSÊNCIAS DO DIA & DISPARO WHATSAPP       */}
       {/* ============================================================== */}
       {activeSubTab === 'daily_absences' && (
         <div className="space-y-4 animate-in fade-in duration-150">
+          {/* Banner de Filtro Direto vindo da Ronda Rápida AOE */}
+          {hasActiveRondaFilter && (
+            <div className="bg-rose-50 border-2 border-rose-300 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 animate-in fade-in">
+              <div className="flex items-center gap-2.5 text-xs text-rose-950 font-semibold">
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span>
+                  <strong>Fila filtrada pela Frequência Diária:</strong> exibindo{' '}
+                  <strong>{filteredDailyAbsentees.length}</strong> de{' '}
+                  <strong>{rondaFilterStudentIds?.length || 0}</strong> estudante(s) que atingiram critério de alerta em{' '}
+                  <strong>{new Date(selectedDate + 'T12:00:00').toLocaleDateString('pt-BR')}</strong>.
+                </span>
+              </div>
+              {onClearRondaFilter && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClearRondaFilter();
+                    setSelectedTypeFilter('todas');
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-white hover:bg-rose-100 text-rose-800 border border-rose-300 text-xs font-bold cursor-pointer transition-colors shrink-0"
+                >
+                  Mostrar todos
+                </button>
+              )}
+            </div>
+          )}
+
           {/* MIGRATED ATTENDANCE METRICS (Presentes, Faltas Injust., Faltas Justif., Atestados, Atrasos) */}
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4">
             {/* 1. Presentes */}
@@ -679,7 +730,7 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
             {/* 5. Atrasos / Portaria */}
             <div className="bg-purple-50 border border-purple-200 rounded-2xl p-4 shadow-2xs col-span-2 sm:col-span-1">
               <div className="text-xs text-purple-800 font-bold flex items-center justify-between">
-                <span>Atrasos / Portaria</span>
+                <span>Atrasos / Entradas &amp; Saídas</span>
                 <Clock className="w-4 h-4 text-purple-600" />
               </div>
               <div className="text-2xl font-black text-purple-950 mt-1.5">{attendanceMetrics.atrasos}</div>
@@ -687,13 +738,13 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
             </div>
           </div>
 
-          {/* WhatsApp Notification Dispatch Progress Bar */}
+          {/* Notification Dispatch Progress Bar */}
           <div className="bg-white border border-slate-200 rounded-xl p-3 sm:px-4 shadow-2xs flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
             <div className="flex items-center gap-2 text-xs text-slate-700">
-              <Smartphone className="w-4 h-4 text-emerald-600 shrink-0" />
+              <MessageSquare className="w-4 h-4 text-emerald-600 shrink-0" />
               <span>
                 <strong>{totalDailyAbsences} ausências totais</strong> nesta data ({unjustifiedCount} injustificadas, {justifiedOrMedicalCount} justificadas/atestados) •{' '}
-                <strong className="text-emerald-700">{alreadyNotifiedCount}</strong> avisos enviados via WhatsApp •{' '}
+                <strong className="text-emerald-700">{alreadyNotifiedCount}</strong> comunicados enviados às famílias •{' '}
                 <strong className="text-amber-700">{pendingNotificationCount}</strong> pendentes de envio
               </span>
             </div>
@@ -703,11 +754,47 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
                 onClick={handleOpenBulkForDaily}
                 className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer shadow-2xs"
               >
-                <Smartphone className="w-3.5 h-3.5" />
-                <span>Disparar WhatsApp ({filteredDailyAbsentees.filter(i => i.absenceType === 'falta_injustificada').length} injustificadas)</span>
+                <MessageSquare className="w-3.5 h-3.5" />
+                <span>Fila WhatsApp ({filteredDailyAbsentees.filter(i => i.absenceType === 'falta_injustificada').length})</span>
               </button>
             )}
           </div>
+
+          {/* Alerta discreto de atualização cadastral para telefones inválidos/sem WhatsApp */}
+          {(() => {
+            const outdatedStudents = (students.length > 0 ? students : storageService.getStudents()).filter(
+              s => s.phoneOutdated && s.status !== 'transferido'
+            );
+            if (outdatedStudents.length === 0) return null;
+            return (
+              <div className="bg-amber-50/90 border border-amber-300 rounded-xl px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-950">
+                <div className="flex items-center gap-2">
+                  <PhoneOff className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span>
+                    <strong>Atualização Cadastral Pendente (Secretaria/AOE):</strong>{' '}
+                    {outdatedStudents.length} estudante(s) com telefone sinalizado como inválido/sem WhatsApp:
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {outdatedStudents.slice(0, 4).map(st => (
+                    <button
+                      key={st.id}
+                      type="button"
+                      onClick={() => handleOpenStudentFicha(st.id, st.name)}
+                      className="px-2 py-0.5 rounded-md bg-white hover:bg-amber-100 border border-amber-300 text-amber-900 font-bold text-[11px] cursor-pointer"
+                    >
+                      {st.name.split(' ')[0]} ({st.className})
+                    </button>
+                  ))}
+                  {outdatedStudents.length > 4 && (
+                    <span className="text-[11px] font-bold text-amber-800">
+                      +{outdatedStudents.length - 4}
+                    </span>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Delete Success Toast */}
           {deleteSuccessMsg && (
@@ -727,76 +814,92 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
           )}
 
           {/* Filter Bar for Daily Absences */}
-          <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3 flex-1">
-              {/* Date selector */}
-              <div className="flex items-center gap-1.5">
-                <label className="text-xs font-bold text-slate-700 flex items-center gap-1">
-                  <Calendar className="w-3.5 h-3.5 text-indigo-600" />
-                  <span>Data:</span>
-                </label>
-                <input
-                  type="date"
-                  value={selectedDate}
-                  onChange={e => setSelectedDate(e.target.value)}
-                  className="text-xs bg-indigo-50/60 border border-indigo-200 rounded-lg px-2.5 py-1.5 font-bold text-indigo-950 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden cursor-pointer"
-                />
-              </div>
-
-              {/* Class selector */}
-              <div className="flex items-center gap-1.5">
-                <label className="text-xs font-bold text-slate-700">Turma:</label>
-                <select
-                  value={selectedClassFilter}
-                  onChange={e => setSelectedClassFilter(e.target.value)}
-                  className="text-xs bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 font-semibold text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden cursor-pointer"
-                >
-                  <option value="todas">Todas as Turmas</option>
-                  {classes.map(cls => (
-                    <option key={cls.id} value={cls.id}>
-                      {cls.name} ({cls.shift})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Absence type selector */}
-              <div className="flex items-center gap-1.5">
-                <label className="text-xs font-bold text-slate-700">Tipo:</label>
-                <select
-                  value={selectedTypeFilter}
-                  onChange={e => setSelectedTypeFilter(e.target.value)}
-                  className="text-xs bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 font-semibold text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden cursor-pointer"
-                >
-                  <option value="todas">Todos os Tipos de Ausência</option>
-                  <option value="falta_injustificada">Falta Injustificada</option>
-                  <option value="falta_justificada">Falta Justificada</option>
-                  <option value="atestado_medico">Atestado Médico</option>
-                  <option value="atraso_portaria">Atraso na Portaria</option>
-                </select>
-              </div>
-
-              {/* Search text */}
+          <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs space-y-3">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
               <div className="relative flex-1 min-w-[200px]">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
-                  placeholder="Buscar aluno por nome, RA ou responsável..."
+                  placeholder="Buscar aluno, RA ou responsável..."
                   value={dailySearch}
                   onChange={e => setDailySearch(e.target.value)}
                   className="w-full pl-8 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                 />
               </div>
+
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setShowDailyFilters(prev => !prev)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold border flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    showDailyFilters || selectedClassFilter !== 'todas' || selectedTypeFilter !== 'todas' || selectedDate !== todayStr
+                      ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                      : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" />
+                  <span>Filtros</span>
+                  <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showDailyFilters ? 'rotate-180' : ''}`} />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => loadDailyAbsences(selectedDate, true)}
+                  className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600 transition-colors cursor-pointer"
+                  title="Atualizar"
+                >
+                  <RefreshCw className={`w-4 h-4 ${isLoadingDaily ? 'animate-spin text-indigo-600' : ''}`} />
+                </button>
+              </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => loadDailyAbsences(selectedDate)}
-              className="p-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-slate-600 transition-colors cursor-pointer self-end lg:self-auto"
-              title="Recarregar ausências desta data"
-            >
-              <RefreshCw className={`w-4 h-4 ${isLoadingDaily ? 'animate-spin text-indigo-600' : ''}`} />
-            </button>
+            {showDailyFilters && (
+              <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-3 animate-in fade-in duration-150">
+                <div className="flex items-center gap-1.5">
+                  <label className="text-xs font-bold text-slate-700 flex items-center gap-1">
+                    <Calendar className="w-3.5 h-3.5 text-indigo-600" />
+                    <span>Data:</span>
+                  </label>
+                  <input
+                    type="date"
+                    value={selectedDate}
+                    onChange={e => setSelectedDate(e.target.value)}
+                    className="text-xs bg-indigo-50/60 border border-indigo-200 rounded-lg px-2.5 py-1.5 font-bold text-indigo-950 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden cursor-pointer"
+                  />
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <label className="text-xs font-bold text-slate-700">Turma:</label>
+                  <select
+                    value={selectedClassFilter}
+                    onChange={e => setSelectedClassFilter(e.target.value)}
+                    className="text-xs bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 font-semibold text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden cursor-pointer"
+                  >
+                    <option value="todas">Todas</option>
+                    {classes.map(cls => (
+                      <option key={cls.id} value={cls.id}>
+                        {cls.name} ({cls.shift})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <label className="text-xs font-bold text-slate-700">Tipo:</label>
+                  <select
+                    value={selectedTypeFilter}
+                    onChange={e => setSelectedTypeFilter(e.target.value)}
+                    className="text-xs bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 font-semibold text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden cursor-pointer"
+                  >
+                    <option value="todas">Todos</option>
+                    <option value="falta_injustificada">Falta Injustificada</option>
+                    <option value="falta_justificada">Falta Justificada</option>
+                    <option value="atestado_medico">Atestado Médico</option>
+                    <option value="atraso_portaria">Atraso (Entradas &amp; Saídas)</option>
+                  </select>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Table of Absent Students */}
@@ -810,7 +913,7 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
                     <th className="py-3 px-3">Motivo / Detalhes</th>
                     <th className="py-3 px-3">Responsável & Contato</th>
                     <th className="py-3 px-3">Status Notificação</th>
-                    <th className="py-3 px-4 text-right">Ação de Contato (WhatsApp)</th>
+                    <th className="py-3 px-4 text-right">Ação de Contato (Mensagem)</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
@@ -826,10 +929,7 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
                           <div>
                             <CheckCircle className="w-8 h-8 text-emerald-500 mx-auto mb-2 opacity-80" />
                             <p className="font-semibold text-slate-700 text-sm">
-                              Nenhuma ausência registrada para os filtros selecionados.
-                            </p>
-                            <p className="text-xs text-slate-400 mt-0.5">
-                              Se a chamada da data {new Date(selectedDate + 'T12:00:00').toLocaleDateString('pt-BR')} já foi realizada, todos os alunos constam como presentes ou não há faltas nos filtros.
+                              Nenhuma ausência registrada.
                             </p>
                           </div>
                         )}
@@ -928,9 +1028,20 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
                           {/* Guardian & Contact */}
                           <td className="py-3.5 px-3">
                             <div className="text-xs font-semibold text-slate-900">{item.guardianName}</div>
-                            <div className="text-[11px] text-slate-500 flex items-center gap-1 mt-0.5">
-                              <Phone className="w-3 h-3 text-emerald-600" />
-                              <span className="font-mono">{item.guardianPhone}</span>
+                            <div className="text-[11px] text-slate-500 flex items-center gap-1.5 mt-0.5 flex-wrap">
+                              <span className="inline-flex items-center gap-1">
+                                <Phone className="w-3 h-3 text-emerald-600" />
+                                <span className="font-mono">{item.guardianPhone}</span>
+                              </span>
+                              {item.phoneOutdated && (
+                                <span
+                                  className="inline-flex items-center gap-0.5 text-[10px] font-bold px-1.5 py-0.2 rounded bg-rose-100 text-rose-800 border border-rose-200"
+                                  title="Sinalizado como inválido/sem WhatsApp — solicitar atualização cadastral"
+                                >
+                                  <PhoneOff className="w-2.5 h-2.5" />
+                                  <span>Desatualizado</span>
+                                </span>
+                              )}
                             </div>
                           </td>
 
@@ -939,15 +1050,15 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
                             {!isUnjustified ? (
                               <span
                                 className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md"
-                                title="Ausências justificadas ou com atestado não geram envio de cobrança por WhatsApp"
+                                title="Ausências justificadas ou com atestado não requerem envio de comunicado de cobrança"
                               >
-                                <span>Não requer WhatsApp</span>
+                                <span>Não requer aviso</span>
                               </span>
                             ) : isNotified ? (
                               <div className="flex flex-col">
                                 <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
                                   <CheckCheck className="w-3 h-3 text-emerald-600" />
-                                  <span>WhatsApp Enviado</span>
+                                  <span>Mensagem Enviada</span>
                                 </span>
                                 <span className="text-[10px] text-slate-400 mt-0.5">
                                   {new Date(item.existingAlert!.sentAt).toLocaleTimeString('pt-BR', {
@@ -964,20 +1075,20 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
                             )}
                           </td>
 
-                          {/* Actions: Send WhatsApp, Copy, View Details */}
+                          {/* Actions: Send Message, Copy, View Details */}
                           <td className="py-3.5 px-4 text-right">
                             <div className="flex items-center justify-end gap-1.5">
-                              {/* WhatsApp Direct Button - Exclusivo para Falta Injustificada */}
+                              {/* Direct Message Button - Exclusivo para Falta Injustificada */}
                               {isUnjustified ? (
                                 <>
                                   <button
                                     type="button"
                                     onClick={() => handleDirectWhatsApp(item)}
                                     className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-2xs transition-all cursor-pointer"
-                                    title="Abrir conversa no WhatsApp com texto de ausência injustificada pronto para envio"
+                                    title="Abrir mensagem pronta para envio direto ao responsável"
                                   >
-                                    <Smartphone className="w-3.5 h-3.5" />
-                                    <span>{isNotified ? 'Reenviar WhatsApp' : 'Enviar WhatsApp'}</span>
+                                    <MessageSquare className="w-3.5 h-3.5" />
+                                    <span>{isNotified ? 'Reenviar Mensagem' : 'Enviar Mensagem'}</span>
                                   </button>
 
                                   {/* Copy message button */}
@@ -1059,49 +1170,75 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
           </div>
 
           {/* Filter Bar */}
-          <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-            <div className="relative flex-1 min-w-[220px]">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                placeholder="Buscar por estudante, responsável ou turma..."
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-                className="w-full pl-9 pr-3 py-1.5 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
-              />
+          <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-xs space-y-3">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
+              <div className="relative flex-1 min-w-[220px]">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  placeholder="Buscar aluno, responsável ou turma..."
+                  value={searchQuery}
+                  onChange={e => setSearchQuery(e.target.value)}
+                  className="w-full pl-9 pr-3 py-1.5 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setShowHistoryFilters(prev => !prev)}
+                className={`px-3 py-1.5 rounded-lg text-xs font-bold border flex items-center justify-center gap-1.5 cursor-pointer transition-colors shrink-0 ${
+                  showHistoryFilters || filterChannel !== 'todos' || filterStatus !== 'todos'
+                    ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Filtros</span>
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showHistoryFilters ? 'rotate-180' : ''}`} />
+              </button>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={filterChannel}
-                onChange={e => setFilterChannel(e.target.value)}
-                className="text-xs sm:text-sm bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
-              >
-                <option value="todos">Todos os Canais</option>
-                <option value="whatsapp">WhatsApp</option>
-                <option value="sms">SMS</option>
-                <option value="ligacao">Ligação Telefônica</option>
-              </select>
+            {showHistoryFilters && (
+              <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2 animate-in fade-in duration-150">
+                <select
+                  value={filterChannel}
+                  onChange={e => setFilterChannel(e.target.value)}
+                  className="text-xs sm:text-sm bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                >
+                  <option value="todos">Todos os canais</option>
+                  <option value="whatsapp">WhatsApp</option>
+                  <option value="sms">SMS</option>
+                  <option value="ligacao">Ligação</option>
+                </select>
 
-              <select
-                value={filterStatus}
-                onChange={e => setFilterStatus(e.target.value)}
-                className="text-xs sm:text-sm bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
-              >
-                <option value="todos">Todos os Status</option>
-                <option value="enviado">Enviado</option>
-                <option value="entregue">Entregue</option>
-                <option value="lido">Lido</option>
-                <option value="respondido">Respondido pelos Pais</option>
-              </select>
-            </div>
+                <select
+                  value={filterStatus}
+                  onChange={e => setFilterStatus(e.target.value)}
+                  className="text-xs sm:text-sm bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                >
+                  <option value="todos">Todos os status</option>
+                  <option value="enviado">Enviado</option>
+                  <option value="entregue">Entregue</option>
+                  <option value="lido">Lido</option>
+                  <option value="respondido">Respondido</option>
+                </select>
+              </div>
+            )}
           </div>
 
           {/* Feed of Alerts */}
           <div className="space-y-4">
             {filteredAlerts.length === 0 ? (
-              <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-slate-400">
-                Nenhum alerta encontrado com os filtros atuais.
+              <div className="bg-white rounded-xl border border-slate-200 p-8 text-center space-y-3">
+                <p className="text-sm font-medium text-slate-500">Nenhum comunicado encontrado.</p>
+                <button
+                  type="button"
+                  onClick={onOpenNewAlertModal}
+                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Novo comunicado</span>
+                </button>
               </div>
             ) : (
               filteredAlerts.map(alert => {
@@ -1215,8 +1352,8 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
                           <MessageSquare className="w-3.5 h-3.5" />
                           <span>
                             {hasFeedback
-                              ? 'Editar Justificativa da Ausência'
-                              : 'Registrar Justificativa da Ausência'}
+                              ? 'Editar Justificativa'
+                              : 'Registrar Justificativa'}
                           </span>
                         </button>
 
@@ -1250,7 +1387,7 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
                             className="text-xs font-bold text-emerald-700 hover:text-emerald-800 flex items-center gap-1 cursor-pointer"
                           >
                             <ExternalLink className="w-3.5 h-3.5" />
-                            <span>Abrir no WhatsApp</span>
+                            <span>WhatsApp</span>
                           </a>
                         )}
                         <button
@@ -1259,13 +1396,13 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
                           className="text-xs font-bold text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer flex items-center gap-1"
                         >
                           <Eye className="w-3.5 h-3.5" />
-                          <span>Ver Ficha Completa</span>
+                          <span>Ver Ficha</span>
                         </button>
                         <button
                           type="button"
                           onClick={() => setAlertToDelete(alert)}
                           className="text-xs font-semibold text-rose-600 hover:text-rose-800 hover:bg-rose-50 px-2 py-1 rounded-md transition-colors cursor-pointer flex items-center gap-1"
-                          title="Excluir este alerta do histórico"
+                          title="Excluir comunicado"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                           <span>Excluir</span>
@@ -1277,13 +1414,13 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
                     {selectedAlertForReply?.id === alert.id && (
                       <div className="mt-3 p-3.5 bg-indigo-50/70 rounded-xl border border-indigo-200 space-y-2">
                         <label className="text-xs font-bold text-indigo-950 block">
-                          Registrar justificativa da ausência / retorno do responsável ({alert.guardianName}):
+                          Justificativa ({alert.guardianName})
                         </label>
                         <textarea
                           rows={2}
                           value={customReplyText}
                           onChange={e => setCustomReplyText(e.target.value)}
-                          placeholder="Ex: Mãe informou que o estudante teve consulta médica e apresentará o atestado na secretaria."
+                          placeholder="Ex: Consulta médica com atestado."
                           className="w-full text-xs p-2.5 bg-white border border-indigo-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
                         />
                         <div className="flex items-center justify-end gap-2">
@@ -1300,7 +1437,7 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
                             onClick={() => handleSimulateStatus(alert.id, 'respondido', customReplyText)}
                             className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-lg disabled:opacity-50 cursor-pointer"
                           >
-                            Salvar Justificativa da Ausência
+                            Salvar
                           </button>
                         </div>
                       </div>
@@ -1313,12 +1450,14 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
         </div>
       )}
 
-      {/* Bulk WhatsApp Modal */}
+      {/* Fila Guiada de Disparo WhatsApp (Anti-Bloqueio) */}
       <BulkWhatsAppModal
         isOpen={isBulkWhatsAppOpen}
         onClose={() => setIsBulkWhatsAppOpen(false)}
         alerts={bulkAlertsList.length > 0 ? bulkAlertsList : alerts.filter(a => a.channel === 'whatsapp')}
-        onMarkAsDelivered={async (alertId: string) => {
+        students={students}
+        currentUser={currentUser}
+        onMarkAsDelivered={async (alertId: string, renderedMessage?: string) => {
           const persistedId = persistedBulkIdsRef.current[alertId];
           const existingInStore =
             (persistedId && localAlerts.find(a => a.id === persistedId)) ||
@@ -1335,6 +1474,7 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
               const newAlert: ParentAlert = {
                 ...bulkItem,
                 id: realId,
+                messageContent: renderedMessage || bulkItem.messageContent,
                 status: 'entregue',
                 sentAt: new Date().toISOString(),
               };
@@ -1348,8 +1488,17 @@ export const AlertsManager: React.FC<AlertsManagerProps> = ({
           }
 
           setBulkAlertsList(prev =>
-            prev.map(a => (a.id === alertId ? { ...a, status: 'entregue' } : a))
+            prev.map(a =>
+              a.id === alertId
+                ? { ...a, status: 'entregue', messageContent: renderedMessage || a.messageContent }
+                : a
+            )
           );
+        }}
+        onFlagInvalidPhone={async () => {
+          if (onRefresh) {
+            await onRefresh();
+          }
         }}
       />
 

@@ -55,6 +55,7 @@ export interface TimetableImportResult {
   atpcaRules: ParsedAtpcaRow[];
   warnings: string[];
   sheetsDetected: string[];
+  selectedSheet?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -228,6 +229,101 @@ function isFixedTermValue(text: string, criteria: AnnualTimetableCriteria): bool
   });
 }
 
+/**
+ * Remove parênteses externos residuais de disciplinas sem professor
+ * (ex.: "(Redação)" -> "Redação", "(Projeto de Vida)" -> "Projeto de Vida").
+ */
+export function stripOuterParentheses(raw: string): string {
+  let s = String(raw ?? '').trim();
+  while (s.startsWith('(') && s.endsWith(')') && s.length > 2) {
+    let depth = 0;
+    let wrapsWhole = true;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === '(') depth++;
+      else if (s[i] === ')') depth--;
+      if (depth === 0 && i < s.length - 1) {
+        wrapsWhole = false;
+        break;
+      }
+    }
+    if (!wrapsWhole) break;
+    s = s.slice(1, -1).trim();
+  }
+  if (s.startsWith('(') && !s.includes(')')) s = s.slice(1).trim();
+  if (s.endsWith(')') && !s.includes('(')) s = s.slice(0, -1).trim();
+  return s;
+}
+
+/**
+ * Detecta textos automáticos de alerta, sugestões de movimentação ("Efeito Dominó"),
+ * fórmulas/erros do Excel ou rótulos genéricos que NÃO são nomes de professores nem aulas válidas.
+ */
+export function isNonTeacherSystemText(raw: string): boolean {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return false;
+  if (/^(?:=|#(?:REF|N\/A|VALUE|NAME|DIV\/0|NUM|NULL)!?)/i.test(trimmed)) {
+    return true;
+  }
+
+  const norm = normalizeText(trimmed);
+  if (!norm) return false;
+
+  if (
+    /^ALERTA\b/.test(norm) ||
+    /\bALERTA\s*:/.test(norm) ||
+    /^(?:MOVER|TROCAR|TRANSFERIR|DESLOCAR|ALOCAR|SUBSTITUIR|REMOVER|COBRIR|SEGURAR)\s+/.test(norm) ||
+    /\bFICAR[A]?\s+VAG[OA]\b/.test(norm) ||
+    /\bSEM\s+(?:PROFESSOR|DOCENTE|AULA|ALOCACAO)\b/.test(norm) ||
+    /\bNAO\s+(?:ATRIBUID[OA]|ENCONTRAD[OA]|DISPONIVEL)\b/.test(norm) ||
+    /\b(?:CHOQUE|CONFLITO|MANOBRA|DOMINO|EFEITO DOMINO|SUGESTAO|PENDENTE|PENDENCIA|OBSERVACAO|INCONSISTENCIA)\b/.test(norm) ||
+    /\bPARA\s+[OA]\s+[1-9]/.test(norm)
+  ) {
+    return true;
+  }
+
+  const exactForbidden = new Set([
+    'ALERTA',
+    'AVISO',
+    'ERRO',
+    'OK',
+    'STATUS',
+    'OBS',
+    'OBSERVACAO',
+    'NOTA',
+    'TOTAL',
+    'SUBTOTAL',
+    'VAGO',
+    'LIVRE',
+    'A DEFINIR',
+    'DEFINIR',
+    'PROFESSOR',
+    'PROFESSORES',
+    'DOCENTE',
+    'DOCENTES',
+    'DISCIPLINA',
+    'TURMA',
+    'HORARIO',
+    'ATPCA',
+    'MULTIPLICA',
+    'INTERVALO',
+    'ALMOCO',
+    'RECREIO',
+    'AOE',
+    'SALA VAGA',
+    'VAGA',
+  ]);
+  if (exactForbidden.has(norm)) return true;
+
+  if (
+    trimmed.includes(':') &&
+    /^(?:ALERTA|AVISO|OBS|NOTA|ERRO|STATUS|ATENCAO|SUGESTAO|MANOBRA)\b/.test(norm)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 function resolvePairAsTeacherAndDiscipline(
   partA: string,
   partB: string,
@@ -287,36 +383,61 @@ function parseCellContent(
     norm === 'VAGO' ||
     norm === 'LIVRE' ||
     norm === 'SEM AULA' ||
-    norm === 'X'
+    norm === 'X' ||
+    isNonTeacherSystemText(cleaned)
   ) {
     return null;
   }
+
+  const sanitizePair = (pair: { discipline: string; teacherName: string }) => {
+    const disc = stripOuterParentheses(pair.discipline);
+    const prof = stripOuterParentheses(pair.teacherName);
+    if (isNonTeacherSystemText(disc) || isNonTeacherSystemText(prof)) {
+      if (!disc || isNonTeacherSystemText(disc)) return null;
+      return { discipline: disc, teacherName: '' };
+    }
+    return { discipline: disc, teacherName: prof };
+  };
 
   // Linhas separadas (ex: "PROFESSOR\nDISCIPLINA" ou "DISCIPLINA\nPROFESSOR")
   const lines = cleaned
     .split('\n')
     .map(l => l.trim())
-    .filter(Boolean);
+    .filter(l => Boolean(l) && !isNonTeacherSystemText(l));
+
+  if (lines.length === 0) return null;
 
   if (lines.length >= 2) {
-    const first = lines[0];
-    const second = lines.slice(1).join(' ');
-    return resolvePairAsTeacherAndDiscipline(first, second, false, criteria, knownTeacherNames);
+    const first = stripOuterParentheses(lines[0]);
+    const second = stripOuterParentheses(lines.slice(1).join(' '));
+    return sanitizePair(
+      resolvePairAsTeacherAndDiscipline(first, second, false, criteria, knownTeacherNames)
+    );
   }
 
   const single = lines[0];
+  const singleUnwrapped = stripOuterParentheses(single);
 
   // Atividade fixa pura (ex: TUTORIA, ALMOÇO, CLUBES, ELETIVAS) sem parênteses/hífen indicando docente
   if (
-    isFixedTermValue(single, criteria) &&
-    !single.includes('(') &&
-    !single.includes(' - ') &&
-    !single.includes(' / ')
+    isFixedTermValue(singleUnwrapped, criteria) &&
+    !singleUnwrapped.includes('(') &&
+    !singleUnwrapped.includes(' - ') &&
+    !singleUnwrapped.includes(' / ')
   ) {
     return {
       discipline: '',
       teacherName: '',
-      fixedLabel: single.toUpperCase(),
+      fixedLabel: singleUnwrapped.toUpperCase(),
+    };
+  }
+
+  // Caso especial: célula inteira entre parênteses sem professor na frente (ex.: "(Redação)", "(Projeto de Vida)", "(Speak)")
+  if (single.startsWith('(') && single.endsWith(')') && singleUnwrapped !== single) {
+    if (isNonTeacherSystemText(singleUnwrapped)) return null;
+    return {
+      discipline: singleUnwrapped,
+      teacherName: '',
     };
   }
 
@@ -324,25 +445,36 @@ function parseCellContent(
   // Também detecta automaticamente caso esteja invertido como "DISCIPLINA (PROFESSOR)"
   const mParen = single.match(/^(.+?)\s*\(([^()]{1,})\)\s*$/);
   if (mParen) {
-    const outside = mParen[1].trim();
-    const inside = mParen[2].trim();
-    return resolvePairAsTeacherAndDiscipline(outside, inside, true, criteria, knownTeacherNames);
+    const outside = stripOuterParentheses(mParen[1]);
+    const inside = stripOuterParentheses(mParen[2]);
+    if (isNonTeacherSystemText(outside) || isNonTeacherSystemText(inside)) {
+      return null;
+    }
+    return sanitizePair(
+      resolvePairAsTeacherAndDiscipline(outside, inside, true, criteria, knownTeacherNames)
+    );
   }
 
   // Formato "PROFESSOR - DISCIPLINA" / "DISCIPLINA - PROFESSOR" / "/" / "|" / ":" (com ou sem espaço)
   const sepParts = single
     .split(/\s*(?:[-–/|:]|\s[-–/|:]\s)\s*/)
-    .map(p => p.trim())
+    .map(p => stripOuterParentheses(p))
     .filter(Boolean);
   if (sepParts.length >= 2) {
     const p1 = sepParts[0];
     const p2 = sepParts.slice(1).join(' - ');
-    return resolvePairAsTeacherAndDiscipline(p1, p2, true, criteria, knownTeacherNames);
+    if (isNonTeacherSystemText(p1) || isNonTeacherSystemText(p2)) {
+      return null;
+    }
+    return sanitizePair(
+      resolvePairAsTeacherAndDiscipline(p1, p2, true, criteria, knownTeacherNames)
+    );
   }
 
   // Texto único sem professor: sempre vai para DISCIPLINA (nunca para professor, evitando falsos choques)
+  if (!singleUnwrapped || isNonTeacherSystemText(singleUnwrapped)) return null;
   return {
-    discipline: single,
+    discipline: singleUnwrapped,
     teacherName: '',
   };
 }
@@ -386,12 +518,14 @@ function parseMatrixSheet(
   for (let r = headerRowIdx + 1; r < rows.length; r++) {
     const row = rows[r] || [];
     const rawClassName = String(row[colClass] ?? '').trim();
-    const discipline = String(row[colDisc] ?? '').trim();
-    const teacherName = String(row[colTeacher] ?? '').trim();
+    const discipline = stripOuterParentheses(String(row[colDisc] ?? '').trim());
+    const rawTeacher = stripOuterParentheses(String(row[colTeacher] ?? '').trim());
+    const teacherName = isNonTeacherSystemText(rawTeacher) ? '' : rawTeacher;
     const lessons = Number(String(row[colLessons] ?? '').replace(/[^\d]/g, ''));
 
     if (!rawClassName || !discipline || !lessons || lessons <= 0) continue;
     if (normalizeText(rawClassName) === 'TURMA') continue;
+    if (isNonTeacherSystemText(rawClassName) || isNonTeacherSystemText(discipline)) continue;
 
     result.push({
       category,
@@ -436,8 +570,8 @@ function parseTeachersSheet(rows: unknown[][]): ParsedTeacherRow[] {
 
   for (let r = headerIdx + 1; r < rows.length; r++) {
     const row = rows[r] || [];
-    const name = String(row[colName] ?? '').trim();
-    if (!name || normalizeText(name) === 'PROFESSOR') continue;
+    const name = stripOuterParentheses(String(row[colName] ?? '').trim());
+    if (!name || normalizeText(name) === 'PROFESSOR' || isNonTeacherSystemText(name)) continue;
     const area = String(row[colArea] ?? '').trim().toUpperCase() || 'LGG';
     const multiDay = parseWeekdayNumber(row[colMultiDay]) ?? undefined;
     const rawMultiPer = String(row[colMultiPeriods] ?? '');
@@ -505,10 +639,12 @@ function tryParseTabularScheduleSheet(
         const rawClassName = String(row[iTurma] ?? '').trim();
         const day = parseWeekdayNumber(row[iDia]);
         const period = parsePeriodNumber(row[iAula]);
-        const disc = String(row[iDisc] ?? '').trim();
-        const prof = iProf !== -1 ? String(row[iProf] ?? '').trim() : '';
+        const disc = stripOuterParentheses(String(row[iDisc] ?? '').trim());
+        const rawProf = iProf !== -1 ? stripOuterParentheses(String(row[iProf] ?? '').trim()) : '';
+        const prof = isNonTeacherSystemText(rawProf) ? '' : rawProf;
 
         if (!rawClassName || !day || !period || !disc) continue;
+        if (isNonTeacherSystemText(rawClassName) || isNonTeacherSystemText(disc)) continue;
 
         if (!prof && isFixedTermValue(disc, criteria)) {
           entries.push({
@@ -763,7 +899,8 @@ export async function parseTimetableExcelFile(
   classes: SchoolClass[],
   periods: TimetablePeriodDef[],
   criteria: AnnualTimetableCriteria,
-  existingTeacherNames: string[] = []
+  existingTeacherNames: string[] = [],
+  targetSheetName?: string
 ): Promise<TimetableImportResult> {
   const buffer = await file.arrayBuffer();
   const workbook = XLSX.read(buffer, { type: 'array' });
@@ -775,8 +912,16 @@ export async function parseTimetableExcelFile(
   const atpcaRules: ParsedAtpcaRow[] = [];
   const allEntries: ParsedTimetableEntry[] = [];
 
-  // Passo 1: Lê primeiro abas auxiliares (DB-PROF, MATRIZES, ATPCA) para enriquecer detecção de professores
+  const isSingleSheetMode = Boolean(
+    targetSheetName &&
+      targetSheetName !== '__AUTO__' &&
+      workbook.SheetNames.includes(targetSheetName)
+  );
+
+  // Passo 1: Lê abas auxiliares (DB-PROF, MATRIZES, ATPCA)
+  // Em modo "Apenas a aba X", usa DB-PROF apenas como dicionário silencioso de nomes de professores (sem importar dados de outras abas).
   const auxiliarySheetNames = new Set<string>();
+  const silentTeacherHints: string[] = [];
 
   for (const name of workbook.SheetNames) {
     const normName = normalizeText(name);
@@ -789,29 +934,56 @@ export async function parseTimetableExcelFile(
 
     if (normName.includes('DB-PROF') || normName.includes('DB_PROF') || normName === 'PROFESSORES') {
       auxiliarySheetNames.add(name);
-      teachers.push(...parseTeachersSheet(rows));
-    } else if (normName === 'ATPCA' || normName.startsWith('ATPCA')) {
+      const parsedProfs = parseTeachersSheet(rows);
+      if (isSingleSheetMode) {
+        silentTeacherHints.push(...parsedProfs.map(p => p.name));
+      } else {
+        teachers.push(...parsedProfs);
+      }
+    } else if (!isSingleSheetMode && (normName === 'ATPCA' || normName.startsWith('ATPCA'))) {
       auxiliarySheetNames.add(name);
       atpcaRules.push(...parseAtpcaSheet(rows));
-    } else if (normName.includes('MATRIZ_NOTE') || normName === 'NOTE') {
+    } else if (!isSingleSheetMode && (normName.includes('MATRIZ_NOTE') || normName === 'NOTE')) {
       auxiliarySheetNames.add(name);
       matrixItems.push(...parseMatrixSheet(rows, 'note'));
-    } else if (normName.includes('MATRIZ_EMA') || normName === 'EMA') {
+    } else if (!isSingleSheetMode && (normName.includes('MATRIZ_EMA') || normName === 'EMA')) {
       auxiliarySheetNames.add(name);
       matrixItems.push(...parseMatrixSheet(rows, 'ema'));
-    } else if (normName.includes('MATRIZ_REST') || normName === 'REST') {
+    } else if (!isSingleSheetMode && (normName.includes('MATRIZ_REST') || normName === 'REST')) {
       auxiliarySheetNames.add(name);
       matrixItems.push(...parseMatrixSheet(rows, 'rest'));
     } else if (
       normName.startsWith('CONF_') ||
-      normName.includes('CONFLITOS') ||
+      normName.includes('CONFLIT') ||
+      normName.includes('CONFERENC') ||
+      normName.includes('AUDITOR') ||
       normName.includes('BANCO_ESTUDOS') ||
+      normName.includes('BANCO DE ESTUDOS') ||
       normName.includes('INTELIGENCIA') ||
+      normName.includes('DOMINO') ||
+      normName.includes('SUBSTITUIC') ||
+      normName.includes('SUGEST') ||
+      normName.includes('ALERTA') ||
+      normName.includes('MANOBRA') ||
       normName.includes('ROTEIRO') ||
       normName.includes('PRANCHETA') ||
-      normName.includes('PAINEL_PROF')
+      normName.includes('TROCA') ||
+      normName.includes('CORREDOR') ||
+      normName.includes('PAINEL_PROF') ||
+      normName.includes('PAINEL PROF') ||
+      normName.includes('HORARIO_PROF') ||
+      normName.includes('HORARIO PROF') ||
+      normName.includes('PAINEL_AOE') ||
+      normName.includes('PAINEL AOE') ||
+      normName.includes('CRITERIO') ||
+      normName.includes('CONFIG') ||
+      normName.includes('PARAMETR') ||
+      normName.includes('CALENDARIO') ||
+      normName.includes('RESUMO') ||
+      normName.includes('RELATORIO') ||
+      normName.includes('DASHBOARD')
     ) {
-      // Abas derivadas/relatórios do script não devem ser reimportadas como grade principal
+      // Abas derivadas/relatórios/simulações (Dominó, Conferências, Roteiros, Alertas) não devem ser importadas como grade principal
       auxiliarySheetNames.add(name);
     }
   }
@@ -819,30 +991,32 @@ export async function parseTimetableExcelFile(
   const knownTeacherNames = new Set<string>(
     [
       ...teachers.map(t => normalizeTeacherKey(t.name)),
+      ...silentTeacherHints.map(n => normalizeTeacherKey(n)),
       ...existingTeacherNames.map(n => normalizeTeacherKey(n)),
     ].filter(Boolean)
   );
 
-  // Passo 2: Ordena abas candidatas priorizando GRADE COMPLETA / HORARIO
-  const candidateSheets = workbook.SheetNames.filter(n => !auxiliarySheetNames.has(n)).sort(
-    (a, b) => {
-      const score = (s: string) => {
-        const n = normalizeText(s);
-        if (n.includes('GRADE COMPLETA')) return 0;
-        if (n.includes('GRADE') || n.includes('HORARIO')) return 1;
-        if (n.includes('PAINEL_TURMAS')) return 2;
-        return 3;
-      };
-      return score(a) - score(b);
-    }
-  );
+  // Passo 2: Define abas candidatas (apenas a aba escolhida pelo usuário OU detecção automática)
+  const candidateSheets = isSingleSheetMode && targetSheetName
+    ? [targetSheetName]
+    : workbook.SheetNames.filter(n => !auxiliarySheetNames.has(n)).sort((a, b) => {
+        const score = (s: string) => {
+          const n = normalizeText(s);
+          if (n.includes('GRADE COMPLETA')) return 0;
+          if (n.includes('GRADE') || n.includes('HORARIO')) return 1;
+          if (n.includes('PAINEL_TURMAS')) return 2;
+          return 3;
+        };
+        return score(a) - score(b);
+      });
 
   // Se houver aba GRADE COMPLETA com entradas válidas, prioriza ela para não duplicar com PAINEL_TURMAS
   let foundPrimaryGrade = false;
+  let actualUsedSheet: string | undefined = isSingleSheetMode ? targetSheetName : undefined;
 
   for (const name of candidateSheets) {
     const normName = normalizeText(name);
-    if (foundPrimaryGrade && normName.includes('PAINEL_TURMAS')) {
+    if (!isSingleSheetMode && foundPrimaryGrade && normName.includes('PAINEL_TURMAS')) {
       continue;
     }
 
@@ -879,8 +1053,11 @@ export async function parseTimetableExcelFile(
 
     if (extracted.length > 0) {
       allEntries.push(...extracted);
-      if (normName.includes('GRADE') || normName.includes('HORARIO')) {
+      if (!actualUsedSheet) actualUsedSheet = name;
+      if (isSingleSheetMode || normName.includes('GRADE') || normName.includes('HORARIO')) {
         foundPrimaryGrade = true;
+        // Já encontramos a grade principal completa — interrompe para não misturar abas secundárias/derivadas
+        break;
       }
     }
   }
@@ -925,7 +1102,9 @@ export async function parseTimetableExcelFile(
 
   if (entries.length === 0 && matrixItems.length === 0) {
     warnings.push(
-      'Nenhuma aula de horário foi identificada automaticamente nesta planilha. Verifique se as colunas contêm os nomes das turmas (ex.: 6º A, 7º B) ou os dias da semana (SEGUNDA a SEXTA) e os números das aulas (1ª a 9ª).'
+      isSingleSheetMode && targetSheetName
+        ? `Nenhuma aula de horário foi identificada na aba "${targetSheetName}". Escolha outra aba da lista acima que contenha a grade de turmas/aulas.`
+        : 'Nenhuma aula de horário foi identificada automaticamente nesta planilha. Selecione a aba correta na lista acima ou verifique se as colunas contêm os nomes das turmas e aulas.'
     );
   }
 
@@ -939,6 +1118,7 @@ export async function parseTimetableExcelFile(
     atpcaRules,
     warnings,
     sheetsDetected,
+    selectedSheet: actualUsedSheet,
   };
 }
 

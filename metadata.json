@@ -1,6 +1,6 @@
 {
   "name": "SigaEscola",
   "description": "SigaEscola - Sistema Integrado de Gestão Escolar & Busca Ativa Multi-Escolas para monitorar frequência em tempo real, diário de faltas e atestados, agendamento de tablets, portaria, ocorrências e relatórios oficiais.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

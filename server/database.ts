@@ -664,7 +664,6 @@ export function generateDefaultUsers(): UserAccount[] {
       username: 'admin.universal',
       role: 'super_admin',
       roleLabel: 'Proprietário / Admin Universal (SaaS)',
-      pin: 'Master@2026',
       createdAt: '2026-01-01T08:00:00.000Z',
       active: true,
       isUniversal: true,
@@ -676,7 +675,6 @@ export function generateDefaultUsers(): UserAccount[] {
       username: 'admin',
       role: 'admin',
       roleLabel: 'Administrador da Unidade Escolar',
-      pin: '0423',
       createdAt: '2026-01-15T08:00:00.000Z',
       active: true,
       schoolId: 'ee-arlindo-silvestre',
@@ -688,7 +686,6 @@ export function generateDefaultUsers(): UserAccount[] {
       username: 'silvana.rocha',
       role: 'gestao_paac',
       roleLabel: 'Gestão / PAAC',
-      pin: '2026',
       createdAt: '2026-02-01T08:00:00.000Z',
       active: true,
       schoolId: 'ee-arlindo-silvestre',
@@ -700,7 +697,6 @@ export function generateDefaultUsers(): UserAccount[] {
       username: 'carlos.mendes',
       role: 'aoe',
       roleLabel: 'AOE - Secretaria & Portaria',
-      pin: '1010',
       createdAt: '2026-02-10T08:00:00.000Z',
       active: true,
       schoolId: 'ee-arlindo-silvestre',
@@ -712,7 +708,6 @@ export function generateDefaultUsers(): UserAccount[] {
       username: 'rogerio.silva',
       role: 'professor',
       roleLabel: 'Professor Regente',
-      pin: '3344',
       createdAt: '2026-02-15T08:00:00.000Z',
       active: true,
       schoolId: 'ee-arlindo-silvestre',
@@ -808,7 +803,6 @@ export class SchoolDatabase {
         username: 'admin.universal',
         role: 'super_admin',
         roleLabel: 'Proprietário / Admin Universal (SaaS)',
-        pin: 'Master@2026',
         createdAt: '2026-01-01T08:00:00.000Z',
         active: true,
         isUniversal: true,
@@ -822,10 +816,6 @@ export class SchoolDatabase {
       if (u.id === 'usr-master' || u.role === 'super_admin') {
         if (!u.isUniversal) {
           u.isUniversal = true;
-          changed = true;
-        }
-        if (!isValidMasterPassword(u.pin)) {
-          u.pin = 'Master@2026';
           changed = true;
         }
       } else if (!u.schoolId) {
@@ -877,20 +867,10 @@ export class SchoolDatabase {
   public createUser(userData: {
     name: string;
     username?: string;
+    email?: string;
     role: UserRole;
-    pin: string;
     notes?: string;
   }): UserAccount {
-    const cleanPin = String(userData.pin || '').trim();
-    const isMaster = userData.role === 'super_admin';
-    if (isMaster) {
-      if (!isValidMasterPassword(cleanPin)) {
-        throw new Error('A senha do perfil Master deve ter entre 8 e 16 caracteres, com pelo menos 1 maiúscula, 1 minúscula, 1 número e 1 caractere especial.');
-      }
-    } else if (!/^\d{4}$/.test(cleanPin)) {
-      throw new Error('A senha de acesso deve conter exatamente 4 dígitos numéricos.');
-    }
-
     const cleanName = String(userData.name || '').trim();
     if (!cleanName) {
       throw new Error('O nome do usuário é obrigatório.');
@@ -913,9 +893,9 @@ export class SchoolDatabase {
       id,
       name: cleanName,
       username,
+      email: userData.email?.trim().toLowerCase() || undefined,
       role,
       roleLabel: roleLabels[role] || role,
-      pin: cleanPin,
       createdAt: new Date().toISOString(),
       active: true,
       notes: userData.notes?.trim() || '',
@@ -932,8 +912,8 @@ export class SchoolDatabase {
     id: string,
     updates: {
       name?: string;
+      email?: string;
       role?: UserRole;
-      pin?: string;
       notes?: string;
       active?: boolean;
     }
@@ -948,6 +928,10 @@ export class SchoolDatabase {
       const cleanName = String(updates.name).trim();
       if (!cleanName) throw new Error('O nome não pode ficar em branco.');
       user.name = cleanName;
+    }
+
+    if (updates.email !== undefined) {
+      user.email = String(updates.email).trim().toLowerCase() || undefined;
     }
 
     if (updates.role !== undefined) {
@@ -968,19 +952,6 @@ export class SchoolDatabase {
       }
       user.role = updates.role;
       user.roleLabel = roleLabels[updates.role] || updates.role;
-    }
-
-    if (updates.pin !== undefined) {
-      const cleanPin = String(updates.pin).trim();
-      const isMaster = user.id === 'usr-master' || user.role === 'super_admin' || user.isUniversal === true;
-      if (isMaster) {
-        if (!isValidMasterPassword(cleanPin)) {
-          throw new Error('A senha do perfil Master deve ter entre 8 e 16 caracteres, contendo pelo menos 1 maiúscula, 1 minúscula, 1 número e 1 caractere especial.');
-        }
-      } else if (!/^\d{4}$/.test(cleanPin)) {
-        throw new Error('A senha de acesso deve conter exatamente 4 dígitos numéricos.');
-      }
-      user.pin = cleanPin;
     }
 
     if (updates.notes !== undefined) {
@@ -1012,40 +983,6 @@ export class SchoolDatabase {
       this.saveToDisk();
     }
     return true;
-  }
-
-  public verifyLoginPin(userId: string, pin: string) {
-    const users = this.getUsers();
-    const user = users.find(u => u.id === userId);
-    if (!user) {
-      throw new Error('Usuário não selecionado ou inexistente no banco de dados.');
-    }
-
-    if (user.active === false) {
-      throw new Error('Este usuário está desativado pelo Administrador.');
-    }
-
-    const cleanPin = String(pin || '').trim();
-    const isMaster = user.id === 'usr-master' || user.role === 'super_admin' || user.isUniversal === true;
-
-    if (isMaster && !isValidMasterPassword(cleanPin)) {
-      throw new Error('A senha do perfil Master deve ter entre 8 e 16 caracteres, contendo Maiúscula, Minúscula, Número e Caractere Especial.');
-    }
-
-    if (user.pin !== cleanPin) {
-      throw new Error(isMaster ? 'Senha Master incorreta.' : 'Senha numérica de 4 dígitos incorreta.');
-    }
-
-    user.lastLogin = new Date().toISOString();
-    this.saveToDisk();
-
-    return {
-      id: user.id,
-      username: user.username,
-      name: user.name,
-      role: user.role,
-      roleLabel: user.roleLabel,
-    };
   }
 
   public getClasses(): SchoolClass[] {

@@ -1,13 +1,30 @@
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
+import os from 'os';
 import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { SchoolDatabase } from './server/database.js';
+import {
+  buildSliceTextPayload,
+  extractPdfSlidesForMaterialDigital,
+  extractSeducSliceNatively,
+  indexPrioritizedCurriculumPdf,
+  IndexedCurriculumPdf,
+} from './server/curriculumPdfIndexer.js';
+import { parseMaterialDigitalFromSlides } from './src/utils/materialDigitalParser.js';
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const portArgIdx = process.argv.indexOf('--port');
+  const cliPort = portArgIdx !== -1 ? Number(process.argv[portArgIdx + 1]) : NaN;
+  const PORT = Number.isFinite(cliPort) && cliPort > 0
+    ? cliPort
+    : Number(process.env.PORT) || 3000;
+  const hostArgIdx = process.argv.indexOf('--host');
+  const HOST = hostArgIdx !== -1 && process.argv[hostArgIdx + 1]
+    ? process.argv[hostArgIdx + 1]
+    : '0.0.0.0';
 
   // Permite que o sistema seja incorporado (embedded) no Google Sites e em iframes
   app.use((req, res, next) => {
@@ -25,7 +42,7 @@ async function startServer() {
     next();
   });
 
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '50mb' }));
 
   const db = SchoolDatabase.getInstance();
 
@@ -427,19 +444,10 @@ async function startServer() {
     }
   });
 
-  app.get('/api/users/public', (req, res) => {
-    try {
-      const schoolId = req.query.schoolId ? String(req.query.schoolId) : undefined;
-      res.json(db.getPublicUsers(schoolId));
-    } catch (e: any) {
-      res.status(500).json({ error: e.message });
-    }
-  });
-
   app.post('/api/users', (req, res) => {
     try {
-      const { name, username, role, pin, notes } = req.body;
-      const newUser = db.createUser({ name, username, role, pin, notes });
+      const { name, username, email, role, notes } = req.body;
+      const newUser = db.createUser({ name, username, email, role, notes });
       res.status(201).json(newUser);
     } catch (e: any) {
       res.status(400).json({ error: e.message });
@@ -449,8 +457,8 @@ async function startServer() {
   const handleUserUpdate = (req: any, res: any) => {
     try {
       const { id } = req.params;
-      const { name, role, pin, notes, active } = req.body;
-      const updatedUser = db.updateUser(id, { name, role, pin, notes, active });
+      const { name, email, role, notes, active } = req.body;
+      const updatedUser = db.updateUser(id, { name, email, role, notes, active });
       res.json(updatedUser);
     } catch (e: any) {
       res.status(400).json({ error: e.message });
@@ -467,20 +475,6 @@ async function startServer() {
       res.json({ success: true, message: 'Usuário removido com sucesso' });
     } catch (e: any) {
       res.status(400).json({ error: e.message });
-    }
-  });
-
-  // Autenticação com Caixa de Seleção e Senha Numérica de 4 Dígitos
-  app.post('/api/auth/login-pin', (req, res) => {
-    try {
-      const { userId, pin } = req.body;
-      if (!userId || !pin) {
-        return res.status(400).json({ error: 'Selecione seu nome e digite a senha de 4 dígitos.' });
-      }
-      const userSession = db.verifyLoginPin(userId, String(pin));
-      res.json({ success: true, user: userSession });
-    } catch (e: any) {
-      res.status(401).json({ error: e.message });
     }
   });
 
@@ -1611,37 +1605,1123 @@ REGRAS ESTRITAS DE FIDELIDADE (ZERO ALUCINAÇÃO):
     }
   });
 
-  // Reset database to initial seed data
-  app.post('/api/reset-data', (req, res) => {
+  // --- IMPORTAÇÃO DE CALENDÁRIO LETIVO SED VIA PDF (EXTRAÇÃO ESTRITA SEM ALUCINAÇÃO) ---
+  app.post('/api/calendar/import-pdf', async (req, res) => {
     try {
-      const fresh = db.resetDemoData();
-      res.json({ success: true, message: 'Dados escolares reinicializados com sucesso', schoolName: fresh.schoolName });
-    } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const { fileBase64, fileName, targetYear } = req.body || {};
+
+      if (!fileBase64 || typeof fileBase64 !== 'string') {
+        return res.status(400).json({ error: 'Arquivo PDF do calendário não recebido ou inválido.' });
+      }
+
+      const cleanBase64 = fileBase64.replace(/^data:application\/pdf;base64,/i, '').trim();
+      if (!cleanBase64) {
+        return res.status(400).json({ error: 'Conteúdo Base64 do PDF está vazio.' });
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        return res.status(500).json({
+          error: 'Serviço de leitura de PDF indisponível no servidor. Verifique a chave de API configurada no ambiente.',
+        });
+      }
+
+      const yearHint = Number(targetYear) || new Date().getFullYear() || 2026;
+
+      const extractionPrompt = `Analise o arquivo PDF do Calendário Escolar da SED (Secretaria Escolar Digital / SEDUC-SP) em anexo ("${fileName || 'calendario_sed.pdf'}") e extraia com precisão o ano letivo, as datas dos bimestres e TODOS os feriados, recessos, férias, sábados letivos, reposições, conselhos de classe e reuniões pedagógicas/planejamentos constantes no documento.
+
+REGRAS ESTRITAS DE FIDELIDADE (ZERO ALUCINAÇÃO):
+1. Extraia EXCLUSIVAMENTE datas e eventos que constam literalmente no PDF enviado. JAMAIS invente datas.
+2. Formato de TODAS as datas: "YYYY-MM-DD" (ex.: "${yearHint}-02-03").
+3. Bimestres ("bimesters"):
+   - Se o PDF indicar início e término do 1º, 2º, 3º e 4º bimestres (id: "1B", "2B", "3B", "4B"), extraia exatamente as datas em "startDate" e "endDate".
+   - Se algum bimestre não estiver claramente indicado, omita-o da lista.
+4. Eventos ("events"):
+   - Classifique cada evento no campo "type" usando EXATAMENTE um dos valores:
+     - "feriado": feriados nacionais, estaduais, municipais ou pontos facultativos sem aula (countsAsSchoolDay = false)
+     - "recesso": recessos escolares ou suspensão de aulas (countsAsSchoolDay = false)
+     - "ferias": férias escolares docentes/discentes (countsAsSchoolDay = false)
+     - "sabado_letivo": sábados letivos ou eventos escolares de sábado que contam como dia letivo (countsAsSchoolDay = true)
+     - "reposicao": dias de reposição de aula (countsAsSchoolDay = true)
+     - "conselho_classe": conselhos de classe / série (countsAsSchoolDay = true se letivo no documento, ou false se especificado como não letivo)
+     - "reuniao_pedagogica": planejamento, replanejamento, reunião de pais/mestres, formação pedagógica (countsAsSchoolDay = false quando sem aula para alunos, true quando letivo)
+   - Se o evento abranger um intervalo contínuo de datas (ex.: Recesso de 15/07 a 26/07), preencha "date" com a data inicial e "endDate" com a data final. Se for um único dia, deixe "endDate" vazio "".
+   - Escreva um "title" objetivo e fiel ao PDF (ex.: "Feriado - Tiradentes", "Recesso Escolar", "Replanejamento", "Sábado Letivo - Festa da Família").
+5. Em "warnings", informe brevemente qualquer observação ou trecho ilegível (ou lista vazia se tudo estiver claro).`;
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: 'application/pdf',
+                data: cleanBase64,
+              },
+            },
+            {
+              text: extractionPrompt,
+            },
+          ],
+        },
+        config: {
+          systemInstruction:
+            'Você é um extrator de alta precisão para Calendários Escolares Oficiais da SED (SEDUC-SP). Retorne exclusivamente JSON estruturado fiel ao PDF enviado, sem alucinar datas.',
+          responseMimeType: 'application/json',
+          seed: 42,
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              year: {
+                type: Type.INTEGER,
+                description: 'Ano letivo principal identificado no calendário PDF (ex: 2026)',
+              },
+              bimesters: {
+                type: Type.ARRAY,
+                description: 'Datas de início e fim dos bimestres identificados no PDF',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    id: {
+                      type: Type.STRING,
+                      description: 'Identificador do bimestre: 1B, 2B, 3B ou 4B',
+                    },
+                    name: {
+                      type: Type.STRING,
+                      description: 'Nome do bimestre (ex: 1º Bimestre)',
+                    },
+                    startDate: {
+                      type: Type.STRING,
+                      description: 'Data de início YYYY-MM-DD',
+                    },
+                    endDate: {
+                      type: Type.STRING,
+                      description: 'Data de término YYYY-MM-DD',
+                    },
+                  },
+                },
+              },
+              events: {
+                type: Type.ARRAY,
+                description: 'Lista de feriados, recessos, férias, sábados letivos, conselhos e reuniões pedagógicas extraídos do PDF',
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    date: {
+                      type: Type.STRING,
+                      description: 'Data inicial no formato YYYY-MM-DD',
+                    },
+                    endDate: {
+                      type: Type.STRING,
+                      description: 'Data final YYYY-MM-DD quando for período, ou string vazia se for dia único',
+                    },
+                    title: {
+                      type: Type.STRING,
+                      description: 'Descrição fiel do evento conforme consta no calendário',
+                    },
+                    type: {
+                      type: Type.STRING,
+                      description: 'Um de: feriado, recesso, ferias, sabado_letivo, reposicao, conselho_classe, reuniao_pedagogica',
+                    },
+                    countsAsSchoolDay: {
+                      type: Type.BOOLEAN,
+                      description: 'true se conta como dia letivo para estudantes, false se dia não letivo',
+                    },
+                  },
+                },
+              },
+              warnings: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: 'Avisos sobre trechos ambíguos ou ilegíveis.',
+              },
+            },
+          },
+        },
+      });
+
+      const rawText = (response.text || '').trim();
+      if (!rawText) {
+        return res.status(422).json({ error: 'Não foi possível extrair dados deste PDF de calendário.' });
+      }
+
+      const parsed = JSON.parse(rawText);
+      const validTypes = new Set([
+        'feriado',
+        'recesso',
+        'ferias',
+        'sabado_letivo',
+        'reposicao',
+        'conselho_classe',
+        'reuniao_pedagogica',
+      ]);
+      const validBimIds = new Set(['1B', '2B', '3B', '4B']);
+      const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+
+      const bimesters = Array.isArray(parsed.bimesters)
+        ? parsed.bimesters
+            .filter(
+              (b: any) =>
+                b &&
+                validBimIds.has(String(b.id || '').toUpperCase()) &&
+                dateRe.test(String(b.startDate || '')) &&
+                dateRe.test(String(b.endDate || ''))
+            )
+            .map((b: any) => ({
+              id: String(b.id).toUpperCase(),
+              name: String(b.name || '').trim() || `${String(b.id).charAt(0)}º Bimestre`,
+              startDate: String(b.startDate),
+              endDate: String(b.endDate),
+            }))
+        : [];
+
+      const events = Array.isArray(parsed.events)
+        ? parsed.events
+            .filter(
+              (ev: any) =>
+                ev &&
+                dateRe.test(String(ev.date || '')) &&
+                String(ev.title || '').trim().length > 0
+            )
+            .map((ev: any, idx: number) => {
+              const rawType = String(ev.type || 'feriado').trim().toLowerCase();
+              const type = validTypes.has(rawType) ? rawType : 'feriado';
+              const endDateRaw = String(ev.endDate || '').trim();
+              const validEnd =
+                dateRe.test(endDateRaw) && endDateRaw >= String(ev.date)
+                  ? endDateRaw
+                  : undefined;
+              const countsAsSchoolDay =
+                typeof ev.countsAsSchoolDay === 'boolean'
+                  ? ev.countsAsSchoolDay
+                  : type === 'sabado_letivo' || type === 'reposicao' || type === 'conselho_classe';
+              return {
+                id: `sed-${Date.now()}-${idx}`,
+                date: String(ev.date),
+                endDate: validEnd,
+                title: String(ev.title).trim(),
+                type,
+                countsAsSchoolDay,
+              };
+            })
+        : [];
+
+      return res.json({
+        year: Number(parsed.year) >= 2020 && Number(parsed.year) <= 2035 ? Number(parsed.year) : yearHint,
+        bimesters,
+        events,
+        warnings: Array.isArray(parsed.warnings) ? parsed.warnings : [],
+      });
+    } catch (err: any) {
+      console.error('Erro ao processar upload de calendário SED em PDF:', err);
+      const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 500;
+      const msg =
+        status === 429
+          ? 'Limite de requisições da API atingido ao ler o PDF do calendário. Aguarde alguns instantes e tente novamente.'
+          : err?.message || 'Erro ao interpretar o arquivo PDF do calendário SED.';
+      return res.status(status).json({ error: msg });
     }
   });
 
-  // Wipe all school data completely (factory clean, keeping only Master user)
-  app.post('/api/wipe-all', (req, res) => {
+  // =========================================================================
+  // MÓDULO DE PLANEJAMENTO PEDAGÓGICO — EXTRAÇÃO DO GUIA DO CURRÍCULO PRIORIZADO
+  // =========================================================================
+  const handlePrioritizedCurriculumExtraction = async (
+    params: {
+      pdfBuffer?: Buffer;
+      pdfBase64?: string;
+      textContent?: string;
+      fileName: string;
+      anoLetivo?: any;
+      bimestre?: any;
+      anoSerie?: any;
+      componenteCurricular?: any;
+    },
+    res: express.Response
+  ) => {
+    syncDailyQuota();
+    const yearHint = Number(params.anoLetivo) || new Date().getFullYear();
+    const bimHint = String(params.bimestre || '').trim();
+    const serieHint = String(params.anoSerie || '').trim();
+    const compHint = String(params.componenteCurricular || '').trim();
+
+    let tempPdfPath: string | null = null;
+    let uploadedGeminiFileName: string | null = null;
+    let aiRef: GoogleGenAI | null = null;
+
     try {
-      const result = db.wipeAllData();
-      res.json(result);
-    } catch (e: any) {
-      res.status(500).json({ error: e.message });
+      const {
+        pdfBuffer,
+        pdfBase64,
+        textContent,
+        fileName = 'guia-curriculo-priorizado.pdf',
+      } = params;
+
+      const hasPdfBuffer = Buffer.isBuffer(pdfBuffer) && pdfBuffer.length > 0;
+      const hasPdfBase64 = typeof pdfBase64 === 'string' && pdfBase64.trim().length > 0;
+      const hasText = typeof textContent === 'string' && textContent.trim().length > 0;
+
+      if (!hasPdfBuffer && !hasPdfBase64 && !hasText) {
+        return res.status(400).json({ error: 'Envie um arquivo PDF ou planilha/texto do Guia do Currículo Priorizado.' });
+      }
+
+      if (quotaTracker.isBlockedUntilNextDay) {
+        return res.status(429).json({
+          error: quotaTracker.blockedReason || 'Cota diária da IA atingida hoje. Tente novamente amanhã às 00:00 ou preencha a base manualmente.',
+        });
+      }
+
+      const ai = getGeminiClient();
+      aiRef = ai;
+      if (!ai) {
+        return res.status(503).json({
+          error: 'Serviço de leitura inteligente indisponível no momento. Você ainda pode cadastrar os itens manualmente na tela de revisão.',
+        });
+      }
+
+      let resolvedText = hasText ? String(textContent) : '';
+      let effectiveSerieHint = serieHint;
+      let effectiveBimHint = bimHint;
+      let effectiveCompHint = compHint;
+      let effectiveYearHint = yearHint;
+      const autoWarnings: string[] = [];
+
+      let effectivePdfBuf: Buffer | null = null;
+      if (hasPdfBuffer && pdfBuffer) {
+        effectivePdfBuf = pdfBuffer;
+      } else if (hasPdfBase64 && pdfBase64) {
+        const cleanBase64 = String(pdfBase64)
+          .replace(/^data:application\/pdf;base64,/i, '')
+          .trim();
+        effectivePdfBuf = Buffer.from(cleanBase64, 'base64');
+      }
+
+      // Otimização nativa (100% local, sem IA e sem consumo de créditos) para PDFs oficiais SEDUC-SP com texto selecionável:
+      let useMultimodalPdf = false;
+      if (effectivePdfBuf && effectivePdfBuf.length > 0) {
+        if (effectivePdfBuf.length > 50 * 1024 * 1024) {
+          return res.status(413).json({
+            error: 'O PDF excede o limite de 50 MB. Tente enviar o recorte do bimestre/série ou uma planilha.',
+          });
+        }
+
+        try {
+          const indexed = await indexPrioritizedCurriculumPdf(effectivePdfBuf, fileName);
+          if (!indexed.isScanned && indexed.totalChars > 300) {
+            const nativeResult = extractSeducSliceNatively(
+              indexed,
+              serieHint,
+              bimHint,
+              params.anoLetivo ? yearHint : undefined,
+              compHint || undefined
+            );
+            if (nativeResult.aulas.length > 0 || nativeResult.aprendizagensEssenciais.length > 0) {
+              return res.json(nativeResult);
+            }
+            // Se for um PDF não padronizado (sem tabelas SEDUC reconhecidas), tenta extração por texto com IA
+            const slicePayload = buildSliceTextPayload(indexed, serieHint, bimHint);
+            resolvedText = slicePayload.text;
+            if (!effectiveSerieHint && slicePayload.resolvedSerie) effectiveSerieHint = slicePayload.resolvedSerie;
+            if (!effectiveBimHint && slicePayload.resolvedBimestre) effectiveBimHint = slicePayload.resolvedBimestre;
+            if (!effectiveCompHint && indexed.componenteCurricular) effectiveCompHint = indexed.componenteCurricular;
+            if (!params.anoLetivo && indexed.anoLetivo) effectiveYearHint = indexed.anoLetivo;
+          } else {
+            useMultimodalPdf = true;
+          }
+        } catch (indexErr: any) {
+          console.warn('Falha ao indexar texto nativo do PDF, usando fallback multimodal:', indexErr?.message || indexErr);
+          useMultimodalPdf = true;
+        }
+      }
+
+      const extractionPrompt = `Analise o recorte oficial do documento "Guia do Currículo Priorizado" da SEDUC-SP (arquivo: ${fileName}) e extraia TODOS os dados estruturados encontrados no material.
+Contexto alvo (mantenha estritamente o recorte desta Série e Bimestre):
+- Ano Letivo: ${effectiveYearHint}
+- Bimestre: ${effectiveBimHint || 'identificar no documento (1B, 2B, 3B ou 4B)'}
+- Ano/Série: ${effectiveSerieHint || 'identificar no documento (ex: 7º Ano, 9º Ano, 1ª Série EM)'}
+- Componente Curricular: ${effectiveCompHint || 'identificar no documento (ex: História, Matemática, Língua Portuguesa)'}
+
+REGRAS ESTRITAS DE EXTRAÇÃO (ESTRUTURA SEDUC-SP):
+1. SEÇÃO 1 (Páginas de Aprendizagens Essenciais - AE):
+   - "aprendizagensEssenciais": extraia cada AE (código ex: "AE1", "AE2" e a descrição completa).
+   - "habilidadesPrevias": extraia os códigos e descrições listados em "Conhecimentos Prévios" (marque apoioInstrumental: true quando forem habilidades de anos anteriores).
+   - "habilidadesCurriculoPaulista": extraia a "Habilidade priorizada" e as "Habilidades Relacionadas" (código ex: EF07HI01 e descrição quando presente).
+   - "livroEstudanteRef" das aulas: associe a referência de "Livro do Estudante" (ex: "Volume 1: p.10-27") às aulas correspondentes de cada AE.
+2. SEÇÃO 2 (Escopo-Sequência):
+   - "aulas": extraia TODAS as aulas do bimestre em ordem (numero "01", "02"..., titulo exatamente como na coluna Aula — preservando "Aula Complementar" quando houver —, conteudo da coluna Conteúdo, objetivos da coluna Objetivos de aprendizagem, habilidadePaulista da coluna Habilidades).
+   - "temasBimestre": sintetize em tópicos curtos os temas principais das aulas do bimestre.
+3. SEÇÃO 3 (Prova Paulista — "Matriz Prova Paulista", "Farol Prova Paulista" ou qualquer indicação referente à Prova Paulista — e "De Olho no SARESP"):
+   - Em qualquer seção/tabela referente à **Prova Paulista** (seja intitulada "Matriz Prova Paulista", "Farol Prova Paulista", "Farol da Prova Paulista" ou "De Olho na Prova Paulista"), identifique as aulas/habilidades vinculadas e os descritores, níveis, grupos (Grupo 1/2/3) ou indicadores do Farol.
+   - Para CADA aula vinculada, marque "cobrancaProvaPaulista": true e preencha "descritorProvaPaulista" resumindo objetivamente as informações da Prova Paulista.
+   - Se a seção "De Olho no SARESP" trouxer descritores concretos (não apenas "Em desenvolvimento"), marque "cobrancaSaresp": true e preencha "descritorSaresp" nas aulas da respectiva AE.
+4. FIDELIDADE ABSOLUTA: Não invente aulas, descritores ou códigos que não existam no texto enviado. Se algum campo não estiver presente (ou estiver "Em desenvolvimento"), deixe vazio ("" ou false).`;
+
+      const parts: any[] = [];
+      if (useMultimodalPdf && effectivePdfBuf && effectivePdfBuf.length > 0) {
+        if (effectivePdfBuf.length > 14 * 1024 * 1024) {
+          tempPdfPath = path.join(os.tmpdir(), `eduscope_curr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.pdf`);
+          fs.writeFileSync(tempPdfPath, effectivePdfBuf);
+          const uploaded = await ai.files.upload({
+            file: tempPdfPath,
+            config: { mimeType: 'application/pdf', displayName: fileName.slice(0, 100) },
+          });
+          uploadedGeminiFileName = uploaded.name || null;
+          parts.push({
+            fileData: {
+              fileUri: uploaded.uri,
+              mimeType: uploaded.mimeType || 'application/pdf',
+            },
+          });
+        } else {
+          parts.push({
+            inlineData: {
+              mimeType: 'application/pdf',
+              data: effectivePdfBuf.toString('base64'),
+            },
+          });
+        }
+      }
+
+      if (resolvedText.trim().length > 0) {
+        parts.push({
+          text: `CONTEÚDO EXTRAÍDO DO ARQUIVO (${fileName}):\n${resolvedText.slice(0, 120000)}`,
+        });
+      }
+      parts.push({ text: extractionPrompt });
+
+      const curriculumResponseSchema = {
+        type: Type.OBJECT,
+        properties: {
+          anoLetivo: { type: Type.INTEGER, description: 'Ano letivo (ex: 2026, 2027)' },
+          bimestre: { type: Type.STRING, description: 'Um de: 1B, 2B, 3B, 4B' },
+          anoSerie: { type: Type.STRING, description: 'Ano/Série (ex: 7º Ano, 9º Ano, 1ª Série EM)' },
+          componenteCurricular: { type: Type.STRING, description: 'Componente curricular (ex: História, Matemática)' },
+          aprendizagensEssenciais: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                codigo: { type: Type.STRING },
+                descricao: { type: Type.STRING },
+              },
+            },
+          },
+          habilidadesPrevias: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                codigo: { type: Type.STRING },
+                descricao: { type: Type.STRING },
+                apoioInstrumental: { type: Type.BOOLEAN },
+              },
+            },
+          },
+          habilidadesCurriculoPaulista: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                codigo: { type: Type.STRING },
+                descricao: { type: Type.STRING },
+              },
+            },
+          },
+          temasBimestre: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+          aulas: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                numero: { type: Type.STRING, description: 'Número da aula com 2 dígitos (ex: 01, 02)' },
+                titulo: { type: Type.STRING },
+                conteudo: { type: Type.STRING },
+                objetivos: { type: Type.STRING },
+                habilidadePaulista: { type: Type.STRING },
+                cobrancaSaresp: { type: Type.BOOLEAN },
+                descritorSaresp: { type: Type.STRING },
+                cobrancaSaeb: { type: Type.BOOLEAN },
+                descritorSaeb: { type: Type.STRING },
+                cobrancaProvaPaulista: { type: Type.BOOLEAN },
+                descritorProvaPaulista: { type: Type.STRING },
+                recursosSugeridos: { type: Type.STRING },
+                livroEstudanteRef: { type: Type.STRING },
+              },
+            },
+          },
+          warnings: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+          },
+        },
+      };
+
+      const candidateModels = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'];
+      let response: any = null;
+      let lastError: any = null;
+      for (const model of candidateModels) {
+        try {
+          const modelConfig: any = {
+            systemInstruction:
+              'Você é um especialista em Currículo Paulista (SEDUC-SP) e extrator estruturado de documentos pedagógicos. Retorne estritamente JSON fiel ao documento enviado.',
+            responseMimeType: 'application/json',
+            seed: 42,
+            responseSchema: curriculumResponseSchema,
+          };
+          if (model === 'gemini-4-hydrogen') {
+            modelConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+          }
+          response = await ai.models.generateContent({
+            model,
+            contents: { parts },
+            config: modelConfig,
+          });
+          break;
+        } catch (err: any) {
+          lastError = err;
+          console.warn(`Extração de Currículo Priorizado com '${model}' falhou:`, err?.message || err);
+        }
+      }
+
+      if (!response) {
+        throw lastError || new Error('Não foi possível processar o documento.');
+      }
+
+      quotaTracker.requestsToday++;
+      const rawText = (response.text || '').trim();
+      if (!rawText) {
+        return res.status(422).json({ error: 'O documento foi lido, mas não retornou estrutura curricular válida.' });
+      }
+
+      const parsed = JSON.parse(rawText);
+      const validBim = new Set(['1B', '2B', '3B', '4B']);
+      const detectedBim = String(parsed.bimestre || effectiveBimHint || '1B').trim().toUpperCase();
+      const safeBim = validBim.has(detectedBim)
+        ? detectedBim
+        : validBim.has(effectiveBimHint.toUpperCase())
+          ? effectiveBimHint.toUpperCase()
+          : '1B';
+
+      const normalizeSkills = (arr: any[]) =>
+        Array.isArray(arr)
+          ? arr
+              .filter(item => item && (String(item.codigo || '').trim() || String(item.descricao || '').trim()))
+              .map(item => ({
+                codigo: String(item.codigo || '').trim(),
+                descricao: String(item.descricao || '').trim(),
+                ...(item.apoioInstrumental ? { apoioInstrumental: true } : {}),
+              }))
+          : [];
+
+      const aulas = Array.isArray(parsed.aulas)
+        ? parsed.aulas
+            .filter((a: any) => a && (String(a.titulo || '').trim() || String(a.conteudo || '').trim()))
+            .map((a: any, idx: number) => ({
+              numero: String(a.numero || String(idx + 1).padStart(2, '0')).trim().padStart(2, '0'),
+              titulo: String(a.titulo || '').trim(),
+              conteudo: String(a.conteudo || a.titulo || '').trim(),
+              objetivos: String(a.objetivos || '').trim(),
+              habilidadePaulista: String(a.habilidadePaulista || '').trim(),
+              cobrancaSaresp: Boolean(a.cobrancaSaresp || String(a.descritorSaresp || '').trim()),
+              descritorSaresp: String(a.descritorSaresp || '').trim(),
+              cobrancaSaeb: Boolean(a.cobrancaSaeb || String(a.descritorSaeb || '').trim()),
+              descritorSaeb: String(a.descritorSaeb || '').trim(),
+              cobrancaProvaPaulista: Boolean(a.cobrancaProvaPaulista || String(a.descritorProvaPaulista || '').trim()),
+              descritorProvaPaulista: String(a.descritorProvaPaulista || '').trim(),
+              recursosSugeridos: String(a.recursosSugeridos || '').trim(),
+              livroEstudanteRef: String(a.livroEstudanteRef || '').trim(),
+            }))
+        : [];
+
+      const temasBimestre = Array.isArray(parsed.temasBimestre)
+        ? parsed.temasBimestre.map((t: any) => String(t || '').trim()).filter(Boolean)
+        : aulas.map((a: any) => a.conteudo || a.titulo).filter(Boolean);
+
+      return res.json({
+        anoLetivo:
+          Number(parsed.anoLetivo) >= 2020 && Number(parsed.anoLetivo) <= 2035
+            ? Number(parsed.anoLetivo)
+            : effectiveYearHint,
+        bimestre: safeBim,
+        anoSerie: String(effectiveSerieHint || parsed.anoSerie || '').trim(),
+        componenteCurricular: String(effectiveCompHint || parsed.componenteCurricular || '').trim(),
+        aprendizagensEssenciais: normalizeSkills(parsed.aprendizagensEssenciais),
+        habilidadesPrevias: normalizeSkills(parsed.habilidadesPrevias),
+        habilidadesCurriculoPaulista: normalizeSkills(parsed.habilidadesCurriculoPaulista),
+        temasBimestre,
+        aulas,
+        warnings: [...autoWarnings, ...(Array.isArray(parsed.warnings) ? parsed.warnings : [])],
+      });
+    } catch (err: any) {
+      console.error('Erro ao extrair Guia do Currículo Priorizado:', err);
+      const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 500;
+      const rawMsg = String(err?.message || '');
+      const msg =
+        status === 402 || /402|prepayment|credits are depleted|billing/i.test(rawMsg)
+          ? 'Os créditos da API externa estão esgotados para leitura de PDF escaneado/planilha. Envie o PDF oficial com texto selecionável da SEDUC-SP (leitura 100% local e gratuita) ou cadastre manualmente.'
+          : status === 429
+            ? 'Limite de requisições da API atingido. Aguarde alguns instantes ou utilize a leitura local de PDF.'
+            : rawMsg || 'Erro ao interpretar o arquivo do Guia do Currículo Priorizado.';
+      return res.status(status).json({ error: msg });
+    } finally {
+      if (tempPdfPath) {
+        try { fs.unlinkSync(tempPdfPath); } catch {}
+      }
+      if (uploadedGeminiFileName && aiRef) {
+        try { await aiRef.files.delete({ name: uploadedGeminiFileName }); } catch {}
+      }
+    }
+  };
+
+  // Cache temporário em memória para PDFs grandes (80–200 páginas) indexados em segundos,
+  // evitando reenvio do arquivo a cada bimestre/série extraído em lote.
+  const indexedPdfCache = new Map<string, IndexedCurriculumPdf>();
+  const PDF_CACHE_TTL_MS = 25 * 60 * 1000;
+  const PDF_CACHE_MAX_ENTRIES = 10;
+
+  function pruneIndexedPdfCache() {
+    const now = Date.now();
+    for (const [token, entry] of indexedPdfCache.entries()) {
+      if (now - entry.indexedAtMs > PDF_CACHE_TTL_MS) {
+        indexedPdfCache.delete(token);
+      }
+    }
+    while (indexedPdfCache.size > PDF_CACHE_MAX_ENTRIES) {
+      const oldestKey = indexedPdfCache.keys().next().value;
+      if (!oldestKey) break;
+      indexedPdfCache.delete(oldestKey);
+    }
+  }
+
+  // Etapa 1 (ultra-rápida, 100% local, sem chamar IA): indexa todas as páginas de um PDF SEDUC-SP e retorna
+  // todas as combinações (Ano/Série × Bimestre) detectadas para revisão manual ou pré-validação em lote.
+  // Suporta ?stream=1 (NDJSON) para enviar progresso real página a página ao navegador.
+  app.post(
+    '/api/planning/inspect-curriculum-pdf',
+    express.raw({ type: '*/*', limit: '50mb' }),
+    async (req: express.Request, res: express.Response) => {
+      const wantStream = String(req.query.stream || '') === '1';
+      try {
+        const pdfBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (pdfBuffer.length === 0) {
+          return res.status(400).json({ error: 'Arquivo PDF vazio ou não recebido pelo servidor.' });
+        }
+        if (pdfBuffer.length > 50 * 1024 * 1024) {
+          return res.status(413).json({ error: 'O PDF excede o limite de 50 MB.' });
+        }
+
+        const fileName = String(req.query.fileName || 'guia-curriculo-priorizado.pdf');
+
+        if (wantStream) {
+          res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-cache, no-transform');
+          res.setHeader('X-Accel-Buffering', 'no');
+          if (typeof (res as any).flushHeaders === 'function') {
+            (res as any).flushHeaders();
+          }
+        }
+
+        const indexed = await indexPrioritizedCurriculumPdf(
+          pdfBuffer,
+          fileName,
+          wantStream
+            ? evt => {
+                if (!res.writableEnded) {
+                  res.write(`${JSON.stringify({ type: 'progress', ...evt })}\n`);
+                }
+              }
+            : undefined
+        );
+
+        pruneIndexedPdfCache();
+        const pdfToken = `pdf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        indexedPdfCache.set(pdfToken, indexed);
+
+        const payload = {
+          pdfToken,
+          fileName: indexed.fileName,
+          totalPages: indexed.totalPages,
+          totalChars: indexed.totalChars,
+          isScanned: indexed.isScanned,
+          componenteCurricular: indexed.componenteCurricular,
+          anoLetivo: indexed.anoLetivo,
+          etapa: indexed.etapa,
+          parseDurationMs: indexed.parseDurationMs,
+          slices: indexed.slices,
+        };
+
+        if (wantStream) {
+          if (!res.writableEnded) {
+            res.write(`${JSON.stringify({ type: 'done', data: payload })}\n`);
+            res.end();
+          }
+          return;
+        }
+
+        return res.json(payload);
+      } catch (err: any) {
+        console.error('Erro ao inspecionar PDF do Currículo Priorizado:', err);
+        const message = err?.message || 'Não foi possível ler a estrutura de páginas deste PDF.';
+        if (wantStream && res.headersSent) {
+          if (!res.writableEnded) {
+            res.write(`${JSON.stringify({ type: 'error', error: message })}\n`);
+            res.end();
+          }
+          return;
+        }
+        return res.status(500).json({ error: message });
+      }
+    }
+  );
+
+  // Etapa 2 (instantânea, 100% local e sem IA): extrai 1 recorte (Ano/Série × Bimestre) diretamente
+  // das tabelas e coordenadas do PDF em cache para revisão manual ou publicação em lote.
+  app.post('/api/planning/extract-curriculum-slice', async (req: express.Request, res: express.Response) => {
+    try {
+      const { pdfToken, anoSerie, bimestre, anoLetivo, componenteCurricular } = req.body || {};
+      pruneIndexedPdfCache();
+      const indexed = pdfToken ? indexedPdfCache.get(String(pdfToken)) : undefined;
+      if (!indexed) {
+        return res.status(404).json({
+          error: 'A sessão de leitura deste PDF expirou. Selecione o arquivo novamente.',
+        });
+      }
+
+      // Renova TTL enquanto o usuário estiver revisando ou importando em lote
+      indexed.indexedAtMs = Date.now();
+
+      const extracted = extractSeducSliceNatively(
+        indexed,
+        anoSerie ? String(anoSerie) : undefined,
+        bimestre ? String(bimestre) : undefined,
+        anoLetivo ? Number(anoLetivo) : undefined,
+        componenteCurricular ? String(componenteCurricular) : undefined
+      );
+
+      return res.json(extracted);
+    } catch (err: any) {
+      console.error('Erro ao extrair recorte nativo do PDF:', err);
+      return res.status(500).json({
+        error: err?.message || 'Não foi possível extrair os dados deste recorte do PDF.',
+      });
+    }
+  });
+
+  // Rota binária direta para PDF (evita FileReader/Base64 no navegador e suporta arquivos maiores)
+  app.post(
+    '/api/planning/parse-prioritized-curriculum-pdf',
+    express.raw({ type: '*/*', limit: '50mb' }),
+    async (req: express.Request, res: express.Response) => {
+      const pdfBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      return handlePrioritizedCurriculumExtraction(
+        {
+          pdfBuffer,
+          fileName: String(req.query.fileName || 'guia-curriculo-priorizado.pdf'),
+          anoLetivo: req.query.anoLetivo,
+          bimestre: req.query.bimestre,
+          anoSerie: req.query.anoSerie,
+          componenteCurricular: req.query.componenteCurricular,
+        },
+        res
+      );
+    }
+  );
+
+  // Rota binária 100% local (sem IA) para extrair 1 aula do Material Digital (SEDUC-SP) em PDF
+  app.post(
+    '/api/planning/parse-material-digital',
+    express.raw({ type: '*/*', limit: '50mb' }),
+    async (req: express.Request, res: express.Response) => {
+      try {
+        const pdfBuffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (pdfBuffer.length === 0) {
+          return res.status(400).json({ error: 'Arquivo PDF do Material Digital vazio ou não recebido.' });
+        }
+        if (pdfBuffer.length > 50 * 1024 * 1024) {
+          return res.status(413).json({ error: 'O arquivo PDF excede o limite de 50 MB.' });
+        }
+
+        const fileName = String(req.query.fileName || 'material-digital.pdf').slice(0, 240);
+        const folderPath = String(req.query.folderPath || '').slice(0, 300);
+        const hints = {
+          anoSerie: req.query.anoSerie ? String(req.query.anoSerie).slice(0, 40) : undefined,
+          bimestre: req.query.bimestre ? String(req.query.bimestre).slice(0, 20) : undefined,
+          componenteCurricular: req.query.componenteCurricular
+            ? String(req.query.componenteCurricular).slice(0, 80)
+            : undefined,
+          aulaNumero: req.query.aulaNumero ? String(req.query.aulaNumero).slice(0, 10) : undefined,
+        };
+
+        const slides = await extractPdfSlidesForMaterialDigital(pdfBuffer);
+        const parsed = parseMaterialDigitalFromSlides(slides, fileName, folderPath, hints);
+
+        return res.json({
+          success: true,
+          ...parsed,
+        });
+      } catch (err: any) {
+        console.error('Erro ao processar PDF do Material Digital:', err);
+        return res.status(500).json({
+          error: err?.message || 'Não foi possível extrair os slides deste PDF do Material Digital.',
+        });
+      }
+    }
+  );
+
+  // Rota JSON para Excel/CSV/texto (ou base64)
+  app.post('/api/planning/parse-prioritized-curriculum', async (req: express.Request, res: express.Response) => {
+    const body = req.body || {};
+    return handlePrioritizedCurriculumExtraction(
+      {
+        pdfBase64: body.pdfBase64,
+        textContent: body.textContent,
+        fileName: body.fileName || 'guia-curriculo-priorizado.pdf',
+        anoLetivo: body.anoLetivo,
+        bimestre: body.bimestre,
+        anoSerie: body.anoSerie,
+        componenteCurricular: body.componenteCurricular,
+      },
+      res
+    );
+  });
+
+  // Assistente opcional de rascunho pedagógico baseado exclusivamente nos dados do Currículo Priorizado
+  const buildFallbackPlanningDraft = (docType: string, contexto: Record<string, any>) => {
+    const componente = String(contexto?.componenteCurricular || 'componente curricular').trim();
+    const serie = String(contexto?.anoSerie || contexto?.turmaNome || 'turma').trim();
+    const bimestre = String(contexto?.bimestre || 'bimestre').trim();
+
+    if (docType === 'plano_aula_quinzenal') {
+      const aulas: Array<Record<string, any>> = Array.isArray(contexto?.aulas) ? contexto.aulas : [];
+      const hasSaresp = aulas.some(a => a.cobrancaSaresp || a.descritorSaresp);
+      const hasSaeb = aulas.some(a => a.cobrancaSaeb || a.descritorSaeb);
+      const hasPp = aulas.some(a => a.cobrancaProvaPaulista || a.descritorProvaPaulista);
+      const extTags = [hasSaresp ? 'SARESP' : '', hasSaeb ? 'SAEB' : '', hasPp ? 'Prova Paulista' : ''].filter(Boolean);
+
+      return {
+        estrategias: [
+          `A) Sensibilização e conhecimentos prévios: acolhimento da turma, apresentação dos objetivos da quinzena em ${componente} (${serie}) e retomada dialogada.`,
+          `B) Problematização e análise guiada: leitura compartilhada e exploração do Material Digital SEDUC-SP e Livro do Estudante com perguntas disparadoras.`,
+          `C) Mediação ativa e prática colaborativa: resolução orientada de atividades em duplas/grupos com intervenção docente.`,
+          `D) Consolidação e verificação: socialização, registro síntese no caderno${extTags.length > 0 ? ` e questões comentadas no formato ${extTags.join('/')}` : ''}.`,
+        ].join('\n'),
+        avaliacao: `Verificação formativa contínua durante a mediação em sala, conferência dos registros no caderno e atividades vinculadas aos objetivos das ${aulas.length} aula(s) selecionadas${extTags.length > 0 ? ` (foco em ${extTags.join(', ')})` : ''}.`,
+        adaptacaoCurricular: `Rota Pedagógica Adaptada: comandos curtos passo a passo, apoio visual (esquemas e palavras-chave na lousa), agrupamento produtivo com colega monitor, tempo flexibilizado e verificação estruturada.`,
+        etapasPorAula: aulas.map((a, idx) => {
+          const num = String(a.aulaNumero || idx + 1);
+          const titulo = String(a.titulo || `Aula ${num}`).trim();
+          const objetivo = String(a.objetivos || `consolidar os conceitos centrais de ${titulo}`).trim();
+          return {
+            aulaNumero: num,
+            etapas: [
+              {
+                titulo: '1. Etapa de Sensibilização',
+                tempoSugerido: '5 minutos',
+                topicos: `• Acolhimento e apresentação do tema "${titulo}".\n• Pergunta disparadora na lousa para ativar conhecimentos prévios.`,
+              },
+              {
+                titulo: '2. Problematização e Análise',
+                tempoSugerido: '15 minutos',
+                topicos: `• Leitura orientada no Material Digital / Livro do Estudante.\n• Destaque dos conceitos ligados ao objetivo: ${objetivo}.`,
+              },
+              {
+                titulo: '3. Mediação e Prática Orientada',
+                tempoSugerido: '15 minutos',
+                topicos: `• Resolução guiada de atividade prática em duplas produtivas com acompanhamento docente.\n• Retomada imediata das dúvidas recorrentes.`,
+              },
+              {
+                titulo: '4. Consolidação e Verificação',
+                tempoSugerido: '10 minutos',
+                topicos: `• Correção coletiva dialogada e síntese no caderno.\n• Checagem rápida de compreensão ao final da aula.`,
+              },
+            ],
+          };
+        }),
+      };
+    }
+
+    const aulas: Array<Record<string, any>> = Array.isArray(contexto?.aulas) ? contexto.aulas : [];
+    return {
+      sugestoes: aulas.map((a, idx) => {
+        const num = String(a.aulaNumero || String(idx + 1).padStart(2, '0'));
+        const rawConteudo = String(a.conteudo || `Aula ${num}`).split('\n')[0].trim();
+        const shortTopic = rawConteudo.length > 110 ? `${rawConteudo.slice(0, 107)}...` : rawConteudo;
+        const focoList = [
+          a.focoSaresp ? 'SARESP' : '',
+          a.focoSaeb ? 'SAEB' : '',
+          a.focoProvaPaulista ? 'Prova Paulista' : '',
+        ].filter(Boolean);
+
+        return {
+          aulaNumero: num,
+          estrategiasDidaticas:
+            focoList.length > 0
+              ? `Aula dialogada com problematização sobre "${shortTopic}", leitura orientada e resolução comentada de questões no formato ${focoList.join('/')}.`
+              : `Aula dialogada e problematização sobre "${shortTopic}", leitura orientada, atividade prática em duplas e sistematização coletiva na lousa.`,
+          recursosPedagogicos:
+            String(a.recursosPedagogicos || '').trim() ||
+            (focoList.length > 0
+              ? `Material Digital SEDUC-SP, Livro do Estudante, lousa e itens de revisão (${focoList.join('/')}).`
+              : 'Material Digital SEDUC-SP, Livro do Estudante, caderno e lousa.'),
+          avaliacao:
+            String(a.avaliacao || '').trim() ||
+            `Verificação formativa da participação, registros no caderno e atividades sobre "${shortTopic}"${focoList.length > 0 ? ` (${focoList.join(' / ')})` : ''}.`,
+        };
+      }),
+    };
+  };
+
+  app.post('/api/planning/assist-draft', async (req: express.Request, res: express.Response) => {
+    syncDailyQuota();
+    const { docType, contexto, allowAi } = req.body || {};
+    if (!docType || !contexto) {
+      return res.status(400).json({ error: 'Tipo de documento e contexto curricular são obrigatórios.' });
+    }
+    if (!['plano_aula_quinzenal', 'plano_ensino'].includes(docType)) {
+      return res.status(400).json({ error: 'Tipo de documento inválido para rascunho assistido.' });
+    }
+
+    const sendFallback = () =>
+      res.json({
+        success: true,
+        mode: 'curricular_padrao',
+        draft: buildFallbackPlanningDraft(docType, contexto),
+      });
+
+    // Padrão 100% local (custo zero): só chama a API de IA se a escola tiver o plano de IA liberado pelo Master
+    if (allowAi !== true) {
+      return sendFallback();
+    }
+
+    try {
+      if (quotaTracker.isBlockedUntilNextDay || quotaTracker.requestsToday >= quotaTracker.maxFreeRequestsPerDay) {
+        return sendFallback();
+      }
+
+      const ai = getGeminiClient();
+      if (!ai) {
+        return sendFallback();
+      }
+
+      const saebApplicable = Boolean(contexto.saebApplicable);
+      const externalPolicyNote = saebApplicable
+        ? 'Avaliações externas aplicáveis a este componente: SARESP, SAEB (exclusivo de Língua Portuguesa e Matemática) e Prova Paulista.'
+        : 'Avaliações externas aplicáveis a este componente: SARESP e Prova Paulista. ATENÇÃO: NÃO mencione SAEB para este componente (SAEB aplica-se exclusivamente a Língua Portuguesa e Matemática).';
+
+      const pedagogicalSystemInstruction = [
+        'Você é um(a) Coordenador(a) Pedagógico(a) Sênior especialista em planejamento escolar da Educação Básica Brasileira e da Rede Estadual Paulista (SEDUC-SP / Programa Ensino Integral - PEI).',
+        'DIRETRIZES OBRIGATÓRIAS DE PLANEJAMENTO PEDAGÓGICO:',
+        '1. Alinhamento rigoroso à BNCC, ao Currículo Paulista, ao Guia do Currículo Priorizado e às diretrizes de avaliação formativa, recuperação contínua e Desenho Universal para a Aprendizagem (DUA).',
+        '2. REGRA ESTRITA ANTI-ALUCINAÇÃO: utilize EXCLUSIVAMENTE os conteúdos, aulas, aprendizagens essenciais, habilidades prévias e descritores fornecidos no contexto JSON. É proibido inventar códigos de habilidades, datas de provas, páginas de livros ou descritores inexistentes.',
+        '3. Praticidade e aplicabilidade real em sala de aula: evite jargões vazios, frases genéricas ou repetições mecânicas; escreva propostas concretas, claras e executáveis pelo professor.',
+        `4. ${externalPolicyNote}`,
+        '5. Responda sempre em português do Brasil culto, objetivo e ESTRITAMENTE no formato JSON solicitado pelo schema.',
+      ].join('\n');
+
+      let prompt = '';
+      let responseSchema: any = null;
+
+      if (docType === 'plano_aula_quinzenal') {
+        prompt = `TAREFA: Elaborar o detalhamento pedagógico completo do **PLANO DE AULA QUINZENAL (Padrão SEDUC-SP + DUA)** baseado EXCLUSIVAMENTE nas aulas e habilidades selecionadas.
+
+CONTEXTO CURRICULAR OFICIAL (ÚNICA FONTE DE VERDADE):
+- Componente Curricular: ${contexto.componenteCurricular || ''}
+- Ano/Série / Turma: ${contexto.turmaNome || contexto.anoSerie || ''}
+- Bimestre: ${contexto.bimestre || ''} | Quinzena: ${contexto.quinzenaNumero || ''}ª (${contexto.periodoData || 'período não informado'})
+- Número de aulas previstas: ${contexto.numeroAulasPrevistas || ''}
+- Aprendizagem Essencial: ${contexto.aprendizagemEssencial || ''}
+- Habilidades Prévias: ${contexto.habilidadesPrevias || JSON.stringify(contexto.habilidadesPreviasGuia || [])}
+- Aulas selecionadas: ${JSON.stringify(contexto.aulas || [])}
+
+DIRETRIZES POR CAMPO DO JSON:
+- estrategias: texto estruturado com itens A, B, C e D (A - Sensibilização e ativação de conhecimentos prévios; B - Problematização e análise orientada; C - Mediação ativa e prática colaborativa; D - Consolidação, sistematização e verificação) articulados especificamente às aulas da quinzena.
+- avaliacao: proposta objetiva de avaliação formativa e somativa alinhada aos objetivos das aulas selecionadas e aos descritores de avaliações externas presentes (SARESP/Prova Paulista${saebApplicable ? '/SAEB' : ''}), prevendo recuperação contínua.
+- adaptacaoCurricular: "Rota Pedagógica Adaptada" prática fundamentada no DUA (Desenho Universal para a Aprendizagem), com estratégias concretas de acesso (comandos fracionados, apoios visuais/esquemas, agrupamento produtivo, flexibilização de tempo e múltiplas formas de registro/expressão) respeitando a faixa etária da turma.
+- etapasPorAula: para CADA aula informada (preservando exatamente o mesmo aulaNumero e a mesma ordem), gere 5 etapas sequenciais que totalizem 50 minutos (alinhadas ao Material Digital quando presente no campo "materialDigital" da aula):
+  1. "1. Etapa de Sensibilização" ("5 minutos") — incorporar o "Para começar" / técnica ativa e níveis cognitivos (Grupo 1: Identificar / Grupo 2: Relacionar)
+  2. "2. Etapa de Conflito Cognitivo e Problematização" ("15 minutos") — problematização, vídeos/fontes do Material Digital e análise (Grupo 3: Analisar)
+  3. "3. Etapa de Mediação e Aprofundamento" ("15 minutos") — "Foco no conteúdo", "Pause e responda" e "Dinâmica de condução"
+  4. "4. Etapa de Consolidação e Aplicação Prática" ("10 minutos") — atividade exata de "Na prática" e correção coletiva
+  5. "5. Etapa de Encerramento" ("5 minutos") — síntese ("Encerramento"/"Resumo") e "Trilha de exercícios"
+  Em cada etapa, escreva em "topicos" 2 a 3 ações práticas com marcador "• " diretamente ligadas ao título, objetivo, Material Digital e descritor daquela aula.`;
+
+        responseSchema = {
+          type: Type.OBJECT,
+          properties: {
+            estrategias: { type: Type.STRING },
+            avaliacao: { type: Type.STRING },
+            adaptacaoCurricular: { type: Type.STRING },
+            etapasPorAula: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  aulaNumero: { type: Type.STRING },
+                  etapas: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        titulo: { type: Type.STRING },
+                        tempoSugerido: { type: Type.STRING },
+                        topicos: { type: Type.STRING },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        };
+      } else {
+        prompt = `TAREFA: Refinar e preencher as colunas operacionais do **PLANO DE ENSINO BIMESTRAL (Tabela Oficial de 6 Colunas — SEDUC-SP)** com foco em execução realista em sala de aula.
+
+CONTEXTO CURRICULAR OFICIAL (ÚNICA FONTE DE VERDADE):
+- Componente Curricular: ${contexto.componenteCurricular || ''}
+- Ano/Série / Turma: ${contexto.turmaNome || contexto.anoSerie || ''}
+- Bimestre: ${contexto.bimestre || ''} (${contexto.periodoInicio || ''} a ${contexto.periodoFim || ''})
+- Aprendizagens Essenciais do Guia: ${JSON.stringify(contexto.aprendizagensEssenciaisGuia || [])}
+- Aulas do Plano de Ensino: ${JSON.stringify(contexto.aulas || [])}
+
+DIRETRIZES PARA CADA AULA (retorne exatamente o mesmo aulaNumero para todas as aulas enviadas):
+- estrategiasDidaticas (1 a 2 frases objetivas): metodologia ativa adequada ao conteúdo daquela aula específica (ex.: problematização inicial, leitura orientada, análise de fontes/dados, resolução em duplas, sistematização); quando a aula tiver focoSaresp, ${saebApplicable ? 'focoSaeb, ' : ''}ou focoProvaPaulista, inclua explicitamente a prática/resolução comentada de itens nesse formato.
+- recursosPedagogicos (1 frase objetiva): aproveite os recursos já informados na aula e complemente com materiais coerentes (Material Digital SEDUC-SP, Livro do Estudante, lousa, fichas/esquemas, projetor).
+- avaliacao (1 a 2 frases objetivas): indique claramente COMO verificar se o objetivo daquela aula foi atingido (evidência observável de aprendizagem, registro, atividade prática ou checagem rápida), preservando os descritores de avaliações externas quando presentes.`;
+
+        responseSchema = {
+          type: Type.OBJECT,
+          properties: {
+            sugestoes: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  aulaNumero: { type: Type.STRING },
+                  estrategiasDidaticas: { type: Type.STRING },
+                  recursosPedagogicos: { type: Type.STRING },
+                  avaliacao: { type: Type.STRING },
+                },
+              },
+            },
+          },
+        };
+      }
+
+      const response = await callGeminiGenerateContent(ai, prompt, {
+        systemInstruction: pedagogicalSystemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema,
+      });
+
+      quotaTracker.requestsToday++;
+      const parsed = JSON.parse((response.text || '{}').trim());
+      return res.json({ success: true, mode: 'ia', draft: parsed });
+    } catch (err: any) {
+      console.warn('Assistente de planejamento recorreu ao gerador curricular local:', err?.status || err?.message || err);
+      return sendFallback();
     }
   });
 
   // --- VITE MIDDLEWARE SETUP ---
   if (process.env.NODE_ENV !== 'production') {
-    const vite = await createViteServer({
+    // Como o HMR está desabilitado neste ambiente, servimos um stub leve de /@vite/client
+    // que preserva a injeção de CSS (updateStyle/removeStyle) e createHotContext sem abrir WebSocket.
+    app.get('/@vite/client', (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(`
+const sheetsMap = new Map();
+let lastInsertedStyle;
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement('afterend', style);
+    }
+    lastInsertedStyle = style;
+  } else {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function injectQuery(url, queryToInject) {
+  if (!url || (url[0] !== '.' && url[0] !== '/')) return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return \`\${pathname}?\${queryToInject}\${search ? '&' + search.slice(1) : ''}\${hash || ''}\`;
+}
+export class ErrorOverlay extends HTMLElement {}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+`);
+    });
+
+    const vitePromise = createViteServer({
       server: {
         middlewareMode: true,
         hmr: false,
+        ws: false,
         watch: null,
       },
       appType: 'spa',
     });
-    app.use(vite.middlewares);
+
+    app.use((req, res, next) => {
+      vitePromise
+        .then(vite => vite.middlewares(req, res, next))
+        .catch(next);
+    });
+
+    const httpServer = app.listen(PORT, HOST, () => {
+      console.log(`[Busca Ativa Escolar] Servidor rodando em http://localhost:${PORT}`);
+    });
+
+    httpServer.on('error', (err) => {
+      console.error('Erro ao iniciar servidor HTTP:', err);
+      process.exit(1);
+    });
+
+    const shutdown = () => {
+      httpServer.close(() => {
+        vitePromise
+          .then(vite => vite.close())
+          .catch(() => {})
+          .finally(() => process.exit(0));
+      });
+    };
+    process.once('SIGTERM', shutdown);
+    process.once('SIGINT', shutdown);
+
+    await vitePromise;
+    return;
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
@@ -1650,11 +2730,17 @@ REGRAS ESTRITAS DE FIDELIDADE (ZERO ALUCINAÇÃO):
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, HOST, () => {
     console.log(`[Busca Ativa Escolar] Servidor rodando em http://localhost:${PORT}`);
+  });
+
+  httpServer.on('error', (err) => {
+    console.error('Erro ao iniciar servidor HTTP:', err);
+    process.exit(1);
   });
 }
 
 startServer().catch(err => {
   console.error('Falha crítica ao iniciar servidor:', err);
+  process.exit(1);
 });
