@@ -712,6 +712,11 @@ export const firestoreService = {
     stageLabel?: string;
     errorCode?: string;
     errorDetails?: string;
+    attemptedLinkInfo?: {
+      role?: string;
+      schoolId?: string;
+      linkedFromId?: string;
+    };
   }> {
     const trimmedRawEmail = (rawEmail || '').trim();
     const normalizedEmail = normalizeEmail(trimmedRawEmail).trim().toLowerCase();
@@ -736,22 +741,45 @@ export const firestoreService = {
       photoURL && photoURL.trim().length > 0 && photoURL.trim().length <= 500
         ? photoURL.trim()
         : undefined;
-    const roleLabelFor = (role: UserAccount['role']): string => {
+    const roleLabelFor = (role: string): string => {
       switch (role) {
         case 'super_admin': return 'Proprietário / Admin Universal (SaaS)';
         case 'admin_escola':
         case 'admin': return 'Administrador da Unidade Escolar';
-        case 'gestao_paac': return 'Coordenação Pedagógica / PAAC';
+        case 'gestao_paac':
+        case 'gestao': return 'Coordenação Pedagógica / PAAC';
         case 'aoe': return 'Agente de Organização Escolar (AOE)';
         case 'professor': return 'Professor(a) / Docente';
         default: return 'Usuário Escolar';
       }
     };
 
+    const isFirestoreTimestampLike = (val: unknown): boolean =>
+      val !== null &&
+      typeof val === 'object' &&
+      (typeof (val as any).toDate === 'function' ||
+        (typeof (val as any).seconds === 'number' && typeof (val as any).nanoseconds === 'number'));
+
+    const stripNullUndefinedAndTimestamps = (obj: Record<string, any>): Record<string, any> => {
+      const cleaned: Record<string, any> = {};
+      for (const [key, value] of Object.entries(obj)) {
+        if (value === undefined || value === null || isFirestoreTimestampLike(value)) continue;
+        cleaned[key] = value;
+      }
+      return cleaned;
+    };
+
     const isAccountActive = (data: Partial<UserAccount>): boolean =>
       data.active !== false && data.ativo !== false;
 
     let currentStage: 'read_uid' | 'bootstrap_master' | 'query_email' | 'link_uid' = 'read_uid';
+    let attemptedLinkInfo:
+      | {
+          role?: string;
+          schoolId?: string;
+          linkedFromId?: string;
+        }
+      | undefined;
 
     try {
       // 1. Verifica se já existe documento /users/{uid} vinculado ao usuário autenticado
@@ -801,7 +829,7 @@ export const firestoreService = {
           lastLogin: nowIso,
         };
         // Atualiza apenas campos permitidos em isSelfSafeLoginUpdate (['uid', 'lastLogin', 'email', 'name', 'photoURL', 'updatedAt'])
-        await setDoc(uidRef, sanitizeForFirestore(safeLoginPatch), { merge: true }).catch(err => {
+        await setDoc(uidRef, stripNullUndefinedAndTimestamps(safeLoginPatch), { merge: true }).catch(err => {
           console.warn('Aviso ao atualizar metadados de login em /users/{uid}:', err);
         });
         invalidateCollectionCache('users');
@@ -823,11 +851,19 @@ export const firestoreService = {
           active: true,
           ativo: true,
           isUniversal: true,
+          weeklyLimit: 0,
+          disciplines: [],
           createdAt: nowIso,
           updatedAt: nowIso,
           lastLogin: nowIso,
         };
-        await setDoc(uidRef, sanitizeForFirestore(masterUser), { merge: true });
+        const cleanMasterPayload = stripNullUndefinedAndTimestamps(masterUser as Record<string, any>);
+        attemptedLinkInfo = {
+          role: String(cleanMasterPayload.role ?? ''),
+          schoolId: String(cleanMasterPayload.schoolId ?? ''),
+          linkedFromId: '',
+        };
+        await setDoc(uidRef, cleanMasterPayload, { merge: true });
         invalidateCollectionCache('users');
         return { authorized: true, user: masterUser, linkedNow: true };
       }
@@ -866,20 +902,40 @@ export const firestoreService = {
 
       const preMatch = activeMatches[0];
       const preData = preMatch.data as Record<string, any>;
-      const isFirestoreTimestampLike = (val: unknown): boolean =>
-        val !== null &&
-        typeof val === 'object' &&
-        (typeof (val as any).toDate === 'function' ||
-          (typeof (val as any).seconds === 'number' && typeof (val as any).nanoseconds === 'number'));
 
+      const rawWeeklyLimitStr =
+        preData.weeklyLimit !== undefined && preData.weeklyLimit !== null
+          ? String(preData.weeklyLimit).trim()
+          : '';
       const parsedWeeklyLimit =
-        preData.weeklyLimit !== undefined && preData.weeklyLimit !== null && Number.isFinite(Number(preData.weeklyLimit))
-          ? Number(preData.weeklyLimit)
+        rawWeeklyLimitStr !== '' && Number.isFinite(Number(rawWeeklyLimitStr))
+          ? Number(rawWeeklyLimitStr)
+          : 0;
+
+      const rawAnoLetivoStr =
+        preData.anoLetivo !== undefined && preData.anoLetivo !== null
+          ? String(preData.anoLetivo).trim()
+          : '';
+      const parsedAnoLetivoCandidate =
+        rawAnoLetivoStr !== '' && Number.isFinite(Number(rawAnoLetivoStr))
+          ? Number(rawAnoLetivoStr)
           : undefined;
       const parsedAnoLetivo =
-        preData.anoLetivo !== undefined && preData.anoLetivo !== null && Number.isFinite(Number(preData.anoLetivo))
-          ? Number(preData.anoLetivo)
+        parsedAnoLetivoCandidate !== undefined &&
+        parsedAnoLetivoCandidate >= 2020 &&
+        parsedAnoLetivoCandidate <= 2100
+          ? parsedAnoLetivoCandidate
           : undefined;
+
+      const resolvedDisciplines: string[] = Array.isArray(preData.disciplines)
+        ? preData.disciplines
+            .filter((item: unknown): item is string => typeof item === 'string' && item.trim().length > 0)
+            .map((item: string) => item.trim())
+            .slice(0, 40)
+        : [];
+
+      const resolvedRole =
+        typeof preData.role === 'string' ? preData.role.trim() : String(preMatch.data.role || '');
       const resolvedSchoolId =
         typeof preData.schoolId === 'string' ? preData.schoolId.trim().slice(0, 100) : '';
       const resolvedCreatedAt =
@@ -902,7 +958,7 @@ export const firestoreService = {
           : undefined);
       const resolvedRoleLabel = (
         (typeof preData.roleLabel === 'string' && preData.roleLabel.trim()) ||
-        roleLabelFor(preMatch.data.role)
+        roleLabelFor(resolvedRole)
       ).slice(0, 120);
 
       const rawLinkedPayload: Record<string, any> = {
@@ -912,13 +968,15 @@ export const firestoreService = {
         email: normalizedEmail,
         username: resolvedUsername,
         name: resolvedName,
-        role: preMatch.data.role,
+        role: resolvedRole,
         roleLabel: resolvedRoleLabel,
         schoolId: resolvedSchoolId,
         active: true,
         ativo: true,
         isAeeSpecialist: Boolean(preData.isAeeSpecialist),
         isUniversal: Boolean(preData.isUniversal),
+        weeklyLimit: parsedWeeklyLimit,
+        disciplines: resolvedDisciplines,
         createdAt: resolvedCreatedAt,
         updatedAt: nowIso,
         lastLogin: nowIso,
@@ -940,26 +998,21 @@ export const firestoreService = {
       if (typeof preData.renovadoEm === 'string' && preData.renovadoEm.trim()) {
         rawLinkedPayload.renovadoEm = preData.renovadoEm.trim().slice(0, 60);
       }
-      if (parsedWeeklyLimit !== undefined) rawLinkedPayload.weeklyLimit = parsedWeeklyLimit;
       if (parsedAnoLetivo !== undefined) rawLinkedPayload.anoLetivo = parsedAnoLetivo;
-      if (Array.isArray(preData.disciplines)) {
-        rawLinkedPayload.disciplines = preData.disciplines
-          .filter((item: unknown): item is string => typeof item === 'string')
-          .slice(0, 40);
-      }
 
-      // Remove qualquer campo com valor undefined ou Timestamp antes de chamar setDoc
-      const cleanLinkedPayload: Record<string, any> = {};
-      for (const [k, v] of Object.entries(rawLinkedPayload)) {
-        if (v === undefined || isFirestoreTimestampLike(v)) continue;
-        cleanLinkedPayload[k] = v;
-      }
-
+      // Remove qualquer chave undefined, null ou Timestamp antes de executar setDoc
+      const cleanLinkedPayload = stripNullUndefinedAndTimestamps(rawLinkedPayload);
       const linkedUser = cleanLinkedPayload as UserAccount;
+
+      attemptedLinkInfo = {
+        role: String(cleanLinkedPayload.role ?? ''),
+        schoolId: String(cleanLinkedPayload.schoolId ?? ''),
+        linkedFromId: String(cleanLinkedPayload.linkedFromId ?? ''),
+      };
 
       // Etapa 3A: Grava e AGUARDA a criação definitiva de /users/{uid} ANTES de qualquer vínculo ou log em audit_logs
       currentStage = 'link_uid';
-      await setDoc(uidRef, sanitizeForFirestore(cleanLinkedPayload));
+      await setDoc(uidRef, cleanLinkedPayload);
 
       // Etapa 3B: Marca o vínculo no documento provisório de pré-cadastro (sem deleteDoc; limpeza exclusiva do Admin)
       if (preMatch.id && preMatch.id !== uid) {
@@ -1010,6 +1063,7 @@ export const firestoreService = {
         stageLabel: STAGE_LABELS[currentStage],
         errorCode: rawCode || currentStage,
         errorDetails: `${currentStage}: ${rawMsg}`,
+        attemptedLinkInfo,
       };
     }
   },

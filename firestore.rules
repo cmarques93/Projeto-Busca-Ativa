@@ -92,12 +92,12 @@ service cloud.firestore {
 
     function isValidRole(role) {
       return role is string
-        && role in ['super_admin', 'admin_escola', 'admin', 'gestao_paac', 'aoe', 'professor'];
+        && role in ['super_admin', 'admin_escola', 'admin', 'gestao_paac', 'gestao', 'aoe', 'professor'];
     }
 
     function isSchoolAssignableRole(role) {
       return role is string
-        && role in ['admin_escola', 'admin', 'gestao_paac', 'aoe', 'professor'];
+        && role in ['admin_escola', 'admin', 'gestao_paac', 'gestao', 'aoe', 'professor'];
     }
 
     // =========================================================================
@@ -116,14 +116,11 @@ service cloud.firestore {
       return get(userDocPath()).data;
     }
 
-    // Suporta active e ativo (exige ao menos um true e nenhum explicitamente false)
+    // Suporta active e ativo (aceita null/ausente desde que ao menos um seja true e nenhum explicitamente false)
     function isRecordActive(data) {
-      return (
-        (('active' in data) && data.active == true)
-        || (('ativo' in data) && data.ativo == true)
-      )
-      && (!('active' in data) || data.active == true)
-      && (!('ativo' in data) || data.ativo == true);
+      return ((('active' in data) && data.active == true) || (('ativo' in data) && data.ativo == true))
+        && (!('active' in data) || data.active != false)
+        && (!('ativo' in data) || data.ativo != false);
     }
 
     function isMasterAdmin() {
@@ -176,7 +173,7 @@ service cloud.firestore {
     function isGestaoOf(schoolId) {
       return isValidId(schoolId) && (
         isMasterAdmin()
-        || (isActiveStaff() && userSchoolId() == schoolId && userRole() in ['admin', 'admin_escola', 'gestao_paac', 'super_admin'])
+        || (isActiveStaff() && userSchoolId() == schoolId && userRole() in ['admin', 'admin_escola', 'gestao_paac', 'gestao', 'super_admin'])
       );
     }
 
@@ -666,6 +663,7 @@ service cloud.firestore {
           )
           || isSelfSafeLoginUpdate(userId)
           || isSelfPreRegistrationLinkUpdate(userId)
+          || canSelfLinkPreRegisteredUser(userId, incoming())
         );
 
       allow delete: if isVerifiedUser()
@@ -1193,7 +1191,7 @@ service cloud.firestore {
       allow list: if isMasterAdmin()
         || (
           isActiveStaff()
-          && userRole() in ['admin', 'admin_escola', 'gestao_paac']
+          && userRole() in ['admin', 'admin_escola', 'gestao_paac', 'gestao']
           && userSchoolId() != ''
           && resource.data.schoolId == userSchoolId()
         );

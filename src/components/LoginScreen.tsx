@@ -34,6 +34,9 @@ interface LoginErrorDiagnostic {
   databaseId: string;
   stage: string;
   errorCode?: string;
+  attemptedRole?: string;
+  attemptedSchoolId?: string;
+  attemptedLinkedFromId?: string;
 }
 
 interface LoginScreenProps {
@@ -59,13 +62,21 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     message: string,
     emailRead: string,
     stage: string,
-    errorCode?: string
+    errorCode?: string,
+    attemptedLinkInfo?: {
+      role?: string;
+      schoolId?: string;
+      linkedFromId?: string;
+    }
   ): LoginErrorDiagnostic => ({
     message,
     emailRead: emailRead || '(não informado pelo Google)',
     databaseId: getConnectedFirestoreDatabaseId(),
     stage,
     errorCode,
+    attemptedRole: attemptedLinkInfo?.role,
+    attemptedSchoolId: attemptedLinkInfo?.schoolId,
+    attemptedLinkedFromId: attemptedLinkInfo?.linkedFromId,
   });
 
   const completeAuthorizedSignIn = async (fbUser: FirebaseUser) => {
@@ -89,6 +100,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     setInfoMessage('Validando credenciais institucionais...');
 
     let activeStage = 'leitura do vínculo em users/{uid}';
+    let lastAttemptedLinkInfo:
+      | {
+          role?: string;
+          schoolId?: string;
+          linkedFromId?: string;
+        }
+      | undefined;
 
     try {
       // Passos B, C e D:
@@ -115,7 +133,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               `Falha de permissão ao consultar ou vincular o cadastro no banco de dados (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules atualizado foi publicado no banco Firestore correto.`,
               rawEmail,
               failedStage,
-              resolution.errorCode || 'permission-denied'
+              resolution.errorCode || 'permission-denied',
+              resolution.attemptedLinkInfo
             )
           );
         } else if (resolution.reason === 'connection_error' || resolution.reason === 'error') {
@@ -124,7 +143,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               `Falha de conexão ou banco incorreto ao consultar cadastro no banco (${resolution.errorCode || 'erro de comunicação'}). Verifique a internet e a configuração do banco Firestore em produção.`,
               rawEmail,
               failedStage,
-              resolution.errorCode
+              resolution.errorCode,
+              resolution.attemptedLinkInfo
             )
           );
         } else if (resolution.reason === 'inactive') {
@@ -133,7 +153,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               `O e-mail ${normalizedEmail} foi localizado, mas está inativo no sistema. Solicite à direção ou coordenação a reativação do acesso.`,
               rawEmail,
               failedStage,
-              'account-inactive'
+              'account-inactive',
+              resolution.attemptedLinkInfo
             )
           );
         } else {
@@ -142,7 +163,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               `E-mail não encontrado na lista da escola (${normalizedEmail}). Solicite à gestão o cadastro deste e-mail Google no Gerenciador Central → Usuários.`,
               rawEmail,
               failedStage,
-              'not-registered'
+              'not-registered',
+              resolution.attemptedLinkInfo
             )
           );
         }
@@ -150,6 +172,11 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       }
 
       const account = resolution.user;
+      lastAttemptedLinkInfo = {
+        role: String(account.role ?? ''),
+        schoolId: String(account.schoolId ?? ''),
+        linkedFromId: String(account.linkedFromId ?? ''),
+      };
       const isSuperAdmin = account.role === 'super_admin' || account.isUniversal === true;
 
       // Passo E.1: Somente APÓS /users/{uid} estar gravado no banco, carrega os dados da escola (/schools/{schoolId})
@@ -258,7 +285,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             'Falha de permissão ao consultar ou gravar dados no Firestore (permission-denied). Verifique as regras publicadas e o vínculo da escola.',
             rawEmail,
             activeStage,
-            rawCode || 'permission-denied'
+            rawCode || 'permission-denied',
+            lastAttemptedLinkInfo
           )
         );
       } else {
@@ -267,7 +295,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             `Falha de conexão ao consultar cadastro no banco (${rawCode || 'erro inesperado'}). Tente novamente em instantes.`,
             rawEmail,
             activeStage,
-            rawCode || 'unknown-error'
+            rawCode || 'unknown-error',
+            lastAttemptedLinkInfo
           )
         );
       }
@@ -416,6 +445,24 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     <span className="font-bold">Erro na etapa:</span> {errorDiagnostic.stage}
                     {errorDiagnostic.errorCode ? ` (${errorDiagnostic.errorCode})` : ''}
                   </p>
+                  {(errorDiagnostic.attemptedRole !== undefined ||
+                    errorDiagnostic.attemptedSchoolId !== undefined ||
+                    errorDiagnostic.attemptedLinkedFromId !== undefined) && (
+                    <>
+                      <p className="break-all">
+                        <span className="font-bold">role tentado:</span>{' '}
+                        {errorDiagnostic.attemptedRole || '(vazio)'}
+                      </p>
+                      <p className="break-all">
+                        <span className="font-bold">schoolId tentado:</span>{' '}
+                        {errorDiagnostic.attemptedSchoolId || '(vazio)'}
+                      </p>
+                      <p className="break-all">
+                        <span className="font-bold">linkedFromId tentado:</span>{' '}
+                        {errorDiagnostic.attemptedLinkedFromId || '(vazio)'}
+                      </p>
+                    </>
+                  )}
                 </div>
               </div>
             </div>
