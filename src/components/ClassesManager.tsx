@@ -158,6 +158,42 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
   const [isNewClassModalOpen, setIsNewClassModalOpen] = useState(false);
   const [isSedImportOpen, setIsSedImportOpen] = useState(false);
 
+  // Fechar modais de Turmas e Estudantes ao pressionar Esc
+  React.useEffect(() => {
+    const hasOpenModal = Boolean(
+      editingStudent ||
+        studentToDelete ||
+        studentToTransfer ||
+        studentToReactivate ||
+        classToDelete ||
+        editingClass ||
+        isNewClassModalOpen
+    );
+    if (!hasOpenModal) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (editingStudent) setEditingStudent(null);
+      else if (studentToDelete) setStudentToDelete(null);
+      else if (studentToTransfer) setStudentToTransfer(null);
+      else if (studentToReactivate) setStudentToReactivate(null);
+      else if (classToDelete) setClassToDelete(null);
+      else if (editingClass) setEditingClass(null);
+      else if (isNewClassModalOpen) setIsNewClassModalOpen(false);
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    editingStudent,
+    studentToDelete,
+    studentToTransfer,
+    studentToReactivate,
+    classToDelete,
+    editingClass,
+    isNewClassModalOpen,
+  ]);
+
   // Usuários cadastrados da unidade escolar para seleção de tutores
   const [registeredUsers, setRegisteredUsers] = useState<UserAccount[]>(() => {
     return storageService.getUsers(storageService.getActiveSchoolId(), activeYear);
@@ -1625,22 +1661,25 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
 
       {/* MODAL 1: EDITAR ESTUDANTE (Master & Gestão) */}
       {editingStudent && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl border border-slate-200 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                <Edit className="w-5 h-5 text-indigo-600" />
-                <h3 className="text-base font-bold text-slate-900">Editar Estudante</h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm">
+          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto">
+            <div className="shrink-0 px-4 py-3.5 sm:px-6 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-2 bg-white">
+              <div className="flex items-center gap-2 min-w-0">
+                <Edit className="w-5 h-5 text-indigo-600 shrink-0" />
+                <h3 className="text-base font-bold text-slate-900 truncate">Editar Estudante</h3>
               </div>
               <button
+                type="button"
                 onClick={() => setEditingStudent(null)}
-                className="text-slate-400 hover:text-slate-600 p-1"
+                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer shrink-0"
+                aria-label="Fechar modal"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveStudentEdit} className="space-y-4 mt-4">
+            <form onSubmit={handleSaveStudentEdit} className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
               <div>
                 <label className="text-xs font-semibold text-slate-700 block mb-1">Nome Completo</label>
                 <input
@@ -1652,7 +1691,7 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="text-xs font-semibold text-slate-700 block mb-1">RA (Registro do Aluno)</label>
                   <input
@@ -1772,7 +1811,7 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
                 )}
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="text-xs font-semibold text-slate-700 block mb-1">Nome do Responsável</label>
                   <input
@@ -1826,7 +1865,7 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="text-xs font-semibold text-slate-700 block mb-1">Parentesco</label>
                   <input
@@ -1853,24 +1892,26 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
                 </div>
               </div>
 
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Endereço Residencial</label>
-                <input
-                  type="text"
-                  value={editingStudent.address || ''}
-                  onChange={e => setEditingStudent({ ...editingStudent, address: e.target.value })}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">Endereço Residencial</label>
+                  <input
+                    type="text"
+                    value={editingStudent.address || ''}
+                    onChange={e => setEditingStudent({ ...editingStudent, address: e.target.value })}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
 
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Bairro</label>
-                <input
-                  type="text"
-                  value={editingStudent.neighborhood || ''}
-                  onChange={e => setEditingStudent({ ...editingStudent, neighborhood: e.target.value })}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
-                />
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">Bairro</label>
+                  <input
+                    type="text"
+                    value={editingStudent.neighborhood || ''}
+                    onChange={e => setEditingStudent({ ...editingStudent, neighborhood: e.target.value })}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
               </div>
 
               <div>
@@ -1960,17 +2001,19 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
                 );
               })()}
 
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              </div>
+
+              <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
                 <button
                   type="button"
                   onClick={() => setEditingStudent(null)}
-                  className="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg font-medium transition-colors"
+                  className="px-4 py-2 text-sm text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg font-medium transition-colors cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-sm bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-semibold shadow-xs transition-colors"
+                  className="px-4 py-2 text-sm bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-semibold shadow-xs transition-colors cursor-pointer"
                 >
                   Salvar Alterações
                 </button>
@@ -1982,29 +2025,31 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
 
       {/* MODAL 2: CONFIRMAÇÃO DE EXCLUSÃO DE ESTUDANTE */}
       {studentToDelete && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
-            <div className="w-12 h-12 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center mx-auto mb-3">
-              <Trash2 className="w-6 h-6" />
-            </div>
-            <h3 className="text-base font-bold text-slate-900 text-center">
-              {studentToDelete.status === 'transferido'
-                ? 'Remover Registro da Sessão de Transferidos?'
-                : 'Excluir ou Transferir Estudante?'}
-            </h3>
-            <p className="text-xs sm:text-sm text-slate-600 text-center mt-2 leading-relaxed">
-              Você selecionou <strong className="text-slate-900">{studentToDelete.name}</strong> (RA: {studentToDelete.ra}) da turma {studentToDelete.className}.
-            </p>
-            <div className="bg-amber-50 border border-amber-200 p-3 rounded-lg text-xs text-amber-900 mt-3">
-              <strong>Preservação de Histórico:</strong> Todos os registros anteriores de chamadas, faltas, alertas, ocorrências e casos de busca ativa permanecerão salvos no sistema para consultas futuras da escola.
-              {studentToDelete.status !== 'transferido' && (
-                <span className="block mt-1">
-                  Se o aluno mudou de escola, prefira usar <strong>"Transferir para Arquivo"</strong> para mantê-lo visível na aba de Estudantes Transferidos.
-                </span>
-              )}
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm">
+          <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto">
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+              <div className="w-12 h-12 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center mx-auto mb-3">
+                <Trash2 className="w-6 h-6" />
+              </div>
+              <h3 className="text-base font-bold text-slate-900 text-center">
+                {studentToDelete.status === 'transferido'
+                  ? 'Remover Registro da Sessão de Transferidos?'
+                  : 'Excluir ou Transferir Estudante?'}
+              </h3>
+              <p className="text-xs sm:text-sm text-slate-600 text-center mt-2 leading-relaxed">
+                Você selecionou <strong className="text-slate-900">{studentToDelete.name}</strong> (RA: {studentToDelete.ra}) da turma {studentToDelete.className}.
+              </p>
+              <div className="bg-amber-50 border border-amber-200 p-3 rounded-lg text-xs text-amber-900 mt-3">
+                <strong>Preservação de Histórico:</strong> Todos os registros anteriores de chamadas, faltas, alertas, ocorrências e casos de busca ativa permanecerão salvos no sistema para consultas futuras da escola.
+                {studentToDelete.status !== 'transferido' && (
+                  <span className="block mt-1">
+                    Se o aluno mudou de escola, prefira usar <strong>&quot;Transferir para Arquivo&quot;</strong> para mantê-lo visível na aba de Estudantes Transferidos.
+                  </span>
+                )}
+              </div>
             </div>
 
-            <div className="flex flex-col gap-2 mt-5">
+            <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex flex-col gap-2">
               {studentToDelete.status !== 'transferido' && (
                 <button
                   type="button"
@@ -2020,16 +2065,18 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
                 </button>
               )}
 
-              <div className="flex items-center justify-center gap-3 mt-1">
+              <div className="flex items-center justify-end gap-3">
                 <button
+                  type="button"
                   onClick={() => setStudentToDelete(null)}
-                  className="flex-1 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+                  className="px-4 py-2 text-sm font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
+                  type="button"
                   onClick={handleConfirmDeleteStudent}
-                  className="flex-1 px-4 py-2 text-sm font-semibold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow-xs transition-colors cursor-pointer"
+                  className="px-4 py-2 text-sm font-semibold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow-xs transition-colors cursor-pointer"
                 >
                   Confirmar Exclusão
                 </button>
@@ -2041,71 +2088,75 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
 
       {/* MODAL 2B: TRANSFERIR ESTUDANTE PARA SESSÃO DE TRANSFERIDOS */}
       {studentToTransfer && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                <ArrowRightLeft className="w-5 h-5 text-amber-600" />
-                <h3 className="text-base font-bold text-slate-900">Registrar Transferência</h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm">
+          <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto">
+            <div className="shrink-0 px-4 py-3.5 sm:px-6 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <ArrowRightLeft className="w-5 h-5 text-amber-600 shrink-0" />
+                <h3 className="text-base font-bold text-slate-900 truncate">Registrar Transferência</h3>
               </div>
               <button
+                type="button"
                 onClick={() => setStudentToTransfer(null)}
-                className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
+                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer shrink-0"
+                aria-label="Fechar modal"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleConfirmTransferStudent} className="space-y-4 mt-4">
-              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs">
-                <div className="font-bold text-slate-900">{studentToTransfer.name}</div>
-                <div className="text-slate-500 mt-0.5">
-                  RA: <strong className="text-slate-700">{studentToTransfer.ra}</strong> • Turma atual: <strong className="text-slate-700">{studentToTransfer.className}</strong>
+            <form onSubmit={handleConfirmTransferStudent} className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs">
+                  <div className="font-bold text-slate-900">{studentToTransfer.name}</div>
+                  <div className="text-slate-500 mt-0.5">
+                    RA: <strong className="text-slate-700">{studentToTransfer.ra}</strong> • Turma atual: <strong className="text-slate-700">{studentToTransfer.className}</strong>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">Data da Transferência</label>
+                  <input
+                    type="date"
+                    required
+                    value={transferDate}
+                    onChange={e => setTransferDate(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">Escola / Município de Destino (opcional)</label>
+                  <input
+                    type="text"
+                    placeholder="Ex: EE João Paulo II / Mudança de cidade"
+                    value={transferDestination}
+                    onChange={e => setTransferDestination(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">Observação / Motivo (opcional)</label>
+                  <textarea
+                    rows={2}
+                    placeholder="Informações úteis para consultas futuras da secretaria..."
+                    value={transferReason}
+                    onChange={e => setTransferReason(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-500"
+                  />
+                </div>
+
+                <div className="bg-amber-50 border border-amber-200 p-3 rounded-lg text-[11px] text-amber-900">
+                  O estudante sairá da chamada diária e dos indicadores ativos, mas continuará acessível na aba <strong>Estudantes Transferidos</strong> com todo o histórico preservado.
                 </div>
               </div>
 
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Data da Transferência</label>
-                <input
-                  type="date"
-                  required
-                  value={transferDate}
-                  onChange={e => setTransferDate(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-500"
-                />
-              </div>
-
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Escola / Município de Destino (opcional)</label>
-                <input
-                  type="text"
-                  placeholder="Ex: EE João Paulo II / Mudança de cidade"
-                  value={transferDestination}
-                  onChange={e => setTransferDestination(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-500"
-                />
-              </div>
-
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Observação / Motivo (opcional)</label>
-                <textarea
-                  rows={2}
-                  placeholder="Informações úteis para consultas futuras da secretaria..."
-                  value={transferReason}
-                  onChange={e => setTransferReason(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-500"
-                />
-              </div>
-
-              <div className="bg-amber-50 border border-amber-200 p-3 rounded-lg text-[11px] text-amber-900">
-                O estudante sairá da chamada diária e dos indicadores ativos, mas continuará acessível na aba <strong>Estudantes Transferidos</strong> com todo o histórico preservado.
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
                 <button
                   type="button"
                   onClick={() => setStudentToTransfer(null)}
-                  className="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg font-medium transition-colors cursor-pointer"
+                  className="px-4 py-2 text-sm text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg font-medium transition-colors cursor-pointer"
                 >
                   Cancelar
                 </button>
@@ -2123,54 +2174,58 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
 
       {/* MODAL 2C: REATIVAR / REMATRICULAR ESTUDANTE TRANSFERIDO */}
       {studentToReactivate && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                <RotateCcw className="w-5 h-5 text-emerald-600" />
-                <h3 className="text-base font-bold text-slate-900">Reativar / Rematricular Estudante</h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm">
+          <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto">
+            <div className="shrink-0 px-4 py-3.5 sm:px-6 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <RotateCcw className="w-5 h-5 text-emerald-600 shrink-0" />
+                <h3 className="text-base font-bold text-slate-900 truncate">Reativar / Rematricular Estudante</h3>
               </div>
               <button
+                type="button"
                 onClick={() => setStudentToReactivate(null)}
-                className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer"
+                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer shrink-0"
+                aria-label="Fechar modal"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleConfirmReactivateStudent} className="space-y-4 mt-4">
-              <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs">
-                <div className="font-bold text-slate-900">{studentToReactivate.name}</div>
-                <div className="text-slate-500 mt-0.5">
-                  RA: <strong className="text-slate-700">{studentToReactivate.ra}</strong> • Turma anterior: <strong className="text-slate-700">{studentToReactivate.previousClassName || studentToReactivate.className}</strong>
+            <form onSubmit={handleConfirmReactivateStudent} className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
+                <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs">
+                  <div className="font-bold text-slate-900">{studentToReactivate.name}</div>
+                  <div className="text-slate-500 mt-0.5">
+                    RA: <strong className="text-slate-700">{studentToReactivate.ra}</strong> • Turma anterior: <strong className="text-slate-700">{studentToReactivate.previousClassName || studentToReactivate.className}</strong>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">Turma de Destino para Rematrícula</label>
+                  <select
+                    required
+                    value={reactivateClassId}
+                    onChange={e => setReactivateClassId(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-emerald-500 bg-white"
+                  >
+                    {classes.map(c => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.id})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="bg-emerald-50 border border-emerald-200 p-3 rounded-lg text-[11px] text-emerald-900">
+                  O estudante retornará imediatamente para as chamadas diárias e listagens ativas da turma selecionada, mantendo todo o histórico anterior.
                 </div>
               </div>
 
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Turma de Destino para Rematrícula</label>
-                <select
-                  required
-                  value={reactivateClassId}
-                  onChange={e => setReactivateClassId(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-emerald-500 bg-white"
-                >
-                  {classes.map(c => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} ({c.id})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="bg-emerald-50 border border-emerald-200 p-3 rounded-lg text-[11px] text-emerald-900">
-                O estudante retornará imediatamente para as chamadas diárias e listagens ativas da turma selecionada, mantendo todo o histórico anterior.
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
                 <button
                   type="button"
                   onClick={() => setStudentToReactivate(null)}
-                  className="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg font-medium transition-colors cursor-pointer"
+                  className="px-4 py-2 text-sm text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg font-medium transition-colors cursor-pointer"
                 >
                   Cancelar
                 </button>
@@ -2188,85 +2243,93 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
 
       {/* MODAL 3: CRIAR NOVA TURMA (Master & Gestão) */}
       {isNewClassModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                <Building2 className="w-5 h-5 text-indigo-600" />
-                <h3 className="text-base font-bold text-slate-900">Cadastrar Nova Turma</h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm">
+          <div className="w-full max-w-lg max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto">
+            <div className="shrink-0 px-4 py-3.5 sm:px-6 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Building2 className="w-5 h-5 text-indigo-600 shrink-0" />
+                <h3 className="text-base font-bold text-slate-900 truncate">Cadastrar Nova Turma</h3>
               </div>
               <button
+                type="button"
                 onClick={() => setIsNewClassModalOpen(false)}
-                className="text-slate-400 hover:text-slate-600 p-1"
+                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer shrink-0"
+                aria-label="Fechar modal"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleCreateNewClass} className="space-y-4 mt-4">
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Código / ID da Turma</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Ex: 9A, 1EM_A, 8B"
-                  value={newClassId}
-                  onChange={e => setNewClassId(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 font-mono"
-                />
-                <span className="text-[11px] text-slate-400 mt-0.5 block">Identificador único da turma no sistema.</span>
+            <form onSubmit={handleCreateNewClass} className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="text-xs font-semibold text-slate-700 block mb-1">Código / ID da Turma</label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="Ex: 9A, 1EM_A, 8B"
+                      value={newClassId}
+                      onChange={e => setNewClassId(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 font-mono"
+                    />
+                    <span className="text-[11px] text-slate-400 mt-0.5 block">Identificador único da turma no sistema.</span>
+                  </div>
+
+                  <div>
+                    <label className="text-xs font-semibold text-slate-700 block mb-1">Nome da Turma</label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="Ex: 9º Ano A, 1ª Série Médio A"
+                      value={newClassName}
+                      onChange={e => setNewClassName(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="text-xs font-semibold text-slate-700 block mb-1">Segmento / Grau Escolar</label>
+                    <select
+                      value={newClassGrade}
+                      onChange={e => setNewClassGrade(e.target.value)}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
+                    >
+                      <option value="Ensino Fundamental II">Ensino Fundamental II</option>
+                      <option value="Ensino Médio">Ensino Médio</option>
+                      <option value="Ensino Fundamental I">Ensino Fundamental I</option>
+                      <option value="EJA">EJA (Educação de Jovens e Adultos)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="text-xs font-semibold text-slate-700 block mb-1">Turno</label>
+                    <select
+                      value={newClassShift}
+                      onChange={e => setNewClassShift(e.target.value as any)}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
+                    >
+                      <option value="manha">Manhã</option>
+                      <option value="tarde">Tarde</option>
+                      <option value="integral">Integral (PEI)</option>
+                    </select>
+                  </div>
+                </div>
               </div>
 
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Nome da Turma</label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Ex: 9º Ano A, 1ª Série Médio A"
-                  value={newClassName}
-                  onChange={e => setNewClassName(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
-
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Segmento / Grau Escolar</label>
-                <select
-                  value={newClassGrade}
-                  onChange={e => setNewClassGrade(e.target.value)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
-                >
-                  <option value="Ensino Fundamental II">Ensino Fundamental II</option>
-                  <option value="Ensino Médio">Ensino Médio</option>
-                  <option value="Ensino Fundamental I">Ensino Fundamental I</option>
-                  <option value="EJA">EJA (Educação de Jovens e Adultos)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Turno</label>
-                <select
-                  value={newClassShift}
-                  onChange={e => setNewClassShift(e.target.value as any)}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
-                >
-                  <option value="manha">Manhã</option>
-                  <option value="tarde">Tarde</option>
-                  <option value="integral">Integral (PEI)</option>
-                </select>
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
                 <button
                   type="button"
                   onClick={() => setIsNewClassModalOpen(false)}
-                  className="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg font-medium transition-colors"
+                  className="px-4 py-2 text-sm text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg font-medium transition-colors cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-sm bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-semibold shadow-xs transition-colors"
+                  className="px-4 py-2 text-sm bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-semibold shadow-xs transition-colors cursor-pointer"
                 >
                   Cadastrar Turma
                 </button>
@@ -2278,71 +2341,77 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
 
       {/* MODAL 4: EDITAR TURMA (Master Only) */}
       {editingClass && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                <Edit className="w-5 h-5 text-indigo-600" />
-                <h3 className="text-base font-bold text-slate-900">Editar Turma ({editingClass.id})</h3>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm">
+          <div className="w-full max-w-lg max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto">
+            <div className="shrink-0 px-4 py-3.5 sm:px-6 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <Edit className="w-5 h-5 text-indigo-600 shrink-0" />
+                <h3 className="text-base font-bold text-slate-900 truncate">Editar Turma ({editingClass.id})</h3>
               </div>
               <button
+                type="button"
                 onClick={() => setEditingClass(null)}
-                className="text-slate-400 hover:text-slate-600 p-1"
+                className="text-slate-400 hover:text-slate-600 p-1.5 rounded-lg hover:bg-slate-100 cursor-pointer shrink-0"
+                aria-label="Fechar modal"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleSaveClassEdit} className="space-y-4 mt-4">
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Nome da Turma</label>
-                <input
-                  type="text"
-                  required
-                  value={editingClass.name}
-                  onChange={e => setEditingClass({ ...editingClass, name: e.target.value })}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
-                />
+            <form onSubmit={handleSaveClassEdit} className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
+                <div>
+                  <label className="text-xs font-semibold text-slate-700 block mb-1">Nome da Turma</label>
+                  <input
+                    type="text"
+                    required
+                    value={editingClass.name}
+                    onChange={e => setEditingClass({ ...editingClass, name: e.target.value })}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="text-xs font-semibold text-slate-700 block mb-1">Segmento / Grau Escolar</label>
+                    <select
+                      value={editingClass.grade}
+                      onChange={e => setEditingClass({ ...editingClass, grade: e.target.value })}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
+                    >
+                      <option value="Ensino Fundamental II">Ensino Fundamental II</option>
+                      <option value="Ensino Médio">Ensino Médio</option>
+                      <option value="Ensino Fundamental I">Ensino Fundamental I</option>
+                      <option value="EJA">EJA</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="text-xs font-semibold text-slate-700 block mb-1">Turno</label>
+                    <select
+                      value={editingClass.shift}
+                      onChange={e => setEditingClass({ ...editingClass, shift: e.target.value as any })}
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
+                    >
+                      <option value="manha">Manhã</option>
+                      <option value="tarde">Tarde</option>
+                      <option value="integral">Integral (PEI)</option>
+                    </select>
+                  </div>
+                </div>
               </div>
 
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Segmento / Grau Escolar</label>
-                <select
-                  value={editingClass.grade}
-                  onChange={e => setEditingClass({ ...editingClass, grade: e.target.value })}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
-                >
-                  <option value="Ensino Fundamental II">Ensino Fundamental II</option>
-                  <option value="Ensino Médio">Ensino Médio</option>
-                  <option value="Ensino Fundamental I">Ensino Fundamental I</option>
-                  <option value="EJA">EJA</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="text-xs font-semibold text-slate-700 block mb-1">Turno</label>
-                <select
-                  value={editingClass.shift}
-                  onChange={e => setEditingClass({ ...editingClass, shift: e.target.value as any })}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
-                >
-                  <option value="manha">Manhã</option>
-                  <option value="tarde">Tarde</option>
-                  <option value="integral">Integral (PEI)</option>
-                </select>
-              </div>
-
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-100">
+              <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
                 <button
                   type="button"
                   onClick={() => setEditingClass(null)}
-                  className="px-4 py-2 text-sm text-slate-600 hover:bg-slate-100 rounded-lg font-medium transition-colors"
+                  className="px-4 py-2 text-sm text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg font-medium transition-colors cursor-pointer"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-sm bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-semibold shadow-xs transition-colors"
+                  className="px-4 py-2 text-sm bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-semibold shadow-xs transition-colors cursor-pointer"
                 >
                   Salvar Turma
                 </button>
@@ -2354,27 +2423,31 @@ export const ClassesManager: React.FC<ClassesManagerProps> = ({
 
       {/* MODAL 5: CONFIRMAR EXCLUSÃO DE TURMA (Master Only) */}
       {classToDelete && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200">
-            <div className="w-12 h-12 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center mx-auto mb-3">
-              <Trash2 className="w-6 h-6" />
-            </div>
-            <h3 className="text-base font-bold text-slate-900 text-center">Excluir Turma {classToDelete.name}?</h3>
-            <p className="text-xs sm:text-sm text-slate-600 text-center mt-2 leading-relaxed">
-              Você está excluindo permanentemente a turma <strong className="text-slate-900">{classToDelete.name}</strong> ({classToDelete.id}).
-            </p>
-            <div className="bg-amber-50 border border-amber-200 p-3 rounded-lg text-xs text-amber-900 mt-3">
-              <strong>Preservação de Histórico:</strong> A turma e seus vínculos ativos serão removidos da listagem atual, mantendo salvos todos os registros históricos de frequência, alertas e ocorrências já lançados.
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm">
+          <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto">
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+              <div className="w-12 h-12 rounded-full bg-rose-100 text-rose-600 flex items-center justify-center mx-auto mb-3">
+                <Trash2 className="w-6 h-6" />
+              </div>
+              <h3 className="text-base font-bold text-slate-900 text-center">Excluir Turma {classToDelete.name}?</h3>
+              <p className="text-xs sm:text-sm text-slate-600 text-center mt-2 leading-relaxed">
+                Você está excluindo permanentemente a turma <strong className="text-slate-900">{classToDelete.name}</strong> ({classToDelete.id}).
+              </p>
+              <div className="bg-amber-50 border border-amber-200 p-3 rounded-lg text-xs text-amber-900 mt-3">
+                <strong>Preservação de Histórico:</strong> A turma e seus vínculos ativos serão removidos da listagem atual, mantendo salvos todos os registros históricos de frequência, alertas e ocorrências já lançados.
+              </div>
             </div>
 
-            <div className="flex items-center justify-center gap-3 mt-6">
+            <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
               <button
+                type="button"
                 onClick={() => setClassToDelete(null)}
-                className="px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+                className="px-4 py-2 text-sm font-semibold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
               >
                 Cancelar
               </button>
               <button
+                type="button"
                 onClick={handleConfirmDeleteClass}
                 className="px-4 py-2 text-sm font-semibold bg-rose-600 hover:bg-rose-700 text-white rounded-lg shadow-xs transition-colors cursor-pointer"
               >

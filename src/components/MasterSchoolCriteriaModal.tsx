@@ -244,11 +244,21 @@ export const MasterSchoolCriteriaModal: React.FC<MasterSchoolCriteriaModalProps>
     }
   };
 
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !isSaving) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isSaving, onClose]);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-xs animate-in fade-in duration-200">
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-3xl w-full overflow-hidden flex flex-col max-h-[92vh]">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
+      <div className="w-full max-w-3xl max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto">
         {/* Cabeçalho */}
-        <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between gap-3 border-b border-slate-800">
+        <div className="shrink-0 bg-slate-900 text-white px-4 py-3.5 sm:px-6 sm:py-4 flex items-center justify-between gap-3 border-b border-slate-800">
           <div className="flex items-center gap-3 min-w-0">
             <div className="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center shrink-0">
               <Sliders className="w-5 h-5 text-white" />
@@ -283,7 +293,7 @@ export const MasterSchoolCriteriaModal: React.FC<MasterSchoolCriteriaModalProps>
         </div>
 
         {/* Conteúdo */}
-        <div className="p-5 overflow-y-auto space-y-5 text-xs">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5 text-xs">
           {isLoading && (
             <div className="flex items-center gap-2 text-indigo-700 bg-indigo-50 border border-indigo-200 px-3 py-2 rounded-xl font-semibold">
               <Loader2 className="w-4 h-4 animate-spin" />
@@ -627,7 +637,7 @@ export const MasterSchoolCriteriaModal: React.FC<MasterSchoolCriteriaModalProps>
         </div>
 
         {/* Rodapé */}
-        <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end gap-2">
+        <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
           <button
             type="button"
             onClick={onClose}

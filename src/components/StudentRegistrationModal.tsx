@@ -118,6 +118,19 @@ export const StudentRegistrationModal: React.FC<StudentRegistrationModalProps> =
   const [isDeletingClass, setIsDeletingClass] = useState(false);
 
   useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (classToDelete && !isDeletingClass) {
+        setClassToDelete(null);
+      } else if (!isSubmitting) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [classToDelete, isDeletingClass, isSubmitting, onClose]);
+
+  useEffect(() => {
     setClassList(classes);
   }, [classes]);
 
@@ -392,17 +405,17 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-      <div className="bg-white rounded-2xl max-w-2xl w-full max-h-[92vh] overflow-hidden flex flex-col shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm">
+      <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto animate-in fade-in zoom-in-95 duration-150">
         {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-indigo-50/50">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs">
+        <div className="shrink-0 px-4 py-3.5 sm:px-6 sm:py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-indigo-50/50">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-indigo-600 text-white flex items-center justify-center shadow-xs shrink-0">
               <UserPlus className="w-5 h-5" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h3 className="font-bold text-slate-900 text-base">
+                <h3 className="font-bold text-slate-900 text-base truncate">
                   Cadastrar Estudantes da Escola
                 </h3>
                 <InfoTooltip
@@ -413,11 +426,13 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <GlobalAcademicYearSelector compact label="Ano" />
             <button
+              type="button"
               onClick={onClose}
               className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200 transition-colors cursor-pointer"
+              aria-label="Fechar modal"
             >
               <X className="w-5 h-5" />
             </button>
@@ -425,16 +440,17 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
         </div>
 
         {isArchived && (
-          <div className="px-6 pt-3">
+          <div className="shrink-0 px-4 sm:px-6 pt-3">
             <ArchivedYearReadOnlyBanner compact />
           </div>
         )}
 
         {/* Tab selection */}
-        <div className="px-6 pt-3 border-b border-slate-200 flex gap-2 bg-white">
+        <div className="shrink-0 px-4 sm:px-6 pt-3 border-b border-slate-200 flex gap-2 bg-white overflow-x-auto">
           <button
+            type="button"
             onClick={() => setTab('individual')}
-            className={`pb-3 px-3 text-xs font-bold border-b-2 flex items-center gap-2 cursor-pointer transition-colors ${
+            className={`pb-3 px-3 text-xs font-bold border-b-2 flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap ${
               tab === 'individual'
                 ? 'border-indigo-600 text-indigo-700'
                 : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -445,8 +461,9 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
           </button>
 
           <button
+            type="button"
             onClick={() => setTab('batch')}
-            className={`pb-3 px-3 text-xs font-bold border-b-2 flex items-center gap-2 cursor-pointer transition-colors ${
+            className={`pb-3 px-3 text-xs font-bold border-b-2 flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap ${
               tab === 'batch'
                 ? 'border-indigo-600 text-indigo-700'
                 : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -457,8 +474,9 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
           </button>
 
           <button
+            type="button"
             onClick={() => setTab('class')}
-            className={`pb-3 px-3 text-xs font-bold border-b-2 flex items-center gap-2 cursor-pointer transition-colors ${
+            className={`pb-3 px-3 text-xs font-bold border-b-2 flex items-center gap-2 cursor-pointer transition-colors whitespace-nowrap ${
               tab === 'class'
                 ? 'border-indigo-600 text-indigo-700'
                 : 'border-transparent text-slate-500 hover:text-slate-800'
@@ -471,22 +489,22 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
 
         {/* Feedback alerts */}
         {successMessage && (
-          <div className="mx-6 mt-4 p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-xs flex items-center gap-2">
+          <div className="shrink-0 mx-4 sm:mx-6 mt-3 p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800 text-xs flex items-center gap-2">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>{successMessage}</span>
           </div>
         )}
         {errorMessage && (
-          <div className="mx-6 mt-4 p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs flex items-center gap-2">
+          <div className="shrink-0 mx-4 sm:mx-6 mt-3 p-3 bg-rose-50 border border-rose-200 rounded-xl text-rose-800 text-xs flex items-center gap-2">
             <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
             <span>{errorMessage}</span>
           </div>
         )}
 
         {/* Content area */}
-        <div className="p-6 overflow-y-auto space-y-4 text-xs">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 text-xs">
           {tab === 'individual' && (
-            <form onSubmit={handleIndividualSubmit} noValidate className="space-y-4">
+            <form id="student-reg-individual-form" onSubmit={handleIndividualSubmit} noValidate className="space-y-4">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 {/* Nome */}
                 <div className="sm:col-span-2">
@@ -746,24 +764,6 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
                   )}
                 </div>
               </div>
-
-              <div className="pt-4 flex items-center justify-end gap-2 border-t border-slate-200">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-lg cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
-                >
-                  <UserPlus className="w-4 h-4" />
-                  <span>{isSubmitting ? 'Cadastrando...' : 'Salvar Estudante'}</span>
-                </button>
-              </div>
             </form>
           )}
 
@@ -884,33 +884,11 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
                 </div>
               )}
 
-              <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-lg cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="button"
-                  onClick={handleBatchSubmit}
-                  disabled={isSubmitting || parsedPreview.length === 0}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
-                >
-                  <UploadCloud className="w-4 h-4" />
-                  <span>
-                    {isSubmitting
-                      ? 'Importando...'
-                      : `Confirmar Importação (${parsedPreview.length} Alunos)`}
-                  </span>
-                </button>
-              </div>
             </div>
           )}
 
           {tab === 'class' && (
-            <form onSubmit={handleCreateClass} noValidate className="space-y-4">
+            <form id="student-reg-class-form" onSubmit={handleCreateClass} noValidate className="space-y-4">
               <div className="flex items-center justify-between font-bold text-slate-800 text-xs">
                 <span>Criar Nova Turma</span>
                 <InfoTooltip
@@ -981,26 +959,8 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
                 </div>
               </div>
 
-              <div className="pt-4 flex items-center justify-end gap-2 border-t border-slate-200">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="px-4 py-2 bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold rounded-lg cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSubmitting}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50"
-                >
-                  <Plus className="w-4 h-4" />
-                  <span>{isSubmitting ? 'Criando...' : 'Cadastrar Nova Turma'}</span>
-                </button>
-              </div>
-
               {/* Lista de Turmas Existentes com opção de exclusão */}
-              <div className="pt-5 mt-5 border-t border-slate-200">
+              <div className="pt-4 mt-4 border-t border-slate-200">
                 <div className="flex items-center justify-between mb-3">
                   <div className="font-bold text-slate-800 text-xs flex items-center gap-2">
                     <Users className="w-4 h-4 text-indigo-600" />
@@ -1055,34 +1015,84 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
             </form>
           )}
         </div>
+
+        {/* Rodapé fixo */}
+        <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3 text-xs">
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-4 py-2 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-lg cursor-pointer transition-colors"
+          >
+            Cancelar
+          </button>
+          {tab === 'individual' && (
+            <button
+              type="submit"
+              form="student-reg-individual-form"
+              disabled={isSubmitting}
+              className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50 transition-colors"
+            >
+              <UserPlus className="w-4 h-4" />
+              <span>{isSubmitting ? 'Cadastrando...' : 'Salvar Estudante'}</span>
+            </button>
+          )}
+          {tab === 'batch' && (
+            <button
+              type="button"
+              onClick={handleBatchSubmit}
+              disabled={isSubmitting || parsedPreview.length === 0}
+              className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50 transition-colors"
+            >
+              <UploadCloud className="w-4 h-4" />
+              <span>
+                {isSubmitting
+                  ? 'Importando...'
+                  : `Confirmar Importação (${parsedPreview.length} Alunos)`}
+              </span>
+            </button>
+          )}
+          {tab === 'class' && (
+            <button
+              type="submit"
+              form="student-reg-class-form"
+              disabled={isSubmitting}
+              className="px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-lg flex items-center gap-1.5 cursor-pointer shadow-xs disabled:opacity-50 transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              <span>{isSubmitting ? 'Criando...' : 'Cadastrar Nova Turma'}</span>
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Modal de Confirmação para Excluir Turma (In-App, imune a bloqueios de iframes) */}
       {classToDelete && (
-        <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
-          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 animate-in fade-in zoom-in-95 duration-150">
-            <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto mb-4 shadow-xs">
-              <Trash2 className="w-6 h-6" />
+        <div className="fixed inset-0 z-60 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-150">
+          <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto animate-in fade-in zoom-in-95 duration-150">
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+              <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto mb-4 shadow-xs">
+                <Trash2 className="w-6 h-6" />
+              </div>
+              <h3 className="text-base font-bold text-slate-900 text-center">
+                Excluir Turma da Escola
+              </h3>
+              <p className="text-xs text-slate-600 text-center mt-2 leading-relaxed">
+                Deseja realmente excluir a turma{' '}
+                <strong className="text-slate-900">{classToDelete.name}</strong>?
+              </p>
+              <div className="mt-3 p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-center text-[11px] text-slate-500">
+                Código / ID: <span className="font-mono font-bold text-slate-800">{classToDelete.id}</span>
+              </div>
+              <p className="text-[11px] text-rose-600 text-center mt-2 font-medium leading-normal">
+                Atenção: Estudantes matriculados nesta turma serão desvinculados do quadro escolar.
+              </p>
             </div>
-            <h3 className="text-base font-bold text-slate-900 text-center">
-              Excluir Turma da Escola
-            </h3>
-            <p className="text-xs text-slate-600 text-center mt-2 leading-relaxed">
-              Deseja realmente excluir a turma{' '}
-              <strong className="text-slate-900">{classToDelete.name}</strong>?
-            </p>
-            <div className="mt-3 p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-center text-[11px] text-slate-500">
-              Código / ID: <span className="font-mono font-bold text-slate-800">{classToDelete.id}</span>
-            </div>
-            <p className="text-[11px] text-rose-600 text-center mt-2 font-medium leading-normal">
-              Atenção: Estudantes matriculados nesta turma serão desvinculados do quadro escolar.
-            </p>
-            <div className="mt-6 flex items-center gap-3">
+            <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
               <button
                 type="button"
                 onClick={() => setClassToDelete(null)}
                 disabled={isDeletingClass}
-                className="flex-1 py-2.5 px-4 rounded-xl border border-slate-300 text-slate-700 font-semibold text-xs hover:bg-slate-50 transition-all cursor-pointer"
+                className="py-2 px-4 rounded-xl border border-slate-300 bg-white text-slate-700 font-semibold text-xs hover:bg-slate-100 transition-all cursor-pointer"
               >
                 Cancelar
               </button>
@@ -1090,7 +1100,7 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
                 type="button"
                 onClick={confirmDeleteClass}
                 disabled={isDeletingClass}
-                className="flex-1 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2"
+                className="py-2 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-xs transition-all cursor-pointer flex items-center justify-center gap-2"
               >
                 {isDeletingClass ? (
                   <span>Excluindo...</span>

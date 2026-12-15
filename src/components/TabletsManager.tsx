@@ -21,7 +21,8 @@ import {
   PackageCheck,
   RotateCcw,
   Sparkles,
-  Clock
+  Clock,
+  X
 } from 'lucide-react';
 import {
   EquipmentCheckoutStatus,
@@ -479,6 +480,20 @@ export const TabletsManager: React.FC<TabletsManagerProps & { resetToHubKey?: nu
   const [avariaDescricao, setAvariaDescricao] = useState<string>('');
   const [avariaQuantidade, setAvariaQuantidade] = useState<number>(1);
   const [avariaSalvando, setAvariaSalvando] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!modalAberto && !avariaModalBooking) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (avariaModalBooking && !avariaSalvando) {
+        setAvariaModalBooking(null);
+      } else if (modalAberto && !enviandoOperacao) {
+        setModalAberto(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [avariaModalBooking, avariaSalvando, modalAberto, enviandoOperacao]);
 
   // Identificação do Usuário Logado
   const userName = currentUser?.name || 'Professor / Docente';
@@ -2703,23 +2718,24 @@ export const TabletsManager: React.FC<TabletsManagerProps & { resetToHubKey?: nu
       {/* MODAL DE RESERVA / CANCELAMENTO                                           */}
       {/* ========================================================================= */}
       {modalAberto && modalContext && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden border border-slate-200 animate-in zoom-in-95 max-h-[92vh] overflow-y-auto">
-            <div className="bg-sky-600 text-white px-5 py-4 flex justify-between items-center sticky top-0 z-10">
-              <h2 className="font-black text-sm flex items-center gap-2">
-                <Laptop className="w-4 h-4" />
-                <span>Gerenciar Agendamento de Equipamentos</span>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm animate-in fade-in">
+          <div className="w-full max-w-lg max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto animate-in zoom-in-95">
+            <div className="shrink-0 bg-sky-600 text-white px-4 py-3.5 sm:px-6 sm:py-4 flex justify-between items-center gap-3">
+              <h2 className="font-black text-sm flex items-center gap-2 min-w-0">
+                <Laptop className="w-4 h-4 shrink-0" />
+                <span className="truncate">Gerenciar Agendamento de Equipamentos</span>
               </h2>
               <button
                 type="button"
                 onClick={fecharModal}
-                className="font-bold text-lg hover:text-sky-200 cursor-pointer"
+                className="p-1 rounded-lg text-sky-100 hover:text-white hover:bg-sky-700/60 cursor-pointer shrink-0"
+                aria-label="Fechar modal"
               >
-                ✕
+                <X className="w-5 h-5" />
               </button>
             </div>
 
-            <div className="p-5 space-y-4">
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
               <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 text-xs space-y-1">
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <p className="text-slate-800 font-bold">
@@ -2856,7 +2872,7 @@ export const TabletsManager: React.FC<TabletsManagerProps & { resetToHubKey?: nu
 
               {/* FORMULÁRIO 1: AGENDAR */}
               {operacao === 'agendar' && (
-                <form onSubmit={handleAgendar} className="space-y-3.5 pt-2 border-t border-slate-200">
+                <form id="tablets-agendar-form" onSubmit={handleAgendar} className="space-y-3.5 pt-2 border-t border-slate-200">
                   {/* Tipo de Equipamento */}
                   <div>
                     <label className="block text-xs font-bold text-slate-700 uppercase mb-1">
@@ -3174,44 +3190,12 @@ export const TabletsManager: React.FC<TabletsManagerProps & { resetToHubKey?: nu
                     </div>
                   )}
 
-                  <button
-                    type="submit"
-                    disabled={
-                      enviandoOperacao ||
-                      isOverbookingRequested ||
-                      Boolean(activeDuplicateGradeAllocation)
-                    }
-                    className="w-full bg-sky-600 hover:bg-sky-700 text-white font-bold py-3 rounded-xl transition-all shadow-md text-xs cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50 disabled:cursor-not-allowed mt-3"
-                  >
-                    {activeDuplicateGradeAllocation ? (
-                      <>
-                        <Laptop className="w-4 h-4" />
-                        <span>Já reservado pela Grade Horária</span>
-                      </>
-                    ) : isOverbookingRequested ? (
-                      <>
-                        <Ban className="w-4 h-4" />
-                        <span>
-                          {modalAvailableQty <= 0
-                            ? 'Bloqueado — Sem Unidades Livres'
-                            : `Bloqueado — Máximo ${modalAvailableQty} un. livre(s)`}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <ShieldCheck className="w-4 h-4" />
-                        <span>
-                          {enviandoOperacao ? 'Gravando Reserva...' : 'Confirmar Agendamento'}
-                        </span>
-                      </>
-                    )}
-                  </button>
                 </form>
               )}
 
               {/* FORMULÁRIO 2: CANCELAR */}
               {operacao === 'cancelar' && (
-                <form onSubmit={handleCancelar} className="space-y-3.5 pt-2 border-t border-slate-200">
+                <form id="tablets-cancelar-form" onSubmit={handleCancelar} className="space-y-3.5 pt-2 border-t border-slate-200">
                   {(() => {
                     const agendadosAqui = baseDeDados.agendamentos.filter(a => {
                       if (normalizarDataStr(a.data) !== modalContext.dataIso) return false;
@@ -3275,20 +3259,65 @@ export const TabletsManager: React.FC<TabletsManagerProps & { resetToHubKey?: nu
                           </select>
                         </div>
 
-                        <button
-                          type="submit"
-                          disabled={enviandoOperacao}
-                          className="w-full bg-rose-600 hover:bg-rose-700 text-white font-bold py-3 rounded-xl transition-all shadow-md text-xs cursor-pointer flex items-center justify-center gap-2 disabled:opacity-50 mt-2"
-                        >
-                          <Ban className="w-4 h-4" />
-                          <span>
-                            {enviandoOperacao ? 'Cancelando...' : 'Confirmar Cancelamento'}
-                          </span>
-                        </button>
                       </>
                     );
                   })()}
                 </form>
+              )}
+            </div>
+
+            <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3 text-xs">
+              <button
+                type="button"
+                onClick={fecharModal}
+                className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-bold cursor-pointer transition-colors"
+              >
+                Cancelar
+              </button>
+              {operacao === 'agendar' ? (
+                <button
+                  type="submit"
+                  form="tablets-agendar-form"
+                  disabled={
+                    enviandoOperacao ||
+                    isOverbookingRequested ||
+                    Boolean(activeDuplicateGradeAllocation)
+                  }
+                  className="px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white font-bold rounded-xl transition-all shadow-xs cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  {activeDuplicateGradeAllocation ? (
+                    <>
+                      <Laptop className="w-4 h-4" />
+                      <span>Já reservado pela Grade</span>
+                    </>
+                  ) : isOverbookingRequested ? (
+                    <>
+                      <Ban className="w-4 h-4" />
+                      <span>
+                        {modalAvailableQty <= 0
+                          ? 'Sem Unidades Livres'
+                          : `Máximo ${modalAvailableQty} un.`}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>
+                        {enviandoOperacao ? 'Gravando Reserva...' : 'Confirmar Agendamento'}
+                      </span>
+                    </>
+                  )}
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  form="tablets-cancelar-form"
+                  disabled={enviandoOperacao || !reservaSelecionadaParaCancelar}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold rounded-xl transition-all shadow-xs cursor-pointer flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Ban className="w-4 h-4" />
+                  <span>{enviandoOperacao ? 'Cancelando...' : 'Confirmar Cancelamento'}</span>
+                </button>
               )}
             </div>
           </div>
@@ -3299,23 +3328,25 @@ export const TabletsManager: React.FC<TabletsManagerProps & { resetToHubKey?: nu
       {/* MODAL RÁPIDO: REPORTAR AVARIA (DURANTE O USO DIÁRIO / DEVOLUÇÃO)          */}
       {/* ========================================================================= */}
       {avariaModalBooking && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-md overflow-hidden border border-rose-200 animate-in zoom-in-95">
-            <div className="bg-rose-600 text-white px-5 py-4 flex justify-between items-center">
-              <h2 className="font-black text-sm flex items-center gap-2">
-                <AlertTriangle className="w-4 h-4" />
-                <span>Reportar Avaria de Equipamento</span>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm animate-in fade-in">
+          <div className="w-full max-w-lg max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-rose-200 overflow-hidden pointer-events-auto animate-in zoom-in-95">
+            <div className="shrink-0 bg-rose-600 text-white px-4 py-3.5 sm:px-6 sm:py-4 flex justify-between items-center gap-3">
+              <h2 className="font-black text-sm flex items-center gap-2 min-w-0">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span className="truncate">Reportar Avaria de Equipamento</span>
               </h2>
               <button
                 type="button"
                 onClick={() => setAvariaModalBooking(null)}
-                className="font-bold text-lg hover:text-rose-200 cursor-pointer"
+                className="p-1 rounded-lg text-rose-100 hover:text-white hover:bg-rose-700/60 cursor-pointer shrink-0"
+                aria-label="Fechar modal"
               >
-                ✕
+                <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleConfirmarDevolucaoComAvaria} className="p-5 space-y-4">
+            <form onSubmit={handleConfirmarDevolucaoComAvaria} className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-3 text-xs space-y-0.5">
                 <div className="font-black text-slate-900">
                   {avariaModalBooking.equipmentType || 'Tablet'} (
@@ -3413,18 +3444,20 @@ export const TabletsManager: React.FC<TabletsManagerProps & { resetToHubKey?: nu
                 })()}
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              </div>
+
+              <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
                 <button
                   type="button"
                   onClick={() => setAvariaModalBooking(null)}
-                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 bg-slate-100 hover:bg-slate-200 cursor-pointer"
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-700 bg-white border border-slate-300 hover:bg-slate-100 cursor-pointer transition-colors"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={avariaSalvando}
-                  className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 shadow-sm cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 shadow-xs cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5 transition-colors"
                 >
                   <AlertTriangle className="w-3.5 h-3.5" />
                   <span>{avariaSalvando ? 'Registrando...' : 'Reportar Avaria'}</span>

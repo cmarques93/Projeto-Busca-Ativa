@@ -521,16 +521,16 @@ export const AnnualSnapshotPanel: React.FC<AnnualSnapshotPanelProps> = ({
   if (embedded) return content;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-xs animate-in fade-in duration-150">
-      <div className="bg-slate-50 rounded-2xl shadow-2xl border border-slate-200 w-full max-w-4xl max-h-[92vh] overflow-hidden flex flex-col">
-        <div className="bg-slate-900 text-white px-5 py-4 flex items-center justify-between border-b border-slate-800">
-          <div className="flex items-center gap-2.5">
-            <Archive className="w-5 h-5 text-indigo-300" />
-            <div>
-              <h3 className="text-sm sm:text-base font-extrabold">
-                Arquivo Histórico Anual & Restauração Segura (.json)
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-150">
+      <div className="w-full max-w-4xl max-h-[90vh] flex flex-col bg-slate-50 rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto">
+        <div className="shrink-0 bg-slate-900 text-white px-4 py-3.5 sm:px-6 sm:py-4 flex items-center justify-between gap-3 border-b border-slate-800">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Archive className="w-5 h-5 text-indigo-300 shrink-0" />
+            <div className="min-w-0">
+              <h3 className="text-sm sm:text-base font-extrabold truncate">
+                Arquivo Histórico Anual &amp; Restauração Segura (.json)
               </h3>
-              <p className="text-[11px] text-slate-400">
+              <p className="text-[11px] text-slate-400 truncate">
                 Governança Master • Arquivamento preventivo antes do encerramento do ciclo 2026
               </p>
             </div>
@@ -539,13 +539,14 @@ export const AnnualSnapshotPanel: React.FC<AnnualSnapshotPanelProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer shrink-0"
+              aria-label="Fechar modal"
             >
               <X className="w-5 h-5" />
             </button>
           )}
         </div>
-        <div className="p-5 overflow-y-auto">{content}</div>
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6">{content}</div>
       </div>
     </div>
   );

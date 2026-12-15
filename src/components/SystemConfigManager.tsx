@@ -700,6 +700,55 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   const [userToDelete, setUserToDelete] = useState<UserAccount | null>(null);
   const [isDeletingUser, setIsDeletingUser] = useState(false);
 
+  // Fechar modais do Gerenciador Central ao pressionar Esc
+  useEffect(() => {
+    const hasOpenModal = Boolean(
+      transitionModalTarget ||
+        userToDelete ||
+        isUserFormModalOpen ||
+        schoolToDelete ||
+        isSchoolModalOpen ||
+        itemParaExcluir ||
+        itemEditando
+    );
+    if (!hasOpenModal) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (transitionModalTarget && !isExecutingTransition) {
+        setTransitionModalTarget(null);
+      } else if (userToDelete && !isDeletingUser) {
+        setUserToDelete(null);
+      } else if (isUserFormModalOpen && !isSavingUser) {
+        setIsUserFormModalOpen(false);
+      } else if (schoolToDelete) {
+        setSchoolToDelete(null);
+      } else if (isSchoolModalOpen && !isSavingSchool) {
+        setIsSchoolModalOpen(false);
+      } else if (itemParaExcluir && !salvandoConfigOcorrencias) {
+        setItemParaExcluir(null);
+      } else if (itemEditando && !salvandoConfigOcorrencias) {
+        setItemEditando(null);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    transitionModalTarget,
+    isExecutingTransition,
+    userToDelete,
+    isDeletingUser,
+    isUserFormModalOpen,
+    isSavingUser,
+    schoolToDelete,
+    isSchoolModalOpen,
+    isSavingSchool,
+    itemParaExcluir,
+    itemEditando,
+    salvandoConfigOcorrencias,
+  ]);
+
   // Carrega dados compartilhados do Firestore
   useEffect(() => {
     // 1. Ocorrências
@@ -2001,31 +2050,34 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
 
           {/* Modal de Cadastrar / Editar Escola */}
           {isSchoolModalOpen && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-xs animate-in fade-in duration-200">
-              <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-lg w-full overflow-hidden flex flex-col max-h-[92vh]">
-                <div className="bg-slate-900 text-white p-5 flex items-center justify-between border-b border-slate-800">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center text-white">
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
+              <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto">
+                <div className="shrink-0 bg-slate-900 text-white px-4 py-3.5 sm:px-6 sm:py-4 flex items-center justify-between border-b border-slate-800">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-9 h-9 rounded-xl bg-indigo-600 flex items-center justify-center text-white shrink-0">
                       <Building2 className="w-5 h-5 text-indigo-200" />
                     </div>
-                    <div>
-                      <h3 className="text-base font-bold text-white">
+                    <div className="min-w-0">
+                      <h3 className="text-sm sm:text-base font-bold text-white truncate">
                         {editingSchool ? 'Editar Unidade Escolar' : 'Cadastrar Nova Unidade Escolar'}
                       </h3>
-                      <p className="text-xs text-slate-400">
+                      <p className="text-xs text-slate-400 truncate">
                         EduScope 360 SaaS • Plataforma Multi-Institucional
                       </p>
                     </div>
                   </div>
                   <button
+                    type="button"
                     onClick={() => setIsSchoolModalOpen(false)}
-                    className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer shrink-0"
+                    aria-label="Fechar modal"
                   >
                     <X className="w-5 h-5" />
                   </button>
                 </div>
 
-                <form onSubmit={handleSaveSchool} className="p-5 space-y-4 overflow-y-auto">
+                <form onSubmit={handleSaveSchool} className="flex flex-col flex-1 min-h-0">
+                  <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
                   <div>
                     <label className="block text-xs font-bold text-slate-700 uppercase tracking-wider mb-1">
                       Nome da escola *
@@ -2644,11 +2696,13 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                     )}
                   </div>
 
-                  <div className="pt-3 border-t border-slate-200 flex items-center justify-end gap-2">
+                  </div>
+
+                  <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
                     <button
                       type="button"
                       onClick={() => setIsSchoolModalOpen(false)}
-                      className="px-4 py-2 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer transition-colors"
+                      className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer transition-colors"
                     >
                       Cancelar
                     </button>
@@ -2677,23 +2731,24 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
 
           {/* Modal de Confirmação Dupla: Definir 2027 como Ano Vigente (Encerrar ciclo 2026) */}
           {transitionModalTarget && (
-            <div className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-900/75 backdrop-blur-xs animate-in fade-in duration-150">
-              <div className="bg-white rounded-2xl shadow-2xl border border-amber-300 max-w-md w-full overflow-hidden">
-                <div className="bg-amber-600 text-white px-5 py-4 flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <AlertTriangle className="w-5 h-5" />
-                    <h3 className="text-sm font-black">Encerrar Ciclo 2026 e Ativar 2027</h3>
+            <div className="fixed inset-0 z-60 flex items-center justify-center p-3 sm:p-6 bg-slate-900/75 backdrop-blur-sm animate-in fade-in duration-150">
+              <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-amber-300 overflow-hidden pointer-events-auto">
+                <div className="shrink-0 bg-amber-600 text-white px-4 py-3.5 sm:px-6 sm:py-4 flex items-center justify-between">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <AlertTriangle className="w-5 h-5 shrink-0" />
+                    <h3 className="text-sm font-black truncate">Encerrar Ciclo 2026 e Ativar 2027</h3>
                   </div>
                   <button
                     type="button"
                     onClick={() => setTransitionModalTarget(null)}
-                    className="text-amber-100 hover:text-white cursor-pointer"
+                    className="p-1 rounded-lg text-amber-100 hover:text-white hover:bg-amber-700/50 cursor-pointer shrink-0"
+                    aria-label="Fechar modal"
                   >
                     <X className="w-5 h-5" />
                   </button>
                 </div>
 
-                <div className="p-5 space-y-4 text-xs">
+                <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 text-xs">
                   <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-amber-950 leading-relaxed">
                     <p className="font-bold mb-1">
                       {transitionModalTarget.scope === 'global'
@@ -2731,33 +2786,33 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                       className="w-full px-3 py-2.5 rounded-xl border border-slate-300 font-mono font-bold text-slate-900 uppercase focus:ring-2 focus:ring-amber-500 focus:outline-hidden"
                     />
                   </div>
+                </div>
 
-                  <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
-                    <button
-                      type="button"
-                      onClick={() => setTransitionModalTarget(null)}
-                      className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
-                    >
-                      Cancelar
-                    </button>
-                    <button
-                      type="button"
-                      disabled={
-                        isExecutingTransition ||
-                        !transitionStep1Checked ||
-                        transitionConfirmText.trim().toUpperCase() !== 'ENCERRAR 2026'
-                      }
-                      onClick={handleExecuteTransitionTo2027}
-                      className="flex-1 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl shadow-xs cursor-pointer disabled:opacity-40 flex items-center justify-center gap-1.5"
-                    >
-                      {isExecutingTransition ? (
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                      ) : (
-                        <CheckCircle2 className="w-4 h-4" />
-                      )}
-                      <span>Confirmar Virada 2027</span>
-                    </button>
-                  </div>
+                <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setTransitionModalTarget(null)}
+                    className="px-4 py-2 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-xl cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      isExecutingTransition ||
+                      !transitionStep1Checked ||
+                      transitionConfirmText.trim().toUpperCase() !== 'ENCERRAR 2026'
+                    }
+                    onClick={handleExecuteTransitionTo2027}
+                    className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold rounded-xl shadow-xs cursor-pointer disabled:opacity-40 flex items-center justify-center gap-1.5"
+                  >
+                    {isExecutingTransition ? (
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4" />
+                    )}
+                    <span>Confirmar Virada 2027</span>
+                  </button>
                 </div>
               </div>
             </div>
@@ -2765,24 +2820,26 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
 
           {/* Modal de Confirmação de Exclusão de Escola */}
           {schoolToDelete && (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-xs animate-in fade-in duration-200">
-              <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-md w-full p-6 text-center space-y-4">
-                <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 mx-auto flex items-center justify-center">
-                  <AlertTriangle className="w-6 h-6" />
+            <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm animate-in fade-in duration-200">
+              <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden pointer-events-auto">
+                <div className="flex-1 overflow-y-auto p-4 sm:p-6 text-center space-y-4">
+                  <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 mx-auto flex items-center justify-center">
+                    <AlertTriangle className="w-6 h-6" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">
+                      Confirmar Exclusão da Escola?
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                      Você está prestes a remover o cadastro da escola <strong>{schoolToDelete.name}</strong> do sistema SaaS.
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <h3 className="text-base font-bold text-slate-900">
-                    Confirmar Exclusão da Escola?
-                  </h3>
-                  <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                    Você está prestes a remover o cadastro da escola <strong>{schoolToDelete.name}</strong> do sistema SaaS.
-                  </p>
-                </div>
-                <div className="flex items-center justify-center gap-3 pt-2">
+                <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
                   <button
                     type="button"
                     onClick={() => setSchoolToDelete(null)}
-                    className="px-4 py-2 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer transition-colors"
+                    className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer transition-colors"
                   >
                     Cancelar
                   </button>
@@ -3445,22 +3502,34 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
 
       {/* MODAL: EDITAR MOTIVO / MEDIDA DE OCORRÊNCIA */}
       {itemEditando && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full p-6 space-y-4 border border-slate-200 animate-in zoom-in-95">
-            <h3 className="font-bold text-sm text-slate-900">
-              Editar {itemEditando.tipo === 'ocorrencia' ? 'Motivo de Ocorrência' : 'Medida Pedagógica'}
-            </h3>
-            <textarea
-              rows={3}
-              value={itemEditando.valorNovo}
-              onChange={e => setItemEditando({ ...itemEditando, valorNovo: e.target.value })}
-              className="w-full p-2.5 text-xs border border-slate-300 rounded-xl font-medium focus:ring-2 focus:ring-amber-500"
-            />
-            <div className="flex gap-2">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm animate-in fade-in">
+          <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl overflow-hidden pointer-events-auto border border-slate-200 animate-in zoom-in-95">
+            <div className="shrink-0 px-4 py-3.5 sm:px-6 sm:py-4 border-b border-slate-200 flex items-center justify-between gap-2">
+              <h3 className="font-bold text-sm text-slate-900">
+                Editar {itemEditando.tipo === 'ocorrencia' ? 'Motivo de Ocorrência' : 'Medida Pedagógica'}
+              </h3>
               <button
                 type="button"
                 onClick={() => setItemEditando(null)}
-                className="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl cursor-pointer"
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                aria-label="Fechar modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+              <textarea
+                rows={3}
+                value={itemEditando.valorNovo}
+                onChange={e => setItemEditando({ ...itemEditando, valorNovo: e.target.value })}
+                className="w-full p-2.5 text-xs border border-slate-300 rounded-xl font-medium focus:ring-2 focus:ring-amber-500"
+              />
+            </div>
+            <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
+              <button
+                type="button"
+                onClick={() => setItemEditando(null)}
+                className="px-4 py-2 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs rounded-xl cursor-pointer"
               >
                 Cancelar
               </button>
@@ -3468,7 +3537,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                 type="button"
                 disabled={salvandoConfigOcorrencias || !itemEditando.valorNovo.trim()}
                 onClick={handleSalvarEdicaoItemOcorrencia}
-                className="flex-1 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
               >
                 Salvar
               </button>
@@ -3479,20 +3548,22 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
 
       {/* MODAL: EXCLUIR MOTIVO / MEDIDA DE OCORRÊNCIA */}
       {itemParaExcluir && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 text-center space-y-4 border border-rose-200">
-            <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
-              <Trash2 className="w-6 h-6" />
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm animate-in fade-in">
+          <div className="w-full max-w-sm max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl overflow-hidden pointer-events-auto border border-rose-200">
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6 text-center space-y-4">
+              <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
+                <Trash2 className="w-6 h-6" />
+              </div>
+              <h3 className="text-base font-bold text-slate-900">Excluir este item?</h3>
+              <p className="text-xs text-slate-600 italic bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                &quot;{itemParaExcluir.valor}&quot;
+              </p>
             </div>
-            <h3 className="text-base font-bold text-slate-900">Excluir este item?</h3>
-            <p className="text-xs text-slate-600 italic bg-slate-50 p-2.5 rounded-xl border border-slate-200">
-              "{itemParaExcluir.valor}"
-            </p>
-            <div className="flex gap-2 pt-2">
+            <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
               <button
                 type="button"
                 onClick={() => setItemParaExcluir(null)}
-                className="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl cursor-pointer"
+                className="px-4 py-2 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs rounded-xl cursor-pointer"
               >
                 Cancelar
               </button>
@@ -3500,7 +3571,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                 type="button"
                 disabled={salvandoConfigOcorrencias}
                 onClick={handleExcluirItemOcorrencia}
-                className="flex-1 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
               >
                 Sim, Excluir
               </button>
@@ -3511,285 +3582,301 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
 
       {/* MODAL: CADASTRAR / EDITAR USUÁRIO (LOGIN EXCLUSIVO GOOGLE) */}
       {isUserFormModalOpen && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-200 animate-in zoom-in-95">
-            <div className="bg-purple-900 text-white px-5 py-4 flex justify-between items-center">
-              <h3 className="font-bold text-sm flex items-center gap-2">
-                <UserPlus className="w-4 h-4 text-purple-300" />
-                <span>{editingUserAccount ? 'Editar Usuário Google' : 'Cadastrar Novo Usuário Google'}</span>
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm animate-in fade-in">
+          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl overflow-hidden pointer-events-auto border border-slate-200 animate-in zoom-in-95">
+            <div className="shrink-0 bg-purple-900 text-white px-4 py-3.5 sm:px-6 sm:py-4 flex justify-between items-center gap-3">
+              <h3 className="font-bold text-sm sm:text-base flex items-center gap-2 min-w-0">
+                <UserPlus className="w-4 h-4 text-purple-300 shrink-0" />
+                <span className="truncate">
+                  {editingUserAccount ? 'Editar Usuário Google' : 'Cadastrar Novo Usuário Google'}
+                </span>
               </h3>
               <button
                 type="button"
                 onClick={() => setIsUserFormModalOpen(false)}
-                className="text-purple-300 hover:text-white cursor-pointer"
+                className="p-1.5 rounded-lg text-purple-200 hover:text-white hover:bg-purple-800/70 transition-colors cursor-pointer shrink-0"
+                aria-label="Fechar modal"
               >
-                ✕
+                <X className="w-5 h-5" />
               </button>
             </div>
-            <form onSubmit={handleSaveUserAccount} className="p-5 space-y-4 text-xs">
-              <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1">Nome Completo *</label>
-                <input
-                  type="text"
-                  value={formUserName}
-                  onChange={e => setFormUserName(e.target.value)}
-                  placeholder="Ex: Carlos Eduardo de Oliveira"
-                  className="w-full p-2.5 border border-slate-300 rounded-xl font-bold text-slate-800 focus:ring-2 focus:ring-purple-500 focus:outline-hidden"
-                  required
-                />
-              </div>
 
-              <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1">E-mail Google *</label>
-                <input
-                  type="email"
-                  value={formUserEmail}
-                  onChange={e => setFormUserEmail(e.target.value.toLowerCase().replace(/\s+/g, ''))}
-                  placeholder="servidor@prof.educacao.sp.gov.br ou @gmail.com"
-                  className="w-full p-2.5 border border-slate-300 rounded-xl font-mono font-semibold text-slate-900 focus:ring-2 focus:ring-purple-500 focus:outline-hidden"
-                  required
-                />
-                <p className="text-[10px] text-slate-500 mt-1">
-                  Salvo automaticamente em minúsculas e sem espaços. No primeiro acesso com Google, o UID é vinculado.
-                </p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-bold text-slate-700 uppercase mb-1">Perfil *</label>
-                  <select
-                    value={formUserRole}
-                    onChange={e => setFormUserRole(e.target.value as UserRole)}
-                    className="w-full p-2.5 border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
-                  >
-                    {isUniversalMaster && <option value="super_admin">Super Admin (Master)</option>}
-                    <option value="admin_escola">Administrador da Escola</option>
-                    <option value="gestao_paac">Gestão / PAAC</option>
-                    <option value="aoe">AOE (Secretaria / Entradas &amp; Saídas)</option>
-                    <option value="professor">Professor(a)</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block font-bold text-slate-700 uppercase mb-1">
-                    {formUserRole === 'super_admin' ? 'Escola Padrão ao Entrar (Opcional)' : 'Escola *'}
-                  </label>
-                  {formUserRole === 'super_admin' ? (
-                    <select
-                      value={formUserSchoolId}
-                      onChange={e => setFormUserSchoolId(e.target.value)}
-                      className="w-full p-2.5 border border-amber-300 bg-amber-50/70 rounded-xl font-bold text-amber-950"
-                    >
-                      <option value="">Global (última escola acessada)</option>
-                      {allSchools.map(s => (
-                        <option key={s.id} value={s.id}>
-                          {s.name}
-                        </option>
-                      ))}
-                    </select>
-                  ) : isUniversalMaster ? (
-                    <select
-                      value={formUserSchoolId}
-                      onChange={e => setFormUserSchoolId(e.target.value)}
-                      className="w-full p-2.5 border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
-                    >
-                      {allSchools.map(s => (
-                        <option key={s.id} value={s.id}>
-                          {s.name}
-                        </option>
-                      ))}
-                    </select>
-                  ) : (
-                    <div className="w-full p-2.5 border border-slate-200 bg-slate-50 rounded-xl font-bold text-slate-700 truncate">
-                      {currentSchool?.name || formUserSchoolId}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={formUserActive}
-                  onChange={e => setFormUserActive(e.target.checked)}
-                  className="rounded text-purple-600 focus:ring-purple-500"
-                />
-                <span className="font-bold text-slate-800">
-                  Conta ativa (autorizada a entrar com Google)
-                </span>
-              </label>
-
-              {formUserRole === 'professor' && (
-                <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-violet-200 bg-violet-50/70 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={formUserIsAeeSpecialist}
-                    onChange={e => setFormUserIsAeeSpecialist(e.target.checked)}
-                    className="rounded text-violet-600 focus:ring-violet-500"
-                  />
-                  <span className="font-bold text-violet-950">
-                    Professor Especialista / AEE ou PAEE (acesso completo ao módulo Educação Especial)
-                  </span>
-                </label>
-              )}
-
-              {(formUserRole === 'professor' || formUserRole === 'gestao_paac') && (
-                <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-black text-indigo-950 uppercase text-[11px]">
-                      Habilitações para Atribuição Automática
-                    </span>
-                    <span className="text-[10px] font-semibold text-indigo-700">
-                      Vincula vagas &quot;Aguardando Docente&quot; automaticamente
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="block font-bold text-slate-700 uppercase text-[10px] mb-1">
-                        Área de Conhecimento
-                      </label>
-                      <select
-                        value={formUserArea}
-                        onChange={e => setFormUserArea(e.target.value)}
-                        className="w-full p-2 border border-slate-300 rounded-lg bg-white font-bold text-slate-800"
-                      >
-                        {DEFAULT_AREA_OPTIONS.map(a => (
-                          <option key={a.code} value={a.code}>
-                            {a.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block font-bold text-slate-700 uppercase text-[10px] mb-1">
-                        Limite Semanal de Aulas
-                      </label>
-                      <input
-                        type="number"
-                        min={1}
-                        max={45}
-                        value={formUserWeeklyLimit}
-                        onChange={e =>
-                          setFormUserWeeklyLimit(Math.max(1, Number(e.target.value) || 32))
-                        }
-                        className="w-full p-2 border border-slate-300 rounded-lg bg-white font-bold text-slate-800 tabular-nums"
-                      />
-                    </div>
+            <form onSubmit={handleSaveUserAccount} className="flex flex-col flex-1 min-h-0">
+              <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1">Nome Completo *</label>
+                    <input
+                      type="text"
+                      value={formUserName}
+                      onChange={e => setFormUserName(e.target.value)}
+                      placeholder="Ex: Carlos Eduardo de Oliveira"
+                      className="w-full p-2.5 border border-slate-300 rounded-xl font-bold text-slate-800 focus:ring-2 focus:ring-purple-500 focus:outline-hidden"
+                      required
+                    />
                   </div>
 
                   <div>
-                    <label className="block font-bold text-slate-700 uppercase text-[10px] mb-1">
-                      Disciplinas / Componentes Habilitados
+                    <label className="block font-bold text-slate-700 uppercase mb-1">E-mail Google *</label>
+                    <input
+                      type="email"
+                      value={formUserEmail}
+                      onChange={e => setFormUserEmail(e.target.value.toLowerCase().replace(/\s+/g, ''))}
+                      placeholder="servidor@prof.educacao.sp.gov.br ou @gmail.com"
+                      className="w-full p-2.5 border border-slate-300 rounded-xl font-mono font-semibold text-slate-900 focus:ring-2 focus:ring-purple-500 focus:outline-hidden"
+                      required
+                    />
+                    <p className="text-[10px] text-slate-500 mt-1">
+                      Salvo automaticamente em minúsculas e sem espaços. No primeiro acesso com Google, o UID é vinculado.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1">Perfil *</label>
+                    <select
+                      value={formUserRole}
+                      onChange={e => setFormUserRole(e.target.value as UserRole)}
+                      className="w-full p-2.5 border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
+                    >
+                      {isUniversalMaster && <option value="super_admin">Super Admin (Master)</option>}
+                      <option value="admin_escola">Administrador da Escola</option>
+                      <option value="gestao_paac">Gestão / PAAC</option>
+                      <option value="aoe">AOE (Secretaria / Entradas &amp; Saídas)</option>
+                      <option value="professor">Professor(a)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-bold text-slate-700 uppercase mb-1">
+                      {formUserRole === 'super_admin' ? 'Escola Padrão ao Entrar (Opcional)' : 'Escola *'}
                     </label>
-                    {userModalCatalogDisciplines.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-2 rounded-lg bg-white border border-slate-200 mb-2">
-                        {userModalCatalogDisciplines.map(disc => {
-                          const selected = formUserDisciplines.some(
-                            d => d.trim().toLowerCase() === disc.trim().toLowerCase()
-                          );
-                          return (
-                            <button
-                              key={disc}
-                              type="button"
-                              onClick={() =>
-                                setFormUserDisciplines(prev =>
-                                  selected
-                                    ? prev.filter(
-                                        d => d.trim().toLowerCase() !== disc.trim().toLowerCase()
-                                      )
-                                    : [...prev, disc]
-                                )
-                              }
-                              className={`px-2 py-1 rounded-md text-[11px] font-bold border cursor-pointer transition-colors ${
-                                selected
-                                  ? 'bg-indigo-600 text-white border-indigo-700'
-                                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                              }`}
-                            >
-                              {disc}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-
-                    <div className="flex gap-1.5">
-                      <input
-                        type="text"
-                        value={formUserCustomDiscipline}
-                        onChange={e => setFormUserCustomDiscipline(e.target.value)}
-                        placeholder="Adicionar disciplina (ex: Matemática)..."
-                        className="flex-1 px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const clean = formUserCustomDiscipline.trim();
-                          if (!clean) return;
-                          if (
-                            !formUserDisciplines.some(
-                              d => d.trim().toLowerCase() === clean.toLowerCase()
-                            )
-                          ) {
-                            setFormUserDisciplines(prev => [...prev, clean]);
-                          }
-                          setFormUserCustomDiscipline('');
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                    {formUserRole === 'super_admin' ? (
+                      <select
+                        value={formUserSchoolId}
+                        onChange={e => setFormUserSchoolId(e.target.value)}
+                        className="w-full p-2.5 border border-amber-300 bg-amber-50/70 rounded-xl font-bold text-amber-950"
                       >
-                        Incluir
-                      </button>
-                    </div>
-
-                    {formUserDisciplines.length > 0 && (
-                      <div className="flex flex-wrap gap-1 mt-2">
-                        {formUserDisciplines.map(d => (
-                          <span
-                            key={d}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-900 text-[11px] font-bold"
-                          >
-                            <span>{d}</span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setFormUserDisciplines(prev => prev.filter(item => item !== d))
-                              }
-                              className="text-indigo-500 hover:text-rose-600 cursor-pointer"
-                            >
-                              ×
-                            </button>
-                          </span>
+                        <option value="">Global (última escola acessada)</option>
+                        {allSchools.map(s => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
                         ))}
+                      </select>
+                    ) : isUniversalMaster ? (
+                      <select
+                        value={formUserSchoolId}
+                        onChange={e => setFormUserSchoolId(e.target.value)}
+                        className="w-full p-2.5 border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
+                      >
+                        {allSchools.map(s => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <div className="w-full p-2.5 border border-slate-200 bg-slate-50 rounded-xl font-bold text-slate-700 truncate">
+                        {currentSchool?.name || formUserSchoolId}
                       </div>
                     )}
                   </div>
                 </div>
-              )}
 
-              <div>
-                <label className="block font-bold text-slate-700 uppercase mb-1">Anotações / Função</label>
-                <input
-                  type="text"
-                  value={formUserNotes}
-                  onChange={e => setFormUserNotes(e.target.value)}
-                  placeholder="Ex: Professor de Matemática / Coordenador Pedagógico"
-                  className="w-full p-2.5 border border-slate-300 rounded-xl font-medium text-slate-800"
-                />
+                <div
+                  className={
+                    formUserRole === 'professor'
+                      ? 'grid grid-cols-1 sm:grid-cols-2 gap-4'
+                      : 'grid grid-cols-1 gap-4'
+                  }
+                >
+                  <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={formUserActive}
+                      onChange={e => setFormUserActive(e.target.checked)}
+                      className="rounded text-purple-600 focus:ring-purple-500 shrink-0"
+                    />
+                    <span className="font-bold text-slate-800">
+                      Conta ativa (autorizada a entrar com Google)
+                    </span>
+                  </label>
+
+                  {formUserRole === 'professor' && (
+                    <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-violet-200 bg-violet-50/70 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={formUserIsAeeSpecialist}
+                        onChange={e => setFormUserIsAeeSpecialist(e.target.checked)}
+                        className="rounded text-violet-600 focus:ring-violet-500 shrink-0"
+                      />
+                      <span className="font-bold text-violet-950">
+                        Professor Especialista / AEE ou PAEE (acesso completo ao módulo Educação Especial)
+                      </span>
+                    </label>
+                  )}
+                </div>
+
+                {(formUserRole === 'professor' || formUserRole === 'gestao_paac') && (
+                  <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-black text-indigo-950 uppercase text-[11px]">
+                        Habilitações para Atribuição Automática
+                      </span>
+                      <span className="text-[10px] font-semibold text-indigo-700">
+                        Vincula vagas &quot;Aguardando Docente&quot; automaticamente
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block font-bold text-slate-700 uppercase text-[10px] mb-1">
+                          Área de Conhecimento
+                        </label>
+                        <select
+                          value={formUserArea}
+                          onChange={e => setFormUserArea(e.target.value)}
+                          className="w-full p-2 border border-slate-300 rounded-lg bg-white font-bold text-slate-800"
+                        >
+                          {DEFAULT_AREA_OPTIONS.map(a => (
+                            <option key={a.code} value={a.code}>
+                              {a.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block font-bold text-slate-700 uppercase text-[10px] mb-1">
+                          Limite Semanal de Aulas
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={45}
+                          value={formUserWeeklyLimit}
+                          onChange={e =>
+                            setFormUserWeeklyLimit(Math.max(1, Number(e.target.value) || 32))
+                          }
+                          className="w-full p-2 border border-slate-300 rounded-lg bg-white font-bold text-slate-800 tabular-nums"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block font-bold text-slate-700 uppercase text-[10px] mb-1">
+                        Disciplinas / Componentes Habilitados
+                      </label>
+                      {userModalCatalogDisciplines.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto p-2 rounded-lg bg-white border border-slate-200 mb-2">
+                          {userModalCatalogDisciplines.map(disc => {
+                            const selected = formUserDisciplines.some(
+                              d => d.trim().toLowerCase() === disc.trim().toLowerCase()
+                            );
+                            return (
+                              <button
+                                key={disc}
+                                type="button"
+                                onClick={() =>
+                                  setFormUserDisciplines(prev =>
+                                    selected
+                                      ? prev.filter(
+                                          d => d.trim().toLowerCase() !== disc.trim().toLowerCase()
+                                        )
+                                      : [...prev, disc]
+                                  )
+                                }
+                                className={`px-2 py-1 rounded-md text-[11px] font-bold border cursor-pointer transition-colors ${
+                                  selected
+                                    ? 'bg-indigo-600 text-white border-indigo-700'
+                                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                                }`}
+                              >
+                                {disc}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={formUserCustomDiscipline}
+                          onChange={e => setFormUserCustomDiscipline(e.target.value)}
+                          placeholder="Adicionar disciplina (ex: Matemática)..."
+                          className="flex-1 px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const clean = formUserCustomDiscipline.trim();
+                            if (!clean) return;
+                            if (
+                              !formUserDisciplines.some(
+                                d => d.trim().toLowerCase() === clean.toLowerCase()
+                              )
+                            ) {
+                              setFormUserDisciplines(prev => [...prev, clean]);
+                            }
+                            setFormUserCustomDiscipline('');
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer"
+                        >
+                          Incluir
+                        </button>
+                      </div>
+
+                      {formUserDisciplines.length > 0 && (
+                        <div className="flex flex-wrap gap-1 mt-2">
+                          {formUserDisciplines.map(d => (
+                            <span
+                              key={d}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-900 text-[11px] font-bold"
+                            >
+                              <span>{d}</span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setFormUserDisciplines(prev => prev.filter(item => item !== d))
+                                }
+                                className="text-indigo-500 hover:text-rose-600 cursor-pointer"
+                              >
+                                ×
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block font-bold text-slate-700 uppercase mb-1">Anotações / Função</label>
+                  <input
+                    type="text"
+                    value={formUserNotes}
+                    onChange={e => setFormUserNotes(e.target.value)}
+                    placeholder="Ex: Professor de Matemática / Coordenador Pedagógico"
+                    className="w-full p-2.5 border border-slate-300 rounded-xl font-medium text-slate-800"
+                  />
+                </div>
               </div>
 
-              <div className="pt-3 border-t border-slate-100 flex gap-2">
+              <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3 text-xs">
                 <button
                   type="button"
                   onClick={() => setIsUserFormModalOpen(false)}
-                  className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl cursor-pointer"
+                  className="px-4 py-2.5 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold rounded-xl cursor-pointer transition-colors"
                 >
                   Cancelar
                 </button>
                 <button
                   type="submit"
                   disabled={isSavingUser}
-                  className="flex-1 py-2.5 bg-purple-700 hover:bg-purple-800 text-white font-bold rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                  className="px-5 py-2.5 bg-purple-700 hover:bg-purple-800 text-white font-bold rounded-xl shadow-xs cursor-pointer disabled:opacity-50 transition-colors"
                 >
                   {isSavingUser ? 'Salvando...' : editingUserAccount ? 'Salvar Alterações' : 'Cadastrar Usuário'}
                 </button>
@@ -3801,20 +3888,22 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
 
       {/* MODAL: EXCLUIR USUÁRIO */}
       {userToDelete && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl max-w-sm w-full p-6 text-center space-y-4 border border-rose-200">
-            <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
-              <Trash2 className="w-6 h-6" />
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 bg-slate-900/60 backdrop-blur-sm animate-in fade-in">
+          <div className="w-full max-w-sm max-h-[90vh] flex flex-col bg-white rounded-2xl shadow-2xl overflow-hidden pointer-events-auto border border-rose-200">
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6 text-center space-y-4">
+              <div className="w-12 h-12 rounded-2xl bg-rose-100 text-rose-600 flex items-center justify-center mx-auto">
+                <Trash2 className="w-6 h-6" />
+              </div>
+              <h3 className="text-base font-bold text-slate-900">Excluir {userToDelete.name}?</h3>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Tem certeza que deseja remover esta conta de usuário do sistema?
+              </p>
             </div>
-            <h3 className="text-base font-bold text-slate-900">Excluir {userToDelete.name}?</h3>
-            <p className="text-xs text-slate-600 leading-relaxed">
-              Tem certeza que deseja remover esta conta de usuário do sistema?
-            </p>
-            <div className="flex gap-2 pt-2">
+            <div className="shrink-0 border-t border-slate-200 bg-slate-50 px-4 py-3 sm:px-6 flex items-center justify-end gap-3">
               <button
                 type="button"
                 onClick={() => setUserToDelete(null)}
-                className="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl cursor-pointer"
+                className="px-4 py-2 bg-white border border-slate-300 hover:bg-slate-100 text-slate-700 font-bold text-xs rounded-xl cursor-pointer"
               >
                 Cancelar
               </button>
@@ -3822,7 +3911,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                 type="button"
                 disabled={isDeletingUser}
                 onClick={handleConfirmDeleteUser}
-                className="flex-1 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer disabled:opacity-50"
               >
                 {isDeletingUser ? 'Excluindo...' : 'Sim, Excluir'}
               </button>
