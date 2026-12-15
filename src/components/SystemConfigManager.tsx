@@ -985,7 +985,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   const handleSaveUserAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = formUserName.trim();
-    const cleanEmail = normalizeEmailInput(formUserEmail);
+    const cleanEmail = normalizeEmailInput(formUserEmail).trim().toLowerCase();
 
     if (!cleanName) {
       showToast('Digite o nome completo do servidor.', 'erro');
@@ -1052,6 +1052,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         role: formUserRole,
         roleLabel: getRoleLabel(formUserRole),
         active: formUserActive,
+        ativo: formUserActive,
         isUniversal: formUserRole === 'super_admin',
         isAeeSpecialist: formUserIsAeeSpecialist === true ? true : undefined,
         area: isTeachingRole ? formUserArea || 'LGG' : undefined,
@@ -1144,9 +1145,13 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       showToast('Não é permitido desativar a própria conta autenticada.', 'erro');
       return;
     }
+    const nextActive = target.active === false ? true : false;
+    const normalizedTargetEmail = target.email ? target.email.trim().toLowerCase() : undefined;
     const updatedUser: UserAccount = {
       ...target,
-      active: target.active === false ? true : false,
+      email: normalizedTargetEmail,
+      active: nextActive,
+      ativo: nextActive,
     };
     const updatedList = usuarios.map(u => (u.id === target.id ? updatedUser : u));
     setUsuarios(updatedList);

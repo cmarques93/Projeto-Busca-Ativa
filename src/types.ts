@@ -234,6 +234,7 @@ export interface UserAccount {
   createdAt: string;
   lastLogin?: string;
   active: boolean;
+  ativo?: boolean; // Espelho de compatibilidade com regras/consultas em português (sempre sincronizado com active)
   notes?: string;
   schoolId?: string; // Vínculo da escola à qual pertence
   anoLetivo?: number; // Ano letivo de lotação do servidor (legados sem campo pertencem a 2026 via matchesAcademicYear)

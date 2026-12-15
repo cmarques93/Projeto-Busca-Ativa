@@ -21,7 +21,7 @@ import { signInWithGoogle, signOutFirebase } from '../lib/firebase';
 import { DEFAULT_SCHOOL_ID } from '../data/fallbackData';
 
 const UNAUTHORIZED_EMAIL_MESSAGE =
-  'Acesso não autorizado. Solicite à gestão da sua escola o cadastro deste e-mail Google no sistema.';
+  'E-mail não encontrado na lista da escola. Solicite à gestão o cadastro deste e-mail Google no Gerenciador Central → Usuários.';
 
 interface LoginScreenProps {
   onLoginSuccess: (session: UserSession) => void;
@@ -43,7 +43,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const isFirebaseVerified = Boolean(firebaseUser && firebaseUser.emailVerified && firebaseUser.email);
 
   const completeAuthorizedSignIn = async (fbUser: FirebaseUser) => {
-    const email = normalizeEmail(fbUser.email);
+    const rawEmail = (fbUser.email || '').trim();
+    const email = normalizeEmail(rawEmail).trim().toLowerCase();
     if (!fbUser.uid || !email) {
       await signOutFirebase().catch(() => {});
       setErrorMessage(UNAUTHORIZED_EMAIL_MESSAGE);
@@ -57,7 +58,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     try {
       const resolution = await firestoreService.resolveGoogleUserLogin(
         fbUser.uid,
-        email,
+        rawEmail,
         fbUser.displayName
       );
 
@@ -65,7 +66,24 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         await signOutFirebase().catch(() => {});
         firestoreService.clearReadCache();
         setInfoMessage(null);
-        setErrorMessage(UNAUTHORIZED_EMAIL_MESSAGE);
+
+        if (resolution.reason === 'permission_denied') {
+          setErrorMessage(
+            `Falha de permissão ao consultar ou vincular o cadastro no banco de dados (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules atualizado foi publicado no banco Firestore correto.`
+          );
+        } else if (resolution.reason === 'connection_error' || resolution.reason === 'error') {
+          setErrorMessage(
+            `Falha de conexão ou banco incorreto ao consultar cadastro no banco (${resolution.errorCode || 'erro de comunicação'}). Verifique a internet e a configuração do banco Firestore em produção.`
+          );
+        } else if (resolution.reason === 'inactive') {
+          setErrorMessage(
+            `O e-mail ${email} foi localizado, mas está inativo no sistema. Solicite à direção ou coordenação a reativação do acesso.`
+          );
+        } else {
+          setErrorMessage(
+            `E-mail não encontrado na lista da escola (${email}). Solicite à gestão o cadastro deste e-mail Google no Gerenciador Central → Usuários.`
+          );
+        }
         return;
       }
 
@@ -127,11 +145,20 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       };
 
       onLoginSuccess(session);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Erro ao validar acesso Google:', err);
       await signOutFirebase().catch(() => {});
       setInfoMessage(null);
-      setErrorMessage(UNAUTHORIZED_EMAIL_MESSAGE);
+      const code = String(err?.code || '').toLowerCase();
+      if (code.includes('permission-denied')) {
+        setErrorMessage(
+          'Falha de permissão ao consultar cadastro no banco de dados (permission-denied). Verifique as regras publicadas do Firestore.'
+        );
+      } else {
+        setErrorMessage(
+          `Falha de conexão ao consultar cadastro no banco (${err?.code || 'erro inesperado'}). Tente novamente em instantes.`
+        );
+      }
     } finally {
       setValidatingAccess(false);
     }

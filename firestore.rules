@@ -102,10 +102,14 @@ service cloud.firestore {
       return get(userDocPath()).data;
     }
 
-    // Suporta o campo oficial 'active' (e fallback legado 'ativo' apenas quando 'active' não existe)
+    // Suporta active e ativo (exige ao menos um true e nenhum explicitamente false)
     function isRecordActive(data) {
-      return (('active' in data) && data.active == true)
-        || (!('active' in data) && ('ativo' in data) && data.ativo == true);
+      return (
+        (('active' in data) && data.active == true)
+        || (('ativo' in data) && data.ativo == true)
+      )
+      && (!('active' in data) || data.active == true)
+      && (!('ativo' in data) || data.ativo == true);
     }
 
     function isMasterAdmin() {
@@ -553,13 +557,16 @@ service cloud.firestore {
     match /users/{userId} {
       allow get: if isVerifiedUser() && isValidId(userId) && (
         request.auth.uid == userId
-        || isMasterAdmin()
         || (
           resource != null
           && ('email' in existing())
           && existing().email is string
-          && existing().email.lower() == authEmail()
+          && (
+            existing().email == request.auth.token.email
+            || existing().email.lower() == authEmail()
+          )
         )
+        || isMasterAdmin()
         || (
           resource != null
           && ('schoolId' in existing())
@@ -568,8 +575,14 @@ service cloud.firestore {
         )
       );
 
-      allow list: if isMasterAdmin()
-        || (isVerifiedUser() && resource.data.email == authEmail())
+      allow list: if (
+          isVerifiedUser()
+          && (
+            resource.data.email == request.auth.token.email
+            || resource.data.email == authEmail()
+          )
+        )
+        || isMasterAdmin()
         || (isActiveStaff() && userSchoolId() != '' && resource.data.schoolId == userSchoolId());
 
       allow create: if isVerifiedUser()

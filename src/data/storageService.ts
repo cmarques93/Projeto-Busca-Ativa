@@ -1003,6 +1003,7 @@ export const storageService = {
     schoolId?: string;
     isUniversal?: boolean;
     active?: boolean;
+    ativo?: boolean;
     anoLetivo?: number;
     isAeeSpecialist?: boolean;
     area?: UserAccount['area'];
@@ -1012,10 +1013,11 @@ export const storageService = {
     renovadoEm?: string;
   }): UserAccount => {
     const cleanName = data.name.trim();
-    const cleanEmail = normalizeEmail(data.email);
+    const cleanEmail = normalizeEmail(data.email).trim().toLowerCase();
     const cleanUsername = data.username?.trim() || cleanEmail || cleanName.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, '.');
     const isUniv = data.isUniversal || data.role === 'super_admin';
     const targetSchoolId = isUniv ? undefined : (data.schoolId || storageService.getActiveSchoolId());
+    const isActive = data.active !== false && data.ativo !== false;
 
     const newUser: UserAccount = {
       id: `usr-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
@@ -1025,7 +1027,8 @@ export const storageService = {
       role: data.role,
       roleLabel: getRoleLabel(data.role),
       createdAt: new Date().toISOString(),
-      active: data.active !== false,
+      active: isActive,
+      ativo: isActive,
       notes: data.notes?.trim() || '',
       schoolId: targetSchoolId,
       isUniversal: isUniv || undefined,
@@ -1054,7 +1057,14 @@ export const storageService = {
 
     const nextRole = updates.role || users[idx].role;
     const isMaster = nextRole === 'super_admin' || updates.isUniversal === true;
-    const nextEmail = updates.email !== undefined ? normalizeEmail(updates.email) : users[idx].email;
+    const rawNextEmail = updates.email !== undefined ? updates.email : users[idx].email;
+    const nextEmail = rawNextEmail ? normalizeEmail(rawNextEmail).trim().toLowerCase() : '';
+    const nextActive =
+      updates.active !== undefined
+        ? updates.active
+        : updates.ativo !== undefined
+        ? updates.ativo
+        : users[idx].active !== false && users[idx].ativo !== false;
 
     users[idx] = {
       ...users[idx],
@@ -1063,6 +1073,8 @@ export const storageService = {
       username: nextEmail || updates.username || users[idx].username,
       role: nextRole,
       roleLabel: updates.role ? getRoleLabel(updates.role) : users[idx].roleLabel,
+      active: nextActive,
+      ativo: nextActive,
       schoolId: isMaster ? undefined : (updates.schoolId !== undefined ? updates.schoolId : users[idx].schoolId),
       isUniversal: isMaster ? true : undefined,
     };

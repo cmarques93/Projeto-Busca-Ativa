@@ -682,9 +682,12 @@ export const firestoreService = {
     authorized: boolean;
     user?: UserAccount;
     linkedNow?: boolean;
-    reason?: 'not_registered' | 'inactive' | 'error';
+    reason?: 'not_registered' | 'inactive' | 'permission_denied' | 'connection_error' | 'error';
+    errorCode?: string;
+    errorDetails?: string;
   }> {
-    const normalizedEmail = normalizeEmail(rawEmail);
+    const trimmedRawEmail = (rawEmail || '').trim();
+    const normalizedEmail = normalizeEmail(trimmedRawEmail).trim().toLowerCase();
     if (!uid || !normalizedEmail) {
       return { authorized: false, reason: 'not_registered' };
     }
@@ -702,6 +705,11 @@ export const firestoreService = {
       }
     };
 
+    const isAccountActive = (data: Partial<UserAccount>): boolean =>
+      data.active !== false && data.ativo !== false;
+
+    let currentStage: 'read_uid' | 'bootstrap_master' | 'query_email' | 'link_uid' = 'read_uid';
+
     try {
       // 1. Verifica se já existe documento /users/{uid} vinculado ao usuário autenticado
       const uidRef = doc(db, 'users', uid);
@@ -709,7 +717,7 @@ export const firestoreService = {
       if (uidSnap.exists()) {
         const data = uidSnap.data() as UserAccount;
         const docEmail = normalizeEmail(data.email || data.username);
-        if (data.active === false) {
+        if (!isAccountActive(data)) {
           return { authorized: false, reason: 'inactive' };
         }
         if (docEmail && docEmail.includes('@') && docEmail !== normalizedEmail && !isMasterAdminEmail(normalizedEmail)) {
@@ -720,6 +728,8 @@ export const firestoreService = {
           id: uid,
           uid,
           email: normalizedEmail,
+          active: true,
+          ativo: true,
           lastLogin: nowIso,
         };
         setDoc(uidRef, sanitizeForFirestore({ lastLogin: nowIso, uid, email: normalizedEmail }), { merge: true }).catch(() => {});
@@ -729,6 +739,7 @@ export const firestoreService = {
 
       // 2. Proprietário Master Global (bootstrap automático caso ainda não exista /users/{uid})
       if (isMasterAdminEmail(normalizedEmail)) {
+        currentStage = 'bootstrap_master';
         const masterUser: UserAccount = {
           id: uid,
           uid,
@@ -738,6 +749,7 @@ export const firestoreService = {
           role: 'super_admin',
           roleLabel: roleLabelFor('super_admin'),
           active: true,
+          ativo: true,
           isUniversal: true,
           createdAt: nowIso,
           lastLogin: nowIso,
@@ -747,15 +759,23 @@ export const firestoreService = {
         return { authorized: true, user: masterUser, linkedNow: true };
       }
 
-      // 3. Primeiro acesso: busca pré-cadastro ativo pelo e-mail Google normalizado
+      // 3. Primeiro acesso: busca pré-cadastro ativo pelo e-mail Google normalizado em minúsculas
+      currentStage = 'query_email';
       const qEmail = query(collection(db, 'users'), where('email', '==', normalizedEmail));
-      const snap = await getDocs(qEmail);
+      let snap = await getDocs(qEmail);
+
+      // Fallback legado caso o pré-cadastro antigo tenha sido gravado com maiúsculas idênticas ao token Google
+      if (snap.empty && trimmedRawEmail && trimmedRawEmail !== normalizedEmail) {
+        const qExact = query(collection(db, 'users'), where('email', '==', trimmedRawEmail));
+        snap = await getDocs(qExact);
+      }
+
       const activeMatches: { id: string; data: UserAccount }[] = [];
       let foundInactive = false;
 
       snap.forEach(d => {
         const data = d.data() as UserAccount;
-        if (data.active === false) {
+        if (!isAccountActive(data)) {
           foundInactive = true;
         } else {
           activeMatches.push({ id: d.id, data });
@@ -768,6 +788,15 @@ export const firestoreService = {
 
       const preMatch = activeMatches[0];
       const isSuper = preMatch.data.role === 'super_admin' || preMatch.data.isUniversal === true;
+      const parsedWeeklyLimit =
+        preMatch.data.weeklyLimit !== undefined && preMatch.data.weeklyLimit !== null && Number.isFinite(Number(preMatch.data.weeklyLimit))
+          ? Number(preMatch.data.weeklyLimit)
+          : undefined;
+      const parsedAnoLetivo =
+        preMatch.data.anoLetivo !== undefined && preMatch.data.anoLetivo !== null && Number.isFinite(Number(preMatch.data.anoLetivo))
+          ? Number(preMatch.data.anoLetivo)
+          : undefined;
+
       const linkedUser: UserAccount = {
         ...preMatch.data,
         id: uid,
@@ -779,20 +808,55 @@ export const firestoreService = {
         role: preMatch.data.role,
         roleLabel: preMatch.data.roleLabel || roleLabelFor(preMatch.data.role),
         active: true,
+        ativo: true,
         schoolId: isSuper ? undefined : (preMatch.data.schoolId || DEFAULT_SCHOOL_ID),
         defaultSchoolId: isSuper ? (preMatch.data.defaultSchoolId || preMatch.data.schoolId || undefined) : undefined,
         isUniversal: isSuper ? true : undefined,
+        isAeeSpecialist: preMatch.data.isAeeSpecialist === true ? true : undefined,
+        weeklyLimit: parsedWeeklyLimit,
+        anoLetivo: parsedAnoLetivo,
         createdAt: preMatch.data.createdAt || nowIso,
         lastLogin: nowIso,
       };
+      delete (linkedUser as any).pin;
 
+      currentStage = 'link_uid';
       await setDoc(uidRef, sanitizeForFirestore(linkedUser));
       invalidateCollectionCache('users');
       return { authorized: true, user: linkedUser, linkedNow: true };
-    } catch (e) {
+    } catch (e: any) {
       markQuotaExceededIfApplicable(e);
-      console.error('Erro ao validar e-mail Google no Firestore:', e);
-      return { authorized: false, reason: 'error' };
+      const rawCode = String(e?.code || '').toLowerCase();
+      const rawMsg = String(e?.message || e || '');
+      const lowerMsg = rawMsg.toLowerCase();
+      console.error(`Erro ao validar e-mail Google no Firestore [${currentStage}]:`, e);
+
+      const isPermissionDenied =
+        rawCode.includes('permission-denied') ||
+        lowerMsg.includes('missing or insufficient permissions') ||
+        lowerMsg.includes('permission_denied');
+
+      const isConnectionOrDbError =
+        rawCode.includes('unavailable') ||
+        rawCode.includes('not-found') ||
+        rawCode.includes('failed-precondition') ||
+        rawCode.includes('deadline-exceeded') ||
+        rawCode.includes('resource-exhausted') ||
+        lowerMsg.includes('client is offline') ||
+        lowerMsg.includes('could not reach cloud firestore') ||
+        lowerMsg.includes('database') ||
+        lowerMsg.includes('network');
+
+      return {
+        authorized: false,
+        reason: isPermissionDenied
+          ? 'permission_denied'
+          : isConnectionOrDbError
+          ? 'connection_error'
+          : 'error',
+        errorCode: rawCode || currentStage,
+        errorDetails: `${currentStage}: ${rawMsg}`,
+      };
     }
   },
 
@@ -844,7 +908,8 @@ export const firestoreService = {
     const path = `users/${cleanId}`;
     try {
       const isMaster = cleanId === 'usr-master' || user.role === 'super_admin' || user.isUniversal === true;
-      const normalizedEmail = user.email ? normalizeEmail(user.email) : undefined;
+      const normalizedEmail = user.email ? normalizeEmail(user.email).trim().toLowerCase() : undefined;
+      const isActive = user.active !== false && user.ativo !== false;
       const cleanDefaultSchool = isMaster
         ? (user.defaultSchoolId ? sanitizeDocId(user.defaultSchoolId) : null)
         : undefined;
@@ -853,6 +918,8 @@ export const firestoreService = {
         id: cleanId,
         email: normalizedEmail,
         username: normalizedEmail || user.username,
+        active: isActive,
+        ativo: isActive,
         schoolId: isMaster ? undefined : (user.schoolId || schoolId || DEFAULT_SCHOOL_ID),
         defaultSchoolId: cleanDefaultSchool as string | undefined,
         isUniversal: isMaster ? true : undefined,
