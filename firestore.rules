@@ -72,6 +72,20 @@ service cloud.firestore {
         || ((data[field] is int || data[field] is float) && data[field] >= 2020 && data[field] <= 2100);
     }
 
+    function isOptionalDateOrTimestamp(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is string && data[field].size() <= 60)
+        || data[field] is timestamp;
+    }
+
+    function isOptionalFlexibleYear(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || ((data[field] is int || data[field] is float) && data[field] >= 2020 && data[field] <= 2100)
+        || (data[field] is string && data[field].size() <= 10);
+    }
+
     function normalizedBool(data, field) {
       return (field in data) && data[field] == true;
     }
@@ -277,18 +291,18 @@ service cloud.firestore {
         && isOptionalString(data, 'defaultSchoolId', 100)
         && isOptionalString(data, 'area', 80)
         && isOptionalString(data, 'notes', 2000)
-        && isOptionalString(data, 'createdAt', 60)
-        && isOptionalString(data, 'updatedAt', 60)
-        && isOptionalString(data, 'lastLogin', 60)
+        && isOptionalDateOrTimestamp(data, 'createdAt')
+        && isOptionalDateOrTimestamp(data, 'updatedAt')
+        && isOptionalDateOrTimestamp(data, 'lastLogin')
         && isOptionalString(data, 'renovadoDeUserId', 160)
-        && isOptionalString(data, 'renovadoEm', 60)
+        && isOptionalDateOrTimestamp(data, 'renovadoEm')
         && isOptionalBool(data, 'active')
         && isOptionalBool(data, 'ativo')
         && isOptionalBool(data, 'isUniversal')
         && isOptionalBool(data, 'isAeeSpecialist')
-        && isOptionalYear(data, 'anoLetivo')
+        && isOptionalFlexibleYear(data, 'anoLetivo')
         && isOptionalNumber(data, 'weeklyLimit')
-        && (!('disciplines' in data) || (data.disciplines is list && data.disciplines.size() <= 40));
+        && (!('disciplines' in data) || data.disciplines == null || (data.disciplines is list && data.disciplines.size() <= 40));
     }
 
     function matchesPreRegisteredUserDoc(data, preData) {
@@ -298,13 +312,22 @@ service cloud.firestore {
         && isRecordActive(preData)
         && ('role' in data) && ('role' in preData)
         && data.role == preData.role
-        && isSchoolAssignableRole(data.role)
-        && !normalizedBool(data, 'isUniversal')
+        && isValidRole(data.role)
+        && normalizedBool(data, 'isUniversal') == normalizedBool(preData, 'isUniversal')
+        && normalizedBool(data, 'isAeeSpecialist') == normalizedBool(preData, 'isAeeSpecialist')
         && (
-          ('schoolId' in preData && preData.schoolId is string && preData.schoolId.size() > 0 && data.schoolId == preData.schoolId)
-          || ((!('schoolId' in preData) || !(preData.schoolId is string) || preData.schoolId.size() == 0) && data.schoolId == 'ee-arlindo-silvestre')
-        )
-        && normalizedBool(data, 'isAeeSpecialist') == normalizedBool(preData, 'isAeeSpecialist');
+          (
+            'schoolId' in preData
+            && preData.schoolId is string
+            && preData.schoolId.size() > 0
+            && ('schoolId' in data)
+            && data.schoolId == preData.schoolId
+          )
+          || (
+            (!('schoolId' in preData) || preData.schoolId == null || !(preData.schoolId is string) || preData.schoolId.size() == 0)
+            && (!('schoolId' in data) || data.schoolId == null || data.schoolId == '' || data.schoolId == 'ee-arlindo-silvestre')
+          )
+        );
     }
 
     // Vínculo seguro de 1º acesso (pré-cadastro por e-mail -> /users/{uid}) sem escalonamento de privilégios
