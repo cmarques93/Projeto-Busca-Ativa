@@ -2883,7 +2883,7 @@ export const MonthlyReport: React.FC<MonthlyReportProps> = ({
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto">
+            <div className="flex-1 overflow-y-auto overflow-x-auto">
               {filteredCriticalStudents.length === 0 ? (
                 <div className="p-12 text-center">
                   <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto mb-2" />

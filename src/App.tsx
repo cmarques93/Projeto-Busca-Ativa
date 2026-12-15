@@ -3178,7 +3178,7 @@ export default function App() {
       {/* Main Container Area — key garante remontagem limpa ao entrar/sair do Modo Simulação e ao alternar Professor Simulado */}
       <main
         key={activePersonaRenderKey}
-        className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6"
+        className="flex-1 w-full max-w-none px-3 sm:px-5 lg:px-8 py-5 sm:py-6"
       >
         {/* Banner de Sincronização em Tempo Real com o Firebase */}
         {syncNotification && (
@@ -4356,7 +4356,7 @@ export default function App() {
 
       {/* Institutional Footer */}
       <footer className="bg-white border-t border-slate-200 mt-12 py-6 text-xs text-slate-500">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+        <div className="w-full max-w-none px-3 sm:px-5 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <span className="font-bold text-slate-700">{currentSchool.name}</span>
             <span>·</span>

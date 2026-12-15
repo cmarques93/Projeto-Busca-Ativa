@@ -56,7 +56,7 @@ export const SimulationControlBar: React.FC<SimulationControlBarProps> = ({
       aria-label="Barra de Controle do Modo Simulação"
       className="sticky top-0 z-50 w-full bg-amber-400 text-slate-950 border-b-2 border-amber-600/80 shadow-md"
     >
-      <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 py-2 flex flex-col gap-2">
+      <div className="w-full max-w-none px-3 sm:px-5 lg:px-8 py-2 flex flex-col gap-2">
         {/* Linha principal: aviso fixo + seletor de ano + perfil + encerrar */}
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2">
           {/* Aviso fixo de simulação local */}

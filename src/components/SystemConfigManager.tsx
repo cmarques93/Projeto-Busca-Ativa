@@ -1754,7 +1754,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
           </div>
 
           {/* Lista de Escolas Cadastradas */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4">
             {allSchools.map(sch => {
               const isCurrent = sch.id === activeSchoolId;
               const schCycle = getSchoolAcademicCycle(sch);

@@ -228,7 +228,7 @@ export const MasterControlTower: React.FC<MasterControlTowerProps> = ({
             <span>Carregando dados das unidades...</span>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-4">
             {metrics.map(m => {
               const quotaStyle = QUOTA_STYLES[m.quotaLevel];
               const isSelected = activeSchoolId === m.schoolId;

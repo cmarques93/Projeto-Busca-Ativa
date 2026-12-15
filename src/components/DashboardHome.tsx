@@ -429,7 +429,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = React.memo(({
       {/* A. PERFIL: PROFESSOR                                                      */}
       {/* ========================================================================= */}
       {isProfessor && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
           {hasDiario && (
             <button
               type="button"
@@ -699,7 +699,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = React.memo(({
       {/* B. PERFIL: GESTÃO / PAAC                                                  */}
       {/* ========================================================================= */}
       {isGestao && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
           {(hasDiario || hasPortaria) && (
             <button
               type="button"
@@ -1010,7 +1010,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = React.memo(({
       {/* C. PERFIL: AOE (ORGANIZAÇÃO ESCOLAR / ENTRADAS & SAÍDAS)                  */}
       {/* ========================================================================= */}
       {isAOE && (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
           {hasPortaria && (
             <button
               type="button"
@@ -1121,7 +1121,7 @@ export const DashboardHome: React.FC<DashboardHomeProps> = React.memo(({
           </button>
 
           {/* Grid dos Módulos Principais Liberados */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
             {(hasDiario || hasPortaria) && (
               <button
                 type="button"

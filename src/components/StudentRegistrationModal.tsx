@@ -832,7 +832,7 @@ Juliana Cristina Vieira;2024-7755;19 95432-1098`;
                     <span>Prévia de Alunos Reconhecidos ({parsedPreview.length}):</span>
                   </div>
 
-                  <div className="max-h-48 overflow-y-auto border border-slate-200 rounded-lg">
+                  <div className="max-h-48 overflow-y-auto overflow-x-auto border border-slate-200 rounded-lg">
                     <table className="w-full text-left text-xs">
                       <thead className="bg-slate-100 text-slate-600 sticky top-0">
                         <tr>

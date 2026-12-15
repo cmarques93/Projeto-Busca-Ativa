@@ -609,7 +609,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
     <header className={`${isDemoMode ? 'relative' : 'md:sticky md:top-0'} z-30 shadow-xs`}>
       {/* 1. Barra Principal Unificada (Identidade EduScope 360 + Escola + Perfil Ativo + Sessão) */}
       <div className="bg-linear-to-br from-slate-900 via-indigo-950 to-slate-900 text-white border-b border-slate-800/90">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+        <div className="w-full max-w-none px-3 sm:px-5 lg:px-8 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
           {/* Esquerda: Marca única, subtítulo e identificação da escola */}
           <div className="flex items-center gap-3.5 min-w-0">
             <button
@@ -660,7 +660,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
           </div>
 
           {/* Direita: Manual + Perfil Ativo + Controles de Sessão */}
-          <div className="flex flex-wrap items-center justify-between lg:justify-end gap-2 shrink-0">
+          <div className="flex flex-wrap items-center justify-start lg:justify-end gap-2 min-w-0 max-w-full">
             {onOpenUserManual && (
               <>
                 <button
@@ -853,9 +853,9 @@ export const Header: React.FC<HeaderProps> = React.memo(({
         {/* Barra de Contexto Operacional do Master Global (Seletor de Escola + Ano 2026/2027 + Papel Ativo) */}
         {showMasterContextStrip && onChangeMasterActingRole && (
           <div className="border-t border-slate-800/90 bg-slate-950/60">
-            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="w-full max-w-none px-3 sm:px-5 lg:px-8 py-2 flex flex-wrap items-center justify-between gap-2.5">
               {/* Esquerda: Seletor de Escola + Seletor de Ano 2026/2027 */}
-              <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                 {onOpenSchoolSelector && (
                   <button
                     type="button"
@@ -886,7 +886,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
               </div>
 
               {/* Direita: Seletor Rápido de Papel */}
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                 <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wide whitespace-nowrap">
                   Perfil:
                 </span>
@@ -1013,7 +1013,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
 
       {/* 2. Barra Superior de Funcionalidades Liberadas para a Escola + Ações Operacionais */}
       <div className="bg-white border-b border-slate-200 relative">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col md:flex-row md:items-center justify-between gap-1.5 md:gap-3">
+        <div className="w-full max-w-none px-3 sm:px-5 lg:px-8 flex flex-col md:flex-row md:items-center justify-between gap-1.5 md:gap-3">
           {/* Menu de Módulos Liberados (Compacto, sem rolagem horizontal em desktop e com menu "Mais" automático) */}
           {navItems.length > 0 && (
             <div ref={navContainerRef} className="relative flex-1 min-w-0">
@@ -1162,7 +1162,7 @@ export const Header: React.FC<HeaderProps> = React.memo(({
       {/* 3. Barra Contextual de Retorno (Exibida quando o usuário está dentro de um módulo ou possui histórico) */}
       {!isUniversalMaster && (isNotHome || canGoBack) && (
         <div className="bg-slate-50 border-b border-slate-200/90">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-2 flex items-center gap-3">
+          <div className="w-full max-w-none px-3 sm:px-5 lg:px-8 py-2 flex items-center gap-3">
             {onGoBack && (canGoBack || isNotHome) && (
               <button
                 type="button"

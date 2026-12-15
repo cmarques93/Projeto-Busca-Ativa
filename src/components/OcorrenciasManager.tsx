@@ -3646,7 +3646,7 @@ export const OcorrenciasManager: React.FC<OcorrenciasManagerProps> = ({
                   </div>
                 </div>
 
-                <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-2xs">
+                <div className="bg-white border border-slate-200 rounded-2xl overflow-x-auto shadow-2xs">
                   <table className="w-full text-xs text-left">
                     <thead className="bg-slate-50 text-slate-700 font-bold border-b border-slate-200 uppercase text-[11px]">
                       <tr>

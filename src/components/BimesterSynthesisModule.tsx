@@ -3525,7 +3525,7 @@ export const BimesterSynthesisModule: React.FC<BimesterSynthesisModuleProps> = (
 
           {/* BLOCO INFERIOR: ESTUDANTES TRANSFERIDOS (EXATAMENTE COMO NA PLANILHA OFICIAL) */}
           {activeClass && transferredStudentsInClass.length > 0 && (
-            <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden max-w-md">
+            <div className="bg-white border border-slate-200 rounded-2xl overflow-x-auto max-w-md w-full">
               <div className="px-3.5 py-2 bg-slate-100 border-b border-slate-200 text-xs font-bold text-slate-800 flex items-center justify-between">
                 <span>Estudantes Transferidos</span>
                 <span className="font-mono tabular-nums text-slate-500">

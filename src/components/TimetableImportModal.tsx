@@ -1460,7 +1460,7 @@ export const TimetableImportModal: React.FC<TimetableImportModalProps> = ({
                       </select>
                     </div>
                   </div>
-                  <div className="max-h-56 overflow-y-auto">
+                  <div className="max-h-56 overflow-y-auto overflow-x-auto">
                     <table className="w-full text-left text-[11px]">
                       <thead className="bg-slate-50 border-b border-slate-200 text-[10px] uppercase text-slate-500 sticky top-0">
                         <tr>

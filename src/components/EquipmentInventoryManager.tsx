@@ -1098,7 +1098,7 @@ export const EquipmentInventoryManager: React.FC<EquipmentInventoryManagerProps>
           )}
 
           {/* Grid de Cards por Tipo */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-5">
             {equipmentTypes.map((tipo, idx) => {
               const st = inventoryStats.byType.get(tipo) || {
                 total: 0,

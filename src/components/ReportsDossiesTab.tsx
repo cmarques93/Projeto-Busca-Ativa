@@ -778,7 +778,7 @@ export const ReportsDossiesTab: React.FC<ReportsDossiesTabProps> = ({
                     Nenhum registro detalhado de frequência localizado para o recorte selecionado.
                   </p>
                 ) : (
-                  <div className="border border-slate-300 rounded-xl overflow-hidden">
+                  <div className="border border-slate-300 rounded-xl overflow-x-auto">
                     <table className="w-full border-collapse text-xs">
                       <thead>
                         <tr className="bg-slate-100 text-slate-700">
@@ -847,6 +847,7 @@ export const ReportsDossiesTab: React.FC<ReportsDossiesTabProps> = ({
                     O estudante não possui ocorrências disciplinares no recorte selecionado.
                   </p>
                 ) : (
+                  <div className="overflow-x-auto">
                   <table className="w-full border-collapse border border-slate-300 text-xs">
                     <thead>
                       <tr className="bg-slate-100 text-slate-700">
@@ -891,6 +892,7 @@ export const ReportsDossiesTab: React.FC<ReportsDossiesTabProps> = ({
                       ))}
                     </tbody>
                   </table>
+                  </div>
                 )}
               </div>
 

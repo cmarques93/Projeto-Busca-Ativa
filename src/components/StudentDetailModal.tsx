@@ -2383,7 +2383,7 @@ export const StudentDetailModal: React.FC<StudentDetailModalProps> = ({
                   </span>
                 </div>
 
-                <div className="border border-slate-200 rounded-lg overflow-hidden text-xs">
+                <div className="border border-slate-200 rounded-lg overflow-x-auto text-xs">
                   <table className="w-full text-left">
                     <thead className="bg-slate-100 text-slate-600 font-semibold">
                       <tr>
@@ -2590,7 +2590,7 @@ export const StudentDetailModal: React.FC<StudentDetailModalProps> = ({
                     Nenhuma entrada em atraso ou saída antecipada registrada para este estudante.
                   </div>
                 ) : (
-                  <div className="border border-slate-200 rounded-lg overflow-hidden text-xs max-h-56 overflow-y-auto">
+                  <div className="border border-slate-200 rounded-lg overflow-x-auto text-xs max-h-56 overflow-y-auto">
                     <table className="w-full text-left">
                       <thead className="bg-slate-100 text-slate-600 font-semibold sticky top-0">
                         <tr>
