@@ -4,6 +4,7 @@ import {
   getDoc,
   getDocs,
   setDoc,
+  updateDoc,
   deleteDoc,
   writeBatch,
   getDocFromServer,
@@ -370,6 +371,10 @@ async function querySchoolScopedCollection<T extends { id: string; schoolId?: st
         return await runLegacyScan();
       }
 
+      if (!schoolId && !isMasterSession) {
+        return [];
+      }
+
       const q = schoolId ? query(colRef, where('schoolId', '==', schoolId)) : colRef;
       const snap = await getDocs(q);
       const list: T[] = [];
@@ -535,16 +540,49 @@ export const firestoreService = {
   },
 
   // === SCHOOLS (Unidades Escolares cadastradas no sistema SaaS) ===
-  async getSchools(): Promise<School[]> {
+  async getSchoolById(schoolId: string): Promise<School | null> {
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      return store.schools.find(s => s.id === schoolId) || store.schools[0] || null;
+    }
+    const cleanId = sanitizeDocId(schoolId);
+    if (!cleanId) return null;
+    const snap = await getDoc(doc(db, 'schools', cleanId));
+    if (!snap.exists()) return null;
+    return { id: snap.id, ...snap.data() } as School;
+  },
+
+  async getSchools(schoolIdHint?: string): Promise<School[]> {
     if (isDemoModeActive()) {
       return [...getDemoStore().schools];
     }
-    const cacheKey = 'schools:all';
+    const isMasterSession = isMasterAdminEmail(auth.currentUser?.email);
+    const resolvedHint =
+      schoolIdHint?.trim() ||
+      (typeof window !== 'undefined' && window.localStorage.getItem('sigaescola_active_school_id')) ||
+      DEFAULT_SCHOOL_ID;
+    const cacheKey = isMasterSession ? 'schools:all' : `schools:${resolvedHint}`;
     const cached = getCachedCollection<School>(cacheKey);
     if (cached) return [...cached];
     if (isWithinQuotaCooldown()) return DEFAULT_SCHOOLS;
 
     return runDeduplicated(`col:${cacheKey}`, async () => {
+      // Usuários escolares (não-Master) leem diretamente /schools/{schoolId} (evitando listagem aberta bloqueada em firestore.rules)
+      if (!isMasterSession) {
+        try {
+          const ownSnap = await getDoc(doc(db, 'schools', sanitizeDocId(resolvedHint)));
+          if (ownSnap.exists()) {
+            const single = [{ id: ownSnap.id, ...ownSnap.data() } as School];
+            setCachedCollection(cacheKey, single);
+            return single;
+          }
+        } catch (e) {
+          markQuotaExceededIfApplicable(e);
+          console.warn(`Erro ao ler documento da escola /schools/${resolvedHint}:`, e);
+        }
+        return DEFAULT_SCHOOLS;
+      }
+
       try {
         const snap = await getDocs(collection(db, 'schools'));
         const list: School[] = [];
@@ -560,20 +598,6 @@ export const firestoreService = {
         setCachedCollection(cacheKey, sorted);
         return sorted;
       } catch (e) {
-        // Usuários escolares sob regras Multi-Tenant estritas leem diretamente o documento da própria escola
-        try {
-          const activeId =
-            (typeof window !== 'undefined' && window.localStorage.getItem('sigaescola_active_school_id')) ||
-            DEFAULT_SCHOOL_ID;
-          const ownSnap = await getDoc(doc(db, 'schools', activeId));
-          if (ownSnap.exists()) {
-            const single = [{ id: ownSnap.id, ...ownSnap.data() } as School];
-            setCachedCollection(cacheKey, single);
-            return single;
-          }
-        } catch {
-          // Segue fallback local padrão
-        }
         markQuotaExceededIfApplicable(e);
         console.warn('Erro ao buscar escolas do Firestore:', e);
         return DEFAULT_SCHOOLS;
@@ -677,22 +701,41 @@ export const firestoreService = {
   async resolveGoogleUserLogin(
     uid: string,
     rawEmail: string,
-    displayName?: string | null
+    displayName?: string | null,
+    photoURL?: string | null
   ): Promise<{
     authorized: boolean;
     user?: UserAccount;
     linkedNow?: boolean;
     reason?: 'not_registered' | 'inactive' | 'permission_denied' | 'connection_error' | 'error';
+    stage?: 'read_uid' | 'bootstrap_master' | 'query_email' | 'link_uid';
+    stageLabel?: string;
     errorCode?: string;
     errorDetails?: string;
   }> {
     const trimmedRawEmail = (rawEmail || '').trim();
     const normalizedEmail = normalizeEmail(trimmedRawEmail).trim().toLowerCase();
     if (!uid || !normalizedEmail) {
-      return { authorized: false, reason: 'not_registered' };
+      return {
+        authorized: false,
+        reason: 'not_registered',
+        stage: 'read_uid',
+        stageLabel: 'validação do e-mail Google',
+      };
     }
 
+    const STAGE_LABELS: Record<'read_uid' | 'bootstrap_master' | 'query_email' | 'link_uid', string> = {
+      read_uid: 'leitura do vínculo em users/{uid}',
+      bootstrap_master: 'criação do vínculo Master em users/{uid}',
+      query_email: 'busca de pré-cadastro em users',
+      link_uid: 'criação do vínculo users/{uid}',
+    };
+
     const nowIso = new Date().toISOString();
+    const safePhotoURL =
+      photoURL && photoURL.trim().length > 0 && photoURL.trim().length <= 500
+        ? photoURL.trim()
+        : undefined;
     const roleLabelFor = (role: UserAccount['role']): string => {
       switch (role) {
         case 'super_admin': return 'Proprietário / Admin Universal (SaaS)';
@@ -718,21 +761,49 @@ export const firestoreService = {
         const data = uidSnap.data() as UserAccount;
         const docEmail = normalizeEmail(data.email || data.username);
         if (!isAccountActive(data)) {
-          return { authorized: false, reason: 'inactive' };
+          return {
+            authorized: false,
+            reason: 'inactive',
+            stage: 'read_uid',
+            stageLabel: STAGE_LABELS.read_uid,
+          };
         }
         if (docEmail && docEmail.includes('@') && docEmail !== normalizedEmail && !isMasterAdminEmail(normalizedEmail)) {
-          return { authorized: false, reason: 'not_registered' };
+          return {
+            authorized: false,
+            reason: 'not_registered',
+            stage: 'read_uid',
+            stageLabel: STAGE_LABELS.read_uid,
+          };
+        }
+        const safeLoginPatch: Record<string, string> = {
+          uid,
+          email: normalizedEmail,
+          lastLogin: nowIso,
+          updatedAt: nowIso,
+        };
+        if (!data.name && displayName?.trim()) {
+          safeLoginPatch.name = displayName.trim().slice(0, 200);
+        }
+        if (safePhotoURL) {
+          safeLoginPatch.photoURL = safePhotoURL;
         }
         const resolved: UserAccount = {
           ...data,
           id: uid,
           uid,
+          name: data.name || displayName?.trim() || normalizedEmail.split('@')[0],
           email: normalizedEmail,
+          photoURL: safePhotoURL || data.photoURL,
+          updatedAt: nowIso,
           active: true,
           ativo: true,
           lastLogin: nowIso,
         };
-        setDoc(uidRef, sanitizeForFirestore({ lastLogin: nowIso, uid, email: normalizedEmail }), { merge: true }).catch(() => {});
+        // Atualiza apenas campos permitidos em isSelfSafeLoginUpdate (['uid', 'lastLogin', 'email', 'name', 'photoURL', 'updatedAt'])
+        await setDoc(uidRef, sanitizeForFirestore(safeLoginPatch), { merge: true }).catch(err => {
+          console.warn('Aviso ao atualizar metadados de login em /users/{uid}:', err);
+        });
         invalidateCollectionCache('users');
         return { authorized: true, user: resolved, linkedNow: false };
       }
@@ -743,15 +814,17 @@ export const firestoreService = {
         const masterUser: UserAccount = {
           id: uid,
           uid,
-          name: displayName?.trim() || 'Proprietário (Painel Master Global)',
+          name: (displayName?.trim() || 'Proprietário (Painel Master Global)').slice(0, 200),
           username: normalizedEmail,
           email: normalizedEmail,
+          photoURL: safePhotoURL,
           role: 'super_admin',
           roleLabel: roleLabelFor('super_admin'),
           active: true,
           ativo: true,
           isUniversal: true,
           createdAt: nowIso,
+          updatedAt: nowIso,
           lastLogin: nowIso,
         };
         await setDoc(uidRef, sanitizeForFirestore(masterUser), { merge: true });
@@ -783,7 +856,12 @@ export const firestoreService = {
       });
 
       if (activeMatches.length === 0) {
-        return { authorized: false, reason: foundInactive ? 'inactive' : 'not_registered' };
+        return {
+          authorized: false,
+          reason: foundInactive ? 'inactive' : 'not_registered',
+          stage: 'query_email',
+          stageLabel: STAGE_LABELS.query_email,
+        };
       }
 
       const preMatch = activeMatches[0];
@@ -796,6 +874,11 @@ export const firestoreService = {
         preMatch.data.anoLetivo !== undefined && preMatch.data.anoLetivo !== null && Number.isFinite(Number(preMatch.data.anoLetivo))
           ? Number(preMatch.data.anoLetivo)
           : undefined;
+      const resolvedSchoolId = isSuper
+        ? undefined
+        : (typeof preMatch.data.schoolId === 'string' && preMatch.data.schoolId.trim().length > 0
+            ? preMatch.data.schoolId.trim()
+            : DEFAULT_SCHOOL_ID);
 
       const linkedUser: UserAccount = {
         ...preMatch.data,
@@ -803,25 +886,44 @@ export const firestoreService = {
         uid,
         linkedFromId: preMatch.id,
         email: normalizedEmail,
-        username: preMatch.data.username || normalizedEmail,
-        name: preMatch.data.name || displayName?.trim() || normalizedEmail.split('@')[0],
+        username: (preMatch.data.username || normalizedEmail).slice(0, 200),
+        name: (preMatch.data.name || displayName?.trim() || normalizedEmail.split('@')[0]).slice(0, 200),
+        photoURL: safePhotoURL || (typeof preMatch.data.photoURL === 'string' ? preMatch.data.photoURL.slice(0, 500) : undefined),
         role: preMatch.data.role,
-        roleLabel: preMatch.data.roleLabel || roleLabelFor(preMatch.data.role),
+        roleLabel: (preMatch.data.roleLabel || roleLabelFor(preMatch.data.role)).slice(0, 120),
         active: true,
         ativo: true,
-        schoolId: isSuper ? undefined : (preMatch.data.schoolId || DEFAULT_SCHOOL_ID),
+        schoolId: resolvedSchoolId,
         defaultSchoolId: isSuper ? (preMatch.data.defaultSchoolId || preMatch.data.schoolId || undefined) : undefined,
         isUniversal: isSuper ? true : undefined,
         isAeeSpecialist: preMatch.data.isAeeSpecialist === true ? true : undefined,
         weeklyLimit: parsedWeeklyLimit,
         anoLetivo: parsedAnoLetivo,
+        disciplines: Array.isArray(preMatch.data.disciplines) ? preMatch.data.disciplines.slice(0, 40) : undefined,
         createdAt: preMatch.data.createdAt || nowIso,
+        updatedAt: nowIso,
         lastLogin: nowIso,
       };
       delete (linkedUser as any).pin;
+      delete (linkedUser as any).linkedToUid;
 
+      // Etapa 3A: Grava e AGUARDA a criação definitiva de /users/{uid} ANTES de qualquer vínculo ou log em audit_logs
       currentStage = 'link_uid';
       await setDoc(uidRef, sanitizeForFirestore(linkedUser));
+
+      // Etapa 3B: Marca o vínculo no documento provisório de pré-cadastro (sem deleteDoc; limpeza exclusiva do Admin)
+      if (preMatch.id && preMatch.id !== uid) {
+        try {
+          await updateDoc(doc(db, 'users', preMatch.id), {
+            uid,
+            linkedToUid: uid,
+            updatedAt: nowIso,
+          });
+        } catch (markErr) {
+          console.warn('Aviso ao marcar linkedToUid no pré-cadastro (login mantido):', markErr);
+        }
+      }
+
       invalidateCollectionCache('users');
       return { authorized: true, user: linkedUser, linkedNow: true };
     } catch (e: any) {
@@ -854,6 +956,8 @@ export const firestoreService = {
           : isConnectionOrDbError
           ? 'connection_error'
           : 'error',
+        stage: currentStage,
+        stageLabel: STAGE_LABELS[currentStage],
         errorCode: rawCode || currentStage,
         errorDetails: `${currentStage}: ${rawMsg}`,
       };
@@ -2749,7 +2853,7 @@ export const firestoreService = {
     return runDeduplicated(dedupeKey, async () => {
       try {
         const priorityPromise = Promise.all([
-          firestoreService.getSchools(),
+          firestoreService.getSchools(targetSchoolId),
           firestoreService.getClasses(targetSchoolId, targetYear),
           firestoreService.getUsers(targetSchoolId),
           firestoreService.getAlerts(targetSchoolId, targetYear),

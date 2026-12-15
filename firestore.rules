@@ -265,9 +265,11 @@ service cloud.firestore {
         && isOptionalString(data, 'id', 160)
         && isOptionalString(data, 'uid', 160)
         && isOptionalString(data, 'linkedFromId', 160)
+        && isOptionalString(data, 'linkedToUid', 160)
         && isOptionalString(data, 'name', 200)
         && isOptionalString(data, 'username', 200)
         && isOptionalString(data, 'email', 200)
+        && isOptionalString(data, 'photoURL', 500)
         && isOptionalString(data, 'role', 40)
         && (!('role' in data) || isValidRole(data.role))
         && isOptionalString(data, 'roleLabel', 120)
@@ -276,6 +278,7 @@ service cloud.firestore {
         && isOptionalString(data, 'area', 80)
         && isOptionalString(data, 'notes', 2000)
         && isOptionalString(data, 'createdAt', 60)
+        && isOptionalString(data, 'updatedAt', 60)
         && isOptionalString(data, 'lastLogin', 60)
         && isOptionalString(data, 'renovadoDeUserId', 160)
         && isOptionalString(data, 'renovadoEm', 60)
@@ -298,8 +301,8 @@ service cloud.firestore {
         && isSchoolAssignableRole(data.role)
         && !normalizedBool(data, 'isUniversal')
         && (
-          ('schoolId' in preData && data.schoolId == preData.schoolId)
-          || (!('schoolId' in preData) && data.schoolId == 'ee-arlindo-silvestre')
+          ('schoolId' in preData && preData.schoolId is string && preData.schoolId.size() > 0 && data.schoolId == preData.schoolId)
+          || ((!('schoolId' in preData) || !(preData.schoolId is string) || preData.schoolId.size() == 0) && data.schoolId == 'ee-arlindo-silvestre')
         )
         && normalizedBool(data, 'isAeeSpecialist') == normalizedBool(preData, 'isAeeSpecialist');
     }
@@ -322,19 +325,40 @@ service cloud.firestore {
         );
     }
 
-    // Atualização segura de login próprio (somente lastLogin / uid / email imutável)
+    // Atualização segura de login próprio (somente uid, lastLogin, email, name, photoURL, updatedAt)
+    // Mantém role, schoolId, active, ativo, isAeeSpecialist e isUniversal estritamente imutáveis
     function isSelfSafeLoginUpdate(userId) {
       return isVerifiedUser()
         && userId == request.auth.uid
         && isRecordActive(existing())
         && ('email' in existing()) && existing().email is string && existing().email.lower() == authEmail()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'lastLogin', 'email'])
+        && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'lastLogin', 'email', 'name', 'photoURL', 'updatedAt'])
         && (!('uid' in incoming()) || incoming().uid == request.auth.uid)
         && (!('email' in incoming()) || incoming().email.lower() == authEmail())
         && incoming().role == existing().role
         && (!('active' in existing()) || incoming().active == existing().active)
+        && (!('ativo' in existing()) || incoming().ativo == existing().ativo)
         && (!('schoolId' in existing()) || incoming().schoolId == existing().schoolId)
-        && normalizedBool(incoming(), 'isAeeSpecialist') == normalizedBool(existing(), 'isAeeSpecialist');
+        && normalizedBool(incoming(), 'isAeeSpecialist') == normalizedBool(existing(), 'isAeeSpecialist')
+        && normalizedBool(incoming(), 'isUniversal') == normalizedBool(existing(), 'isUniversal');
+    }
+
+    // Atualização segura de vínculo no próprio documento de pré-cadastro no 1º acesso
+    // Permite alterar apenas ['uid', 'linkedToUid', 'updatedAt'] sem alterar role, schoolId, active ou privilégios
+    function isSelfPreRegistrationLinkUpdate(userId) {
+      return isVerifiedUser()
+        && userId != request.auth.uid
+        && isRecordActive(existing())
+        && ('email' in existing()) && existing().email is string && existing().email.lower() == authEmail()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'linkedToUid', 'updatedAt'])
+        && (!('uid' in incoming()) || incoming().uid == request.auth.uid)
+        && (!('linkedToUid' in incoming()) || incoming().linkedToUid == request.auth.uid)
+        && (!('role' in existing()) || incoming().role == existing().role)
+        && (!('schoolId' in existing()) || incoming().schoolId == existing().schoolId)
+        && (!('active' in existing()) || incoming().active == existing().active)
+        && (!('ativo' in existing()) || incoming().ativo == existing().ativo)
+        && normalizedBool(incoming(), 'isAeeSpecialist') == normalizedBool(existing(), 'isAeeSpecialist')
+        && normalizedBool(incoming(), 'isUniversal') == normalizedBool(existing(), 'isUniversal');
     }
 
     function isValidSchoolScopedBase(data, expectedSchoolId) {
@@ -618,6 +642,7 @@ service cloud.firestore {
             && !normalizedBool(incoming(), 'isUniversal')
           )
           || isSelfSafeLoginUpdate(userId)
+          || isSelfPreRegistrationLinkUpdate(userId)
         );
 
       allow delete: if isVerifiedUser()

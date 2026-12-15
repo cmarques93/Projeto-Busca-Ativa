@@ -17,11 +17,24 @@ import {
 } from '../types';
 import { storageService, getRoleLabel } from '../data/storageService';
 import { firestoreService } from '../lib/firestoreService';
-import { signInWithGoogle, signOutFirebase } from '../lib/firebase';
+import { registrarAuditoria } from '../lib/auditService';
+import {
+  signInWithGoogle,
+  signOutFirebase,
+  getConnectedFirestoreDatabaseId,
+} from '../lib/firebase';
 import { DEFAULT_SCHOOL_ID } from '../data/fallbackData';
 
 const UNAUTHORIZED_EMAIL_MESSAGE =
   'E-mail não encontrado na lista da escola. Solicite à gestão o cadastro deste e-mail Google no Gerenciador Central → Usuários.';
+
+interface LoginErrorDiagnostic {
+  message: string;
+  emailRead: string;
+  databaseId: string;
+  stage: string;
+  errorCode?: string;
+}
 
 interface LoginScreenProps {
   onLoginSuccess: (session: UserSession) => void;
@@ -36,30 +49,57 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 }) => {
   const [googleSigningIn, setGoogleSigningIn] = useState(false);
   const [validatingAccess, setValidatingAccess] = useState(false);
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [errorDiagnostic, setErrorDiagnostic] = useState<LoginErrorDiagnostic | null>(null);
   const [infoMessage, setInfoMessage] = useState<string | null>(null);
   const validatingUidRef = useRef<string | null>(null);
 
   const isFirebaseVerified = Boolean(firebaseUser && firebaseUser.emailVerified && firebaseUser.email);
 
+  const buildDiagnostic = (
+    message: string,
+    emailRead: string,
+    stage: string,
+    errorCode?: string
+  ): LoginErrorDiagnostic => ({
+    message,
+    emailRead: emailRead || '(não informado pelo Google)',
+    databaseId: getConnectedFirestoreDatabaseId(),
+    stage,
+    errorCode,
+  });
+
   const completeAuthorizedSignIn = async (fbUser: FirebaseUser) => {
+    // Passo A: Normaliza o e-mail retornado pelo Google Auth
     const rawEmail = (fbUser.email || '').trim();
-    const email = normalizeEmail(rawEmail).trim().toLowerCase();
-    if (!fbUser.uid || !email) {
+    const normalizedEmail = normalizeEmail(rawEmail).trim().toLowerCase();
+    if (!fbUser.uid || !normalizedEmail) {
       await signOutFirebase().catch(() => {});
-      setErrorMessage(UNAUTHORIZED_EMAIL_MESSAGE);
+      setErrorDiagnostic(
+        buildDiagnostic(
+          UNAUTHORIZED_EMAIL_MESSAGE,
+          rawEmail || '(vazio)',
+          'validação do e-mail Google'
+        )
+      );
       return;
     }
 
     setValidatingAccess(true);
-    setErrorMessage(null);
+    setErrorDiagnostic(null);
     setInfoMessage('Validando credenciais institucionais...');
 
+    let activeStage = 'leitura do vínculo em users/{uid}';
+
     try {
+      // Passos B, C e D:
+      // B) getDoc(/users/{uid})
+      // C) Se não existir, consulta filtrada where('email', '==', normalizedEmail) (e fallback exato)
+      // D) await setDoc(/users/{uid}) criando vínculo definitivo ANTES de ler escola ou gravar audit_logs
       const resolution = await firestoreService.resolveGoogleUserLogin(
         fbUser.uid,
         rawEmail,
-        fbUser.displayName
+        fbUser.displayName,
+        fbUser.photoURL
       );
 
       if (!resolution.authorized || !resolution.user) {
@@ -67,21 +107,43 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         firestoreService.clearReadCache();
         setInfoMessage(null);
 
+        const failedStage = resolution.stageLabel || 'busca de pré-cadastro em users';
+
         if (resolution.reason === 'permission_denied') {
-          setErrorMessage(
-            `Falha de permissão ao consultar ou vincular o cadastro no banco de dados (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules atualizado foi publicado no banco Firestore correto.`
+          setErrorDiagnostic(
+            buildDiagnostic(
+              `Falha de permissão ao consultar ou vincular o cadastro no banco de dados (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules atualizado foi publicado no banco Firestore correto.`,
+              rawEmail,
+              failedStage,
+              resolution.errorCode || 'permission-denied'
+            )
           );
         } else if (resolution.reason === 'connection_error' || resolution.reason === 'error') {
-          setErrorMessage(
-            `Falha de conexão ou banco incorreto ao consultar cadastro no banco (${resolution.errorCode || 'erro de comunicação'}). Verifique a internet e a configuração do banco Firestore em produção.`
+          setErrorDiagnostic(
+            buildDiagnostic(
+              `Falha de conexão ou banco incorreto ao consultar cadastro no banco (${resolution.errorCode || 'erro de comunicação'}). Verifique a internet e a configuração do banco Firestore em produção.`,
+              rawEmail,
+              failedStage,
+              resolution.errorCode
+            )
           );
         } else if (resolution.reason === 'inactive') {
-          setErrorMessage(
-            `O e-mail ${email} foi localizado, mas está inativo no sistema. Solicite à direção ou coordenação a reativação do acesso.`
+          setErrorDiagnostic(
+            buildDiagnostic(
+              `O e-mail ${normalizedEmail} foi localizado, mas está inativo no sistema. Solicite à direção ou coordenação a reativação do acesso.`,
+              rawEmail,
+              failedStage,
+              'account-inactive'
+            )
           );
         } else {
-          setErrorMessage(
-            `E-mail não encontrado na lista da escola (${email}). Solicite à gestão o cadastro deste e-mail Google no Gerenciador Central → Usuários.`
+          setErrorDiagnostic(
+            buildDiagnostic(
+              `E-mail não encontrado na lista da escola (${normalizedEmail}). Solicite à gestão o cadastro deste e-mail Google no Gerenciador Central → Usuários.`,
+              rawEmail,
+              failedStage,
+              'not-registered'
+            )
           );
         }
         return;
@@ -90,27 +152,48 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       const account = resolution.user;
       const isSuperAdmin = account.role === 'super_admin' || account.isUniversal === true;
 
-      // Carrega lista de escolas da nuvem para resolver dados da unidade e ciclo letivo vigente
+      // Passo E.1: Somente APÓS /users/{uid} estar gravado no banco, carrega os dados da escola (/schools/{schoolId})
+      activeStage = 'leitura da escola';
+      setInfoMessage('Carregando unidade escolar...');
+
       let resolvedSchools: SchoolType[] = storageService.getSchools();
+      const preliminarySchoolId = isSuperAdmin
+        ? (account.defaultSchoolId ||
+            account.schoolId ||
+            storageService.getActiveSchoolId() ||
+            resolvedSchools[0]?.id ||
+            DEFAULT_SCHOOL_ID)
+        : (account.schoolId || DEFAULT_SCHOOL_ID);
+
       try {
-        const cloudSchools = await firestoreService.getSchools();
-        if (cloudSchools && cloudSchools.length > 0) {
-          resolvedSchools = cloudSchools;
-          storageService.setSchools(cloudSchools);
+        if (isSuperAdmin) {
+          const cloudSchools = await firestoreService.getSchools();
+          if (cloudSchools && cloudSchools.length > 0) {
+            resolvedSchools = cloudSchools;
+            storageService.setSchools(cloudSchools);
+          }
+        } else {
+          const ownSchool = await firestoreService.getSchoolById(preliminarySchoolId);
+          if (ownSchool) {
+            resolvedSchools = [ownSchool];
+            storageService.setSchools([ownSchool]);
+          }
         }
-      } catch {
-        // usa cache local caso esteja offline
+      } catch (schoolErr: any) {
+        const sCode = String(schoolErr?.code || '').toLowerCase();
+        const sMsg = String(schoolErr?.message || schoolErr || '').toLowerCase();
+        if (sCode.includes('permission-denied') || sMsg.includes('missing or insufficient permissions')) {
+          throw schoolErr;
+        }
+        // Usa cache local apenas em falha transitória de rede/offline
       }
 
-      const preferredMasterSchoolId =
-        account.defaultSchoolId ||
-        account.schoolId ||
-        storageService.getActiveSchoolId() ||
-        resolvedSchools[0]?.id ||
-        DEFAULT_SCHOOL_ID;
-
       const targetSchoolId = isSuperAdmin
-        ? preferredMasterSchoolId
+        ? (account.defaultSchoolId ||
+            account.schoolId ||
+            storageService.getActiveSchoolId() ||
+            resolvedSchools[0]?.id ||
+            DEFAULT_SCHOOL_ID)
         : (account.schoolId || DEFAULT_SCHOOL_ID);
 
       const targetSchool =
@@ -126,9 +209,9 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       const session: UserSession = {
         id: account.id,
         uid: fbUser.uid,
-        username: account.username || email,
-        email,
-        name: account.name || fbUser.displayName || email.split('@')[0],
+        username: account.username || normalizedEmail,
+        email: normalizedEmail,
+        name: account.name || fbUser.displayName || normalizedEmail.split('@')[0],
         role: account.role,
         roleLabel: account.roleLabel || getRoleLabel(account.role),
         baseRole: account.role,
@@ -141,22 +224,51 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         isAeeSpecialist: account.isAeeSpecialist === true ? true : undefined,
         authMethod: 'google_individual',
         googleVerifiedForSensitiveData: true,
-        googleAccountEmail: email,
+        googleAccountEmail: normalizedEmail,
       };
+
+      // Passo E.2: Registra auditoria de acesso em audit_logs SOMENTE após /users/{uid} e escola estarem resolvidos
+      activeStage = 'registro de auditoria em audit_logs';
+      const auditSchoolId = isSuperAdmin ? targetSchool.id : (account.schoolId || DEFAULT_SCHOOL_ID);
+      void registrarAuditoria(
+        resolution.linkedNow ? 'VINCULO_PRIMEIRO_ACESSO_GOOGLE' : 'LOGIN_GOOGLE',
+        'autenticacao',
+        fbUser.uid,
+        resolution.linkedNow
+          ? `Primeiro acesso Google vinculado automaticamente ao cadastro escolar${account.linkedFromId ? ` (origem: ${account.linkedFromId})` : ''}.`
+          : 'Autenticação realizada via Conta Google institucional.',
+        {
+          schoolId: auditSchoolId,
+          userRole: account.role,
+          operatorName: session.name,
+        }
+      );
 
       onLoginSuccess(session);
     } catch (err: any) {
-      console.error('Erro ao validar acesso Google:', err);
+      console.error(`Erro ao validar acesso Google [${activeStage}]:`, err);
       await signOutFirebase().catch(() => {});
       setInfoMessage(null);
-      const code = String(err?.code || '').toLowerCase();
-      if (code.includes('permission-denied')) {
-        setErrorMessage(
-          'Falha de permissão ao consultar cadastro no banco de dados (permission-denied). Verifique as regras publicadas do Firestore.'
+      const rawCode = String(err?.code || '').trim();
+      const lowerCode = rawCode.toLowerCase();
+      const lowerMsg = String(err?.message || err || '').toLowerCase();
+      if (lowerCode.includes('permission-denied') || lowerMsg.includes('missing or insufficient permissions')) {
+        setErrorDiagnostic(
+          buildDiagnostic(
+            'Falha de permissão ao consultar ou gravar dados no Firestore (permission-denied). Verifique as regras publicadas e o vínculo da escola.',
+            rawEmail,
+            activeStage,
+            rawCode || 'permission-denied'
+          )
         );
       } else {
-        setErrorMessage(
-          `Falha de conexão ao consultar cadastro no banco (${err?.code || 'erro inesperado'}). Tente novamente em instantes.`
+        setErrorDiagnostic(
+          buildDiagnostic(
+            `Falha de conexão ao consultar cadastro no banco (${rawCode || 'erro inesperado'}). Tente novamente em instantes.`,
+            rawEmail,
+            activeStage,
+            rawCode || 'unknown-error'
+          )
         );
       }
     } finally {
@@ -176,7 +288,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   }, [authReady, isFirebaseVerified, firebaseUser?.uid]);
 
   const handleGoogleSignIn = async () => {
-    setErrorMessage(null);
+    setErrorDiagnostic(null);
     setInfoMessage(null);
     setGoogleSigningIn(true);
     try {
@@ -186,23 +298,54 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         await completeAuthorizedSignIn(fbUser);
       } else {
         await signOutFirebase().catch(() => {});
-        setErrorMessage(UNAUTHORIZED_EMAIL_MESSAGE);
+        setErrorDiagnostic(
+          buildDiagnostic(
+            UNAUTHORIZED_EMAIL_MESSAGE,
+            fbUser?.email || '(e-mail não verificado)',
+            'autenticação com o Google',
+            'email-not-verified'
+          )
+        );
       }
     } catch (err: any) {
       const code = String(err?.code || '');
       if (code === 'auth/popup-blocked') {
-        setErrorMessage(
-          'O navegador bloqueou a janela de login do Google. Permita pop-ups para este site e tente novamente.'
+        setErrorDiagnostic(
+          buildDiagnostic(
+            'O navegador bloqueou a janela de login do Google. Permita pop-ups para este site e tente novamente.',
+            '(não autenticado)',
+            'autenticação com o Google',
+            code
+          )
         );
       } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setErrorMessage('Login com Google cancelado. Clique novamente para entrar com sua conta.');
+        setErrorDiagnostic(
+          buildDiagnostic(
+            'Login com Google cancelado. Clique novamente para entrar com sua conta.',
+            '(cancelado pelo usuário)',
+            'autenticação com o Google',
+            code
+          )
+        );
       } else if (code === 'auth/unauthorized-domain') {
         const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'este domínio';
-        setErrorMessage(
-          `O domínio "${currentHost}" ainda não está autorizado no Firebase Authentication. Adicione-o em Firebase Console → Authentication → Configurações → Domínios autorizados.`
+        setErrorDiagnostic(
+          buildDiagnostic(
+            `O domínio "${currentHost}" ainda não está autorizado no Firebase Authentication. Adicione-o em Firebase Console → Authentication → Configurações → Domínios autorizados.`,
+            '(domínio não autorizado)',
+            'autenticação com o Google',
+            code
+          )
         );
       } else {
-        setErrorMessage(err?.message || 'Não foi possível concluir a autenticação com o Google.');
+        setErrorDiagnostic(
+          buildDiagnostic(
+            err?.message || 'Não foi possível concluir a autenticação com o Google.',
+            '(não autenticado)',
+            'autenticação com o Google',
+            code || 'auth-error'
+          )
+        );
       }
     } finally {
       setGoogleSigningIn(false);
@@ -212,7 +355,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   const handleSwitchGoogleAccount = async () => {
     await signOutFirebase().catch(() => {});
     validatingUidRef.current = null;
-    setErrorMessage(null);
+    setErrorDiagnostic(null);
     setInfoMessage(null);
   };
 
@@ -257,16 +400,28 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             </p>
           </div>
 
-          {errorMessage && (
+          {errorDiagnostic && (
             <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3.5 flex items-start gap-3">
               <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
-              <div className="text-xs text-rose-800 font-medium leading-relaxed">
-                {errorMessage}
+              <div className="text-xs text-rose-800 space-y-2 min-w-0 flex-1">
+                <p className="font-semibold leading-relaxed">{errorDiagnostic.message}</p>
+                <div className="rounded-xl bg-white/80 border border-rose-200/80 px-3 py-2 space-y-1 text-[11px] text-rose-900">
+                  <p className="break-all">
+                    <span className="font-bold">E-mail lido:</span> {errorDiagnostic.emailRead}
+                  </p>
+                  <p className="break-all">
+                    <span className="font-bold">Banco Firestore:</span> {errorDiagnostic.databaseId}
+                  </p>
+                  <p className="break-words">
+                    <span className="font-bold">Erro na etapa:</span> {errorDiagnostic.stage}
+                    {errorDiagnostic.errorCode ? ` (${errorDiagnostic.errorCode})` : ''}
+                  </p>
+                </div>
               </div>
             </div>
           )}
 
-          {infoMessage && !errorMessage && (
+          {infoMessage && !errorDiagnostic && (
             <div className="rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3 flex items-center gap-2.5 text-xs text-sky-800 font-medium">
               <Loader2 className="w-4 h-4 text-sky-600 animate-spin shrink-0" />
               <span>{infoMessage}</span>

@@ -56,8 +56,16 @@ function isRunningInIframe(): boolean {
   }
 }
 
+export const FIRESTORE_DATABASE_ID: string =
+  (firebaseConfig.firestoreDatabaseId || '').trim() || '(default)';
+
 function createFirestoreInstance(firebaseApp: FirebaseApp): Firestore {
-  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const databaseId = FIRESTORE_DATABASE_ID;
+  if (databaseId === '(default)') {
+    console.warn(
+      '[Firebase] ATENÇÃO: firestoreDatabaseId ausente em firebase-applet-config.json; conectando ao banco "(default)".'
+    );
+  }
   // Usa auto-detecção nativa do SDK v12 (HTTP/2 Fetch streaming com fallback automático para long-polling
   // apenas quando um proxy/firewall bloquear streaming), evitando timeouts de 10s causados por
   // experimentalForceLongPolling: true.
@@ -152,6 +160,11 @@ function createFirestoreInstance(firebaseApp: FirebaseApp): Firestore {
 export const db: Firestore = createFirestoreInstance(app);
 export const firestorePersistenceMode: FirestorePersistenceMode = detectedPersistenceMode;
 export const auth = getAuth(app);
+
+export function getConnectedFirestoreDatabaseId(): string {
+  const runtimeDbId = (db as unknown as { _databaseId?: { database?: string } })?._databaseId?.database;
+  return runtimeDbId && runtimeDbId.trim().length > 0 ? runtimeDbId.trim() : FIRESTORE_DATABASE_ID;
+}
 
 // =========================================================================
 // MONITOR REATIVO DE CONEXÃO E FILA OFFLINE DO FIRESTORE

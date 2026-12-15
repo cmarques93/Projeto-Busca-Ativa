@@ -28,6 +28,8 @@ export type AuditAction =
   | 'ABRIU_OCORRENCIA'
   | 'EDITOU_MEDIACAO_FAMILIAR'
   | 'CONFIRMACAO_SESSAO_GOOGLE'
+  | 'LOGIN_GOOGLE'
+  | 'VINCULO_PRIMEIRO_ACESSO_GOOGLE'
   | 'ALTERNOU_PAPEL_MASTER'
   | (string & {});
 
@@ -198,10 +200,11 @@ export async function registrarAuditoria(
       ? `[Operador: ${operatorTag} | Acesso: ${authModeTag}${masterActingTag}] ${detalhes || ''}`.trim()
       : detalhes || 'Registro de auditoria LGPD.';
 
+    // Exatamente os 9 campos exigidos por isValidAuditLogPayload em firestore.rules (sem campos extras)
     const payload = {
-      schoolId,
-      userId: sanitizeText(firebaseUser.uid, 128, firebaseUser.uid),
-      userEmail: sanitizeText(firebaseUser.email.trim().toLowerCase(), 200, firebaseUser.email.toLowerCase()),
+      schoolId: sanitizeText(schoolId, 100, DEFAULT_SCHOOL_ID),
+      userId: firebaseUser.uid,
+      userEmail: firebaseUser.email.trim().toLowerCase().slice(0, 200),
       userRole,
       acao: sanitizeText(acao, 80, 'ACAO_SISTEMA'),
       modulo: sanitizeText(modulo, 80, 'sistema'),

@@ -1189,19 +1189,23 @@ export default function App() {
       return !prev || !localClasses.some(c => c.id === prev) ? localClasses[0].id : prev;
     });
 
-    if (!isFirebaseVerified || isDemoMode || isDemoModeActive()) return;
+    // Só consulta /schools, /classes, /users e /system_data após a sessão e o vínculo /users/{uid} estarem concluídos
+    if (!isFirebaseVerified || !rawUser || isDemoMode || isDemoModeActive()) return;
 
     validateFirestoreStartupConnection();
-    loadAllFromFirebaseDirectly(false, undefined, true).then((loaded) => {
+    // Se handleLoginSuccess acabou de disparar uma carga explícita nos últimos 3s, evita duplicidade
+    if (Date.now() - lastSyncStartRef.current < 3000) return;
+
+    loadAllFromFirebaseDirectly(false, rawUser.schoolId || sId, true, currentYear).then((loaded) => {
       if (!loaded) {
         fetchQuotaStatus();
       }
     });
-  }, [isFirebaseVerified, isDemoMode, loadAllFromFirebaseDirectly, fetchQuotaStatus]);
+  }, [isFirebaseVerified, rawUser?.id, rawUser?.schoolId, isDemoMode, loadAllFromFirebaseDirectly, fetchQuotaStatus]);
 
   // Sincronização automática entre múltiplos computadores (ao voltar à aba, reconectar e periodicamente a cada 5 min)
   useEffect(() => {
-    if (!isFirebaseVerified || isDemoMode || isDemoModeActive()) return;
+    if (!isFirebaseVerified || !rawUser || isDemoMode || isDemoModeActive()) return;
     const AUTO_SYNC_MIN_INTERVAL_MS = 180 * 1000;
     const PERIODIC_SYNC_INTERVAL_MS = 300 * 1000;
 
@@ -1211,7 +1215,7 @@ export default function App() {
       const elapsed = Date.now() - lastAutoSyncRef.current;
       if (elapsed < AUTO_SYNC_MIN_INTERVAL_MS) return;
       lastAutoSyncRef.current = Date.now();
-      loadAllFromFirebaseDirectly(false, undefined, true);
+      loadAllFromFirebaseDirectly(false, rawUser.schoolId || undefined, true);
     };
 
     const handleVisibilityChange = () => {
@@ -1248,7 +1252,7 @@ export default function App() {
       window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('online', handleOnline);
     };
-  }, [isFirebaseVerified, isDemoMode, loadAllFromFirebaseDirectly]);
+  }, [isFirebaseVerified, rawUser?.id, rawUser?.schoolId, isDemoMode, loadAllFromFirebaseDirectly]);
 
   // Monitora o estado de conexão (Online / Modo Offline / Sincronizando pendências) do Firestore
   useEffect(() => {

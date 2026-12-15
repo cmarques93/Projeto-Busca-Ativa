@@ -229,9 +229,12 @@ export interface UserAccount {
   email?: string; // E-mail Google cadastrado (sempre minúsculo e sem espaços)
   uid?: string; // UID do Firebase Auth vinculado no 1º acesso
   linkedFromId?: string; // ID do pré-cadastro vinculado no 1º acesso
+  linkedToUid?: string; // UID vinculado gravado no documento provisório de pré-cadastro
+  photoURL?: string; // URL da foto de perfil retornada pelo Google Auth
   role: UserRole;
   roleLabel: string;
   createdAt: string;
+  updatedAt?: string;
   lastLogin?: string;
   active: boolean;
   ativo?: boolean; // Espelho de compatibilidade com regras/consultas em português (sempre sincronizado com active)

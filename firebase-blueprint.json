@@ -31,12 +31,15 @@
         "id": { "type": "string" },
         "uid": { "type": "string" },
         "linkedFromId": { "type": "string" },
+        "linkedToUid": { "type": "string" },
         "name": { "type": "string" },
         "email": { "type": "string" },
         "username": { "type": "string" },
+        "photoURL": { "type": "string", "maxLength": 500 },
         "role": { "type": "string", "enum": ["super_admin", "admin_escola", "admin", "gestao_paac", "aoe", "professor"] },
         "roleLabel": { "type": "string" },
         "active": { "type": "boolean" },
+        "ativo": { "type": "boolean" },
         "schoolId": { "type": "string" },
         "defaultSchoolId": { "type": "string" },
         "isUniversal": { "type": "boolean" },
@@ -44,6 +47,7 @@
         "anoLetivo": { "type": "number" },
         "notes": { "type": "string" },
         "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string", "maxLength": 60 },
         "lastLogin": { "type": "string" }
       },
       "required": ["id", "name", "email", "role", "active"]
