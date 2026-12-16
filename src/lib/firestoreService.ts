@@ -947,29 +947,37 @@ export const firestoreService = {
     email: string;
     schoolId: string;
   }): Promise<UserAccount> {
-    const cleanUid = sanitizeDocId(params.uid);
-    const normalizedEmail = normalizeEmail(params.email).trim().toLowerCase();
-    const cleanName = params.name.trim().slice(0, 180);
-    const cleanSchoolId = sanitizeDocId(params.schoolId || DEFAULT_SCHOOL_ID);
+    const uid = params.uid;
+    const normalizedEmail = (params.email || '').trim().toLowerCase();
+    const cleanName = params.name.trim();
+    const selectedSchoolId = (params.schoolId || '').trim() || DEFAULT_SCHOOL_ID;
     const nowIso = new Date().toISOString();
 
     const payload = {
-      id: cleanUid,
-      uid: cleanUid,
+      id: uid,
+      uid: uid,
       name: cleanName,
       email: normalizedEmail,
       role: 'pendente' as const,
-      schoolId: cleanSchoolId,
+      schoolId: selectedSchoolId,
       active: false,
       ativo: false,
-      statusAprovacao: 'pendente',
-      isAeeSpecialist: false,
       isUniversal: false,
+      isAeeSpecialist: false,
+      statusAprovacao: 'pendente',
       createdAt: nowIso,
       lastLogin: nowIso,
     };
 
-    await setDoc(doc(db, 'users', cleanUid), payload);
+    try {
+      await setDoc(doc(db, 'users', uid), payload);
+    } catch (err: any) {
+      if (err && typeof err === 'object') {
+        err.diagnosticPayload = payload;
+      }
+      throw err;
+    }
+
     invalidateCollectionCache('users');
 
     return {

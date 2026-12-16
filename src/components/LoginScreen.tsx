@@ -39,6 +39,7 @@ interface LoginErrorDiagnostic {
   databaseId: string;
   stage: string;
   errorCode?: string;
+  payloadJson?: string;
 }
 
 type LoginViewMode = 'signin' | 'request_form' | 'pending_review';
@@ -129,13 +130,15 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     message: string,
     emailRead: string,
     stage: string,
-    errorCode?: string
+    errorCode?: string,
+    payloadJson?: string
   ): LoginErrorDiagnostic => ({
     message,
     emailRead: emailRead || '(não informado pelo Google)',
     databaseId: getConnectedFirestoreDatabaseId(),
     stage,
     errorCode,
+    payloadJson,
   });
 
   const completeAuthorizedSignIn = async (fbUser: FirebaseUser, isManualStatusRefresh = false) => {
@@ -464,13 +467,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     setErrorDiagnostic(null);
     setStatusFeedback(null);
 
+    const normalizedUserEmail = (firebaseUser.email || '').trim().toLowerCase();
+    const selectedSchoolId = requestSchoolId || 'ee-arlindo-silvestre';
+
     try {
       // Executa APENAS setDoc(doc(db, 'users', user.uid), payload) — sem audit_logs e sem leitura de /schools
       const createdPending = await firestoreService.submitAccessRequest({
         uid: firebaseUser.uid,
         name: cleanName,
-        email: verifiedEmail,
-        schoolId: requestSchoolId || DEFAULT_SCHOOL_ID,
+        email: normalizedUserEmail,
+        schoolId: selectedSchoolId,
       });
 
       setPendingAccount(createdPending);
@@ -484,14 +490,32 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         lowerCode.includes('permission-denied') ||
         lowerMsg.includes('missing or insufficient permissions');
 
+      const fallbackPayload = {
+        id: firebaseUser.uid,
+        uid: firebaseUser.uid,
+        name: cleanName,
+        email: normalizedUserEmail,
+        role: 'pendente',
+        schoolId: selectedSchoolId,
+        active: false,
+        ativo: false,
+        isUniversal: false,
+        isAeeSpecialist: false,
+        statusAprovacao: 'pendente',
+        createdAt: new Date().toISOString(),
+        lastLogin: new Date().toISOString(),
+      };
+      const payloadJson = JSON.stringify(err?.diagnosticPayload || fallbackPayload);
+
       setErrorDiagnostic(
         buildDiagnostic(
           isPerm
             ? 'Sem permissão para registrar a solicitação em users/{uid} (permission-denied). Verifique se o arquivo firestore.rules atualizado foi publicado no Firestore.'
             : `Não foi possível enviar a solicitação de acesso (${rawCode || 'erro inesperado'}). Tente novamente.`,
-          verifiedEmail,
+          normalizedUserEmail,
           'envio da solicitação de acesso em users/{uid}',
-          rawCode || 'submit-error'
+          rawCode || 'submit-error',
+          payloadJson
         )
       );
     } finally {
@@ -666,12 +690,25 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
             {errorDiagnostic && (
               <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 flex items-start gap-2.5 text-xs text-rose-800">
                 <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <div className="space-y-1 min-w-0">
+                <div className="space-y-1.5 min-w-0 flex-1">
                   <p className="font-semibold leading-relaxed">{errorDiagnostic.message}</p>
                   <p className="text-[11px] text-rose-700">
                     Etapa: {errorDiagnostic.stage}
                     {errorDiagnostic.errorCode ? ` (${errorDiagnostic.errorCode})` : ''}
                   </p>
+                  <p className="text-[11px] text-rose-700 break-all">
+                    Banco Firestore: {errorDiagnostic.databaseId}
+                  </p>
+                  {errorDiagnostic.payloadJson && (
+                    <div className="mt-1.5 rounded-xl bg-white/90 border border-rose-200 p-2.5">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-rose-700 mb-1">
+                        Payload enviado (setDoc):
+                      </p>
+                      <pre className="text-[11px] font-mono text-rose-950 whitespace-pre-wrap break-all select-all">
+                        {errorDiagnostic.payloadJson}
+                      </pre>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
