@@ -1117,6 +1117,345 @@ export const firestoreService = {
     }
   },
 
+  clearLocalUserSessionCache(): void {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    try {
+      const exactKeys = [
+        'school_users',
+        'sigaescola_school_users',
+        'sigaescola_user_session',
+        'user_session',
+        'eduscope_user_session',
+      ];
+      for (const key of exactKeys) {
+        window.localStorage.removeItem(key);
+      }
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i++) {
+        const k = window.localStorage.key(i);
+        if (!k) continue;
+        if (
+          k.endsWith('_users') ||
+          k.includes('school_users') ||
+          k.includes('user_session') ||
+          k.includes('cached_user')
+        ) {
+          keysToRemove.push(k);
+        }
+      }
+      for (const k of keysToRemove) {
+        window.localStorage.removeItem(k);
+      }
+    } catch {
+      // ignora restrições de storage do navegador
+    }
+  },
+
+  async resetUserLoginLink(
+    targetUser: UserAccount
+  ): Promise<{
+    baseDocId: string;
+    deletedCount: number;
+    cleanAccount: UserAccount;
+  }> {
+    const normalizedEmail = normalizeEmail(targetUser.email || targetUser.username)
+      .trim()
+      .toLowerCase();
+    if (!normalizedEmail) {
+      throw new Error('Este usuário não possui e-mail Google cadastrado para reset de vínculo.');
+    }
+    if (
+      targetUser.id === 'usr-master' ||
+      targetUser.role === 'super_admin' ||
+      targetUser.isUniversal === true ||
+      isMasterAdminEmail(normalizedEmail)
+    ) {
+      throw new Error('A conta do Master Global é protegida e não pode ter o vínculo resetado.');
+    }
+
+    const buildCleanPreRegRecord = (baseId: string, source: Record<string, any>) => ({
+      id: baseId,
+      name: String(source.name || targetUser.name || normalizedEmail).trim().slice(0, 180),
+      email: normalizedEmail,
+      role: String(source.role || targetUser.role || 'professor').trim(),
+      schoolId: String(source.schoolId || targetUser.schoolId || DEFAULT_SCHOOL_ID).trim(),
+      area: typeof source.area === 'string' ? source.area.trim().slice(0, 120) : '',
+      weeklyLimit:
+        source.weeklyLimit !== undefined &&
+        source.weeklyLimit !== null &&
+        String(source.weeklyLimit).trim() !== '' &&
+        Number.isFinite(Number(source.weeklyLimit))
+          ? Number(source.weeklyLimit)
+          : 32,
+      disciplines: Array.isArray(source.disciplines)
+        ? source.disciplines
+            .map((d: unknown) => String(d).trim())
+            .filter(Boolean)
+            .slice(0, 40)
+        : [],
+      notes: typeof source.notes === 'string' ? source.notes.trim().slice(0, 1000) : '',
+      active: true,
+      ativo: true,
+      isAeeSpecialist: source.isAeeSpecialist === true,
+      isUniversal: false,
+      createdAt: new Date().toISOString(),
+    });
+
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const baseId = targetUser.linkedFromId || (targetUser.id.startsWith('usr-') ? targetUser.id : `usr-${Date.now()}`);
+      const cleanRecord = buildCleanPreRegRecord(baseId, targetUser as Record<string, any>);
+      const cleanAccount: UserAccount = {
+        ...cleanRecord,
+        role: cleanRecord.role as UserAccount['role'],
+        username: normalizedEmail,
+        roleLabel: targetUser.roleLabel || cleanRecord.role,
+      };
+      store.users = store.users.filter(u => normalizeEmail(u.email || u.username) !== normalizedEmail);
+      store.users.push(cleanAccount);
+      this.clearLocalUserSessionCache();
+      return { baseDocId: baseId, deletedCount: 1, cleanAccount };
+    }
+
+    if (!isMasterAdminEmail(auth.currentUser?.email)) {
+      throw new Error('Ação restrita ao perfil Master Global.');
+    }
+
+    // Busca todos os documentos da coleção "users" correspondentes ao e-mail (normalizado em minúsculas)
+    const matchedDocs = new Map<string, Record<string, any>>();
+    try {
+      const qExact = query(collection(db, 'users'), where('email', '==', normalizedEmail));
+      const exactSnap = await getDocs(qExact);
+      exactSnap.forEach(d => matchedDocs.set(d.id, d.data() as Record<string, any>));
+    } catch {
+      // prossegue para varredura completa autorizada ao Master
+    }
+
+    // Varredura completa (permitida ao Master Global) para capturar legados com maiúsculas ou espaços no e-mail
+    const allSnap = await getDocs(collection(db, 'users'));
+    allSnap.forEach(d => {
+      const data = d.data() as Record<string, any>;
+      const docEmail = normalizeEmail(data.email || data.username).trim().toLowerCase();
+      if (docEmail === normalizedEmail) {
+        matchedDocs.set(d.id, data);
+      }
+    });
+
+    const entries = Array.from(matchedDocs.entries()).filter(
+      ([docId, data]) =>
+        docId !== 'usr-master' &&
+        docId !== auth.currentUser?.uid &&
+        data.role !== 'super_admin' &&
+        data.isUniversal !== true
+    );
+
+    // Determina o documento base de pré-cadastro (preferindo linkedFromId ou prefixo usr- que não seja UID)
+    let baseDocId = '';
+    if (
+      targetUser.linkedFromId &&
+      targetUser.linkedFromId !== targetUser.uid &&
+      targetUser.linkedFromId !== auth.currentUser?.uid
+    ) {
+      baseDocId = sanitizeDocId(targetUser.linkedFromId);
+    } else {
+      const preRegEntry = entries.find(
+        ([docId, data]) =>
+          docId.startsWith('usr-') && (!data.uid || data.uid !== docId)
+      );
+      if (preRegEntry) {
+        baseDocId = preRegEntry[0];
+      } else {
+        const nonUidEntry = entries.find(([docId, data]) => !data.uid || data.uid !== docId);
+        if (nonUidEntry) {
+          baseDocId = nonUidEntry[0];
+        } else {
+          baseDocId = `usr-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+        }
+      }
+    }
+
+    // Escolhe os dados mais completos entre o registro alvo e os documentos encontrados
+    const mergedSource: Record<string, any> = {
+      ...targetUser,
+      ...(matchedDocs.get(baseDocId) || {}),
+      ...(matchedDocs.get(targetUser.id) || {}),
+    };
+
+    // Exclui qualquer documento já vinculado (com uid preenchido) ou diferente do documento base
+    let deletedCount = 0;
+    for (const [docId, data] of entries) {
+      const hasUidFilled = typeof data.uid === 'string' && data.uid.trim().length > 0;
+      const isDifferentFromBase = docId !== baseDocId;
+      if (isDifferentFromBase || (hasUidFilled && docId === data.uid)) {
+        await deleteDoc(doc(db, 'users', docId));
+        deletedCount++;
+      }
+    }
+
+    // Sobrescreve (sem merge) o documento base de pré-cadastro com um registro 100% limpo
+    const cleanPreRegDoc = buildCleanPreRegRecord(baseDocId, mergedSource);
+    await setDoc(doc(db, 'users', baseDocId), cleanPreRegDoc);
+
+    this.clearLocalUserSessionCache();
+    invalidateCollectionCache('users');
+
+    const cleanAccount: UserAccount = {
+      ...cleanPreRegDoc,
+      role: cleanPreRegDoc.role as UserAccount['role'],
+      username: normalizedEmail,
+      roleLabel: targetUser.roleLabel || cleanPreRegDoc.role,
+    };
+
+    return { baseDocId, deletedCount, cleanAccount };
+  },
+
+  async resetAllUserLoginLinks(
+    targetUsers: UserAccount[]
+  ): Promise<{
+    resetUsersCount: number;
+    deletedLinkedDocsCount: number;
+    skippedCount: number;
+  }> {
+    if (!isDemoModeActive() && !isMasterAdminEmail(auth.currentUser?.email)) {
+      throw new Error('Ação restrita ao perfil Master Global.');
+    }
+
+    const eligibleByEmail = new Map<string, UserAccount>();
+    let skippedCount = 0;
+
+    for (const u of targetUsers) {
+      const normalizedEmail = normalizeEmail(u.email || u.username).trim().toLowerCase();
+      if (
+        !normalizedEmail ||
+        u.id === 'usr-master' ||
+        u.role === 'super_admin' ||
+        u.isUniversal === true ||
+        isMasterAdminEmail(normalizedEmail)
+      ) {
+        skippedCount++;
+        continue;
+      }
+      if (!eligibleByEmail.has(normalizedEmail)) {
+        eligibleByEmail.set(normalizedEmail, u);
+      }
+    }
+
+    if (eligibleByEmail.size === 0) {
+      this.clearLocalUserSessionCache();
+      return { resetUsersCount: 0, deletedLinkedDocsCount: 0, skippedCount };
+    }
+
+    if (isDemoModeActive()) {
+      let resetUsersCount = 0;
+      for (const u of eligibleByEmail.values()) {
+        await this.resetUserLoginLink(u);
+        resetUsersCount++;
+      }
+      return { resetUsersCount, deletedLinkedDocsCount: resetUsersCount, skippedCount };
+    }
+
+    // Varredura única da coleção "users" (Master Global) para agrupar por e-mail normalizado
+    const allSnap = await getDocs(collection(db, 'users'));
+    const docsByEmail = new Map<string, Array<{ id: string; data: Record<string, any> }>>();
+    allSnap.forEach(d => {
+      const data = d.data() as Record<string, any>;
+      if (
+        d.id === 'usr-master' ||
+        d.id === auth.currentUser?.uid ||
+        data.role === 'super_admin' ||
+        data.isUniversal === true
+      ) {
+        return;
+      }
+      const docEmail = normalizeEmail(data.email || data.username).trim().toLowerCase();
+      if (!docEmail || isMasterAdminEmail(docEmail)) return;
+      const bucket = docsByEmail.get(docEmail) || [];
+      bucket.push({ id: d.id, data });
+      docsByEmail.set(docEmail, bucket);
+    });
+
+    let resetUsersCount = 0;
+    let deletedLinkedDocsCount = 0;
+    let seq = 0;
+
+    for (const [normalizedEmail, targetUser] of eligibleByEmail.entries()) {
+      const matches = docsByEmail.get(normalizedEmail) || [];
+      let baseDocId = '';
+
+      if (
+        targetUser.linkedFromId &&
+        targetUser.linkedFromId !== targetUser.uid &&
+        targetUser.linkedFromId !== auth.currentUser?.uid
+      ) {
+        baseDocId = sanitizeDocId(targetUser.linkedFromId);
+      } else {
+        const preRegMatch = matches.find(
+          m => m.id.startsWith('usr-') && (!m.data.uid || m.data.uid !== m.id)
+        );
+        if (preRegMatch) {
+          baseDocId = preRegMatch.id;
+        } else {
+          const nonUidMatch = matches.find(m => !m.data.uid || m.data.uid !== m.id);
+          baseDocId = nonUidMatch
+            ? nonUidMatch.id
+            : `usr-${Date.now()}-${seq++}-${Math.floor(Math.random() * 1000)}`;
+        }
+      }
+
+      const baseExisting = matches.find(m => m.id === baseDocId)?.data || {};
+      const currentExisting = matches.find(m => m.id === targetUser.id)?.data || {};
+      const source: Record<string, any> = {
+        ...targetUser,
+        ...baseExisting,
+        ...currentExisting,
+      };
+
+      for (const m of matches) {
+        const hasUidFilled = typeof m.data.uid === 'string' && m.data.uid.trim().length > 0;
+        if (m.id !== baseDocId || (hasUidFilled && m.id === m.data.uid)) {
+          await deleteDoc(doc(db, 'users', m.id));
+          deletedLinkedDocsCount++;
+        }
+      }
+
+      const cleanPreRegDoc = {
+        id: baseDocId,
+        name: String(source.name || targetUser.name || normalizedEmail).trim().slice(0, 180),
+        email: normalizedEmail,
+        role: String(source.role || targetUser.role || 'professor').trim(),
+        schoolId: String(source.schoolId || targetUser.schoolId || DEFAULT_SCHOOL_ID).trim(),
+        area: typeof source.area === 'string' ? source.area.trim().slice(0, 120) : '',
+        weeklyLimit:
+          source.weeklyLimit !== undefined &&
+          source.weeklyLimit !== null &&
+          String(source.weeklyLimit).trim() !== '' &&
+          Number.isFinite(Number(source.weeklyLimit))
+            ? Number(source.weeklyLimit)
+            : 32,
+        disciplines: Array.isArray(source.disciplines)
+          ? source.disciplines
+              .map((d: unknown) => String(d).trim())
+              .filter(Boolean)
+              .slice(0, 40)
+          : [],
+        notes: typeof source.notes === 'string' ? source.notes.trim().slice(0, 1000) : '',
+        active: true,
+        ativo: true,
+        isAeeSpecialist: source.isAeeSpecialist === true,
+        isUniversal: false,
+        createdAt: new Date().toISOString(),
+      };
+
+      await setDoc(doc(db, 'users', baseDocId), cleanPreRegDoc);
+      resetUsersCount++;
+    }
+
+    this.clearLocalUserSessionCache();
+    invalidateCollectionCache('users');
+
+    return { resetUsersCount, deletedLinkedDocsCount, skippedCount };
+  },
+
   // === CLASSES (Isolamento Multi-Tenant + Ano Letivo) ===
   async getClasses(schoolId?: string, academicYear?: number): Promise<SchoolClass[]> {
     const targetYear = normalizeAcademicYear(academicYear ?? getActiveAcademicYear());
