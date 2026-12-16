@@ -716,6 +716,7 @@ export const firestoreService = {
       role?: string;
       schoolId?: string;
       linkedFromId?: string;
+      payloadSummary?: string;
     };
   }> {
     const trimmedRawEmail = (rawEmail || '').trim();
@@ -769,6 +770,22 @@ export const firestoreService = {
       return cleaned;
     };
 
+    const summarizePayloadFieldTypes = (payload: Record<string, unknown>): string => {
+      const summary: Record<string, string> = {};
+      for (const [key, value] of Object.entries(payload)) {
+        if (value === null) {
+          summary[key] = 'null';
+        } else if (Array.isArray(value)) {
+          summary[key] = `array(${value.length})`;
+        } else if (typeof value === 'string') {
+          summary[key] = `string(${value.length})`;
+        } else {
+          summary[key] = typeof value;
+        }
+      }
+      return JSON.stringify(summary);
+    };
+
     const isAccountActive = (data: Partial<UserAccount>): boolean =>
       data.active !== false && data.ativo !== false;
 
@@ -778,6 +795,7 @@ export const firestoreService = {
           role?: string;
           schoolId?: string;
           linkedFromId?: string;
+          payloadSummary?: string;
         }
       | undefined;
 
@@ -851,7 +869,7 @@ export const firestoreService = {
           active: true,
           ativo: true,
           isUniversal: true,
-          weeklyLimit: 0,
+          weeklyLimit: 32,
           disciplines: [],
           createdAt: nowIso,
           updatedAt: nowIso,
@@ -862,6 +880,7 @@ export const firestoreService = {
           role: String(cleanMasterPayload.role ?? ''),
           schoolId: String(cleanMasterPayload.schoolId ?? ''),
           linkedFromId: '',
+          payloadSummary: summarizePayloadFieldTypes(cleanMasterPayload),
         };
         await setDoc(uidRef, cleanMasterPayload, { merge: true });
         invalidateCollectionCache('users');
@@ -903,116 +922,53 @@ export const firestoreService = {
       const preMatch = activeMatches[0];
       const preData = preMatch.data as Record<string, any>;
 
-      const rawWeeklyLimitStr =
-        preData.weeklyLimit !== undefined && preData.weeklyLimit !== null
-          ? String(preData.weeklyLimit).trim()
-          : '';
-      const parsedWeeklyLimit =
-        rawWeeklyLimitStr !== '' && Number.isFinite(Number(rawWeeklyLimitStr))
-          ? Number(rawWeeklyLimitStr)
-          : 0;
-
-      const rawAnoLetivoStr =
-        preData.anoLetivo !== undefined && preData.anoLetivo !== null
-          ? String(preData.anoLetivo).trim()
-          : '';
-      const parsedAnoLetivoCandidate =
-        rawAnoLetivoStr !== '' && Number.isFinite(Number(rawAnoLetivoStr))
-          ? Number(rawAnoLetivoStr)
-          : undefined;
-      const parsedAnoLetivo =
-        parsedAnoLetivoCandidate !== undefined &&
-        parsedAnoLetivoCandidate >= 2020 &&
-        parsedAnoLetivoCandidate <= 2100
-          ? parsedAnoLetivoCandidate
-          : undefined;
-
-      const resolvedDisciplines: string[] = Array.isArray(preData.disciplines)
-        ? preData.disciplines
-            .filter((item: unknown): item is string => typeof item === 'string' && item.trim().length > 0)
-            .map((item: string) => item.trim())
-            .slice(0, 40)
-        : [];
-
-      const resolvedRole =
-        typeof preData.role === 'string' ? preData.role.trim() : String(preMatch.data.role || '');
-      const resolvedSchoolId =
-        typeof preData.schoolId === 'string' ? preData.schoolId.trim().slice(0, 100) : '';
-      const resolvedCreatedAt =
-        typeof preData.createdAt === 'string' && preData.createdAt.trim().length > 0
-          ? preData.createdAt.trim().slice(0, 60)
-          : nowIso;
-      const resolvedName = (
-        (typeof preData.name === 'string' && preData.name.trim()) ||
-        displayName?.trim() ||
-        normalizedEmail
-      ).slice(0, 200);
-      const resolvedUsername = (
-        (typeof preData.username === 'string' && preData.username.trim()) ||
-        normalizedEmail
-      ).slice(0, 200);
-      const resolvedPhotoURL =
-        safePhotoURL ||
-        (typeof preData.photoURL === 'string' && preData.photoURL.trim().length > 0
-          ? preData.photoURL.trim().slice(0, 500)
-          : undefined);
-      const resolvedRoleLabel = (
-        (typeof preData.roleLabel === 'string' && preData.roleLabel.trim()) ||
-        roleLabelFor(resolvedRole)
-      ).slice(0, 120);
-
-      const rawLinkedPayload: Record<string, any> = {
-        uid,
+      // Montagem limpa e controlada (sem spread ...preData) contendo EXCLUSIVAMENTE os campos tipados esperados
+      const linkTimestampIso = new Date().toISOString();
+      const linkedPayload = {
         id: uid,
-        linkedFromId: preMatch.id,
+        uid,
+        linkedFromId: String(preMatch.id),
+        name: String(preData.name || displayName || normalizedEmail).slice(0, 180),
         email: normalizedEmail,
-        username: resolvedUsername,
-        name: resolvedName,
-        role: resolvedRole,
-        roleLabel: resolvedRoleLabel,
-        schoolId: resolvedSchoolId,
+        role: String(preData.role),
+        schoolId: String(preData.schoolId || 'ee-arlindo-silvestre'),
+        area: typeof preData.area === 'string' ? preData.area.slice(0, 80) : '',
+        weeklyLimit:
+          preData.weeklyLimit !== undefined &&
+          preData.weeklyLimit !== null &&
+          String(preData.weeklyLimit).trim() !== '' &&
+          Number.isFinite(Number(preData.weeklyLimit))
+            ? Number(preData.weeklyLimit)
+            : 32,
+        disciplines: Array.isArray(preData.disciplines)
+          ? preData.disciplines.map((d: unknown) => String(d)).slice(0, 40)
+          : [],
+        notes: typeof preData.notes === 'string' ? preData.notes.slice(0, 1000) : '',
         active: true,
         ativo: true,
-        isAeeSpecialist: Boolean(preData.isAeeSpecialist),
-        isUniversal: Boolean(preData.isUniversal),
-        weeklyLimit: parsedWeeklyLimit,
-        disciplines: resolvedDisciplines,
-        createdAt: resolvedCreatedAt,
-        updatedAt: nowIso,
-        lastLogin: nowIso,
+        isAeeSpecialist: preData.isAeeSpecialist === true,
+        isUniversal: preData.isUniversal === true,
+        createdAt: linkTimestampIso,
+        lastLogin: linkTimestampIso,
       };
 
-      if (resolvedPhotoURL) rawLinkedPayload.photoURL = resolvedPhotoURL;
-      if (typeof preData.defaultSchoolId === 'string' && preData.defaultSchoolId.trim()) {
-        rawLinkedPayload.defaultSchoolId = preData.defaultSchoolId.trim().slice(0, 100);
-      }
-      if (typeof preData.area === 'string' && preData.area.trim()) {
-        rawLinkedPayload.area = preData.area.trim().slice(0, 80);
-      }
-      if (typeof preData.notes === 'string' && preData.notes.trim()) {
-        rawLinkedPayload.notes = preData.notes.trim().slice(0, 2000);
-      }
-      if (typeof preData.renovadoDeUserId === 'string' && preData.renovadoDeUserId.trim()) {
-        rawLinkedPayload.renovadoDeUserId = preData.renovadoDeUserId.trim().slice(0, 160);
-      }
-      if (typeof preData.renovadoEm === 'string' && preData.renovadoEm.trim()) {
-        rawLinkedPayload.renovadoEm = preData.renovadoEm.trim().slice(0, 60);
-      }
-      if (parsedAnoLetivo !== undefined) rawLinkedPayload.anoLetivo = parsedAnoLetivo;
-
-      // Remove qualquer chave undefined, null ou Timestamp antes de executar setDoc
-      const cleanLinkedPayload = stripNullUndefinedAndTimestamps(rawLinkedPayload);
-      const linkedUser = cleanLinkedPayload as UserAccount;
+      const linkedUser: UserAccount = {
+        ...linkedPayload,
+        role: linkedPayload.role as UserAccount['role'],
+        username: normalizedEmail,
+        roleLabel: roleLabelFor(linkedPayload.role),
+      };
 
       attemptedLinkInfo = {
-        role: String(cleanLinkedPayload.role ?? ''),
-        schoolId: String(cleanLinkedPayload.schoolId ?? ''),
-        linkedFromId: String(cleanLinkedPayload.linkedFromId ?? ''),
+        role: linkedPayload.role,
+        schoolId: linkedPayload.schoolId,
+        linkedFromId: linkedPayload.linkedFromId,
+        payloadSummary: summarizePayloadFieldTypes(linkedPayload),
       };
 
       // Etapa 3A: Grava e AGUARDA a criação definitiva de /users/{uid} ANTES de qualquer vínculo ou log em audit_logs
       currentStage = 'link_uid';
-      await setDoc(uidRef, cleanLinkedPayload);
+      await setDoc(uidRef, linkedPayload);
 
       // Etapa 3B: Marca o vínculo no documento provisório de pré-cadastro (sem deleteDoc; limpeza exclusiva do Admin)
       if (preMatch.id && preMatch.id !== uid) {
@@ -1020,7 +976,7 @@ export const firestoreService = {
           await updateDoc(doc(db, 'users', preMatch.id), {
             uid,
             linkedToUid: uid,
-            updatedAt: nowIso,
+            updatedAt: linkTimestampIso,
           });
         } catch (markErr) {
           console.warn('Aviso ao marcar linkedToUid no pré-cadastro (login mantido):', markErr);

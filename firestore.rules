@@ -75,15 +75,26 @@ service cloud.firestore {
     function isOptionalDateOrTimestamp(data, field) {
       return !(field in data)
         || data[field] == null
-        || (data[field] is string && data[field].size() <= 60)
-        || data[field] is timestamp;
+        || (data[field] is string && data[field].size() <= 200)
+        || data[field] is timestamp
+        || data[field] is int
+        || data[field] is float;
     }
 
     function isOptionalFlexibleYear(data, field) {
       return !(field in data)
         || data[field] == null
-        || ((data[field] is int || data[field] is float) && data[field] >= 2020 && data[field] <= 2100)
-        || (data[field] is string && data[field].size() <= 10);
+        || data[field] is int
+        || data[field] is float
+        || (data[field] is string && data[field].size() <= 40);
+    }
+
+    function isOptionalFlexibleNumber(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] is int
+        || data[field] is float
+        || (data[field] is string && data[field].size() <= 40);
     }
 
     function normalizedBool(data, field) {
@@ -286,8 +297,8 @@ service cloud.firestore {
         && isOptionalString(data, 'roleLabel', 120)
         && isOptionalString(data, 'schoolId', 100)
         && isOptionalString(data, 'defaultSchoolId', 100)
-        && isOptionalString(data, 'area', 80)
-        && isOptionalString(data, 'notes', 2000)
+        && isOptionalString(data, 'area', 500)
+        && isOptionalString(data, 'notes', 10000)
         && isOptionalDateOrTimestamp(data, 'createdAt')
         && isOptionalDateOrTimestamp(data, 'updatedAt')
         && isOptionalDateOrTimestamp(data, 'lastLogin')
@@ -298,7 +309,7 @@ service cloud.firestore {
         && isOptionalBool(data, 'isUniversal')
         && isOptionalBool(data, 'isAeeSpecialist')
         && isOptionalFlexibleYear(data, 'anoLetivo')
-        && isOptionalNumber(data, 'weeklyLimit')
+        && isOptionalFlexibleNumber(data, 'weeklyLimit')
         && (!('disciplines' in data) || data.disciplines == null || (data.disciplines is list && data.disciplines.size() <= 40));
     }
 

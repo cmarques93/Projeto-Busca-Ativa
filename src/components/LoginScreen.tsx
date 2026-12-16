@@ -37,6 +37,7 @@ interface LoginErrorDiagnostic {
   attemptedRole?: string;
   attemptedSchoolId?: string;
   attemptedLinkedFromId?: string;
+  attemptedPayloadSummary?: string;
 }
 
 interface LoginScreenProps {
@@ -67,6 +68,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
       role?: string;
       schoolId?: string;
       linkedFromId?: string;
+      payloadSummary?: string;
     }
   ): LoginErrorDiagnostic => ({
     message,
@@ -77,6 +79,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     attemptedRole: attemptedLinkInfo?.role,
     attemptedSchoolId: attemptedLinkInfo?.schoolId,
     attemptedLinkedFromId: attemptedLinkInfo?.linkedFromId,
+    attemptedPayloadSummary: attemptedLinkInfo?.payloadSummary,
   });
 
   const completeAuthorizedSignIn = async (fbUser: FirebaseUser) => {
@@ -105,6 +108,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           role?: string;
           schoolId?: string;
           linkedFromId?: string;
+          payloadSummary?: string;
         }
       | undefined;
 
@@ -461,6 +465,14 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                         <span className="font-bold">linkedFromId tentado:</span>{' '}
                         {errorDiagnostic.attemptedLinkedFromId || '(vazio)'}
                       </p>
+                      {errorDiagnostic.attemptedPayloadSummary && (
+                        <div className="pt-1 border-t border-rose-200/70">
+                          <p className="font-bold mb-0.5">Campos enviados (chaves e tipos):</p>
+                          <p className="font-mono text-[10px] leading-snug break-all text-rose-950 bg-rose-50/80 rounded-lg p-1.5 border border-rose-200/60">
+                            {errorDiagnostic.attemptedPayloadSummary}
+                          </p>
+                        </div>
+                      )}
                     </>
                   )}
                 </div>
