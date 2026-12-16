@@ -696,6 +696,10 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   const [formUserWeeklyLimit, setFormUserWeeklyLimit] = useState<number>(32);
   const [formUserNotes, setFormUserNotes] = useState('');
   const [isSavingUser, setIsSavingUser] = useState(false);
+  const [togglingUserId, setTogglingUserId] = useState<string | null>(null);
+  const [isTogglingModalActive, setIsTogglingModalActive] = useState(false);
+  const [formRoleWarning, setFormRoleWarning] = useState<string | null>(null);
+  const userRoleSelectRef = useRef<HTMLSelectElement | null>(null);
 
   const [userToDelete, setUserToDelete] = useState<UserAccount | null>(null);
   const [isDeletingUser, setIsDeletingUser] = useState(false);
@@ -1061,24 +1065,25 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     });
   };
 
+  const isAccountActive = (u: UserAccount): boolean => u.active !== false && u.ativo !== false;
+
   const handleApprovePendingUser = async (target: UserAccount) => {
     const draft = getPendingDraft(target);
     const resolvedSchoolId = isUniversalMaster
       ? draft.schoolId || target.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID
       : currentUser.schoolId || target.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID;
     const roleLabel = getRoleLabel(draft.role);
-    const targetUid = target.uid || target.id;
+    const targetDocId = target.id || target.uid || '';
 
     setProcessingPendingUid(target.id);
     try {
-      await firestoreService.approvePendingUserAccess({
-        uid: targetUid,
+      const updatedAt = await firestoreService.approvePendingUserAccess({
+        uid: targetDocId,
         role: draft.role,
         schoolId: resolvedSchoolId,
         roleLabel,
       });
 
-      const updatedAt = new Date().toISOString();
       const nextList = usuarios.map(u =>
         u.id === target.id
           ? {
@@ -1102,7 +1107,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       });
       onRefresh();
       showToast(
-        `Acesso aprovado para ${target.name} como ${roleLabel}!`,
+        `Acesso aprovado para ${target.name} como ${roleLabel}! Chave de acesso ativada.`,
         'sucesso'
       );
     } catch (err: any) {
@@ -1116,10 +1121,10 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   };
 
   const handleRejectPendingUser = async (target: UserAccount) => {
-    const targetUid = target.uid || target.id;
+    const targetDocId = target.id || target.uid || '';
     setProcessingPendingUid(target.id);
     try {
-      await firestoreService.rejectPendingUserAccess(targetUid);
+      await firestoreService.rejectPendingUserAccess(targetDocId);
       const nextList = usuarios.filter(u => u.id !== target.id);
       setUsuarios(nextList);
       storageService.setUsers(nextList);
@@ -1143,14 +1148,14 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   const usuariosFiltrados = useMemo(() => {
     const targetSchool = activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID;
     return usuarios.filter(u => {
-      if (u.role === 'pendente') return false;
       const isSuper = u.isUniversal || u.role === 'super_admin' || u.id === 'usr-master';
       if (isSuper && !isUniversalMaster) {
         return false;
       }
       const userSchool = u.schoolId || DEFAULT_SCHOOL_ID;
       const matchSchool = isSuper ? true : userSchool === targetSchool;
-      const matchYear = isSuper ? true : matchesAcademicYear(u.anoLetivo, activeAcademicYear);
+      const matchYear =
+        isSuper || u.role === 'pendente' ? true : matchesAcademicYear(u.anoLetivo, activeAcademicYear);
       const query = buscaUsuarios.trim().toLowerCase();
       const matchQuery =
         !query ||
@@ -1179,10 +1184,14 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     setFormUserCustomDiscipline('');
     setFormUserWeeklyLimit(32);
     setFormUserNotes('');
+    setFormRoleWarning(null);
     setIsUserFormModalOpen(true);
   };
 
-  const openEditUserModal = (userAcc: UserAccount) => {
+  const openEditUserModal = (
+    userAcc: UserAccount,
+    options?: { promptRoleSelection?: boolean }
+  ) => {
     setEditingUserAccount(userAcc);
     setFormUserName(userAcc.name || '');
     setFormUserEmail(userAcc.email || '');
@@ -1190,7 +1199,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       userAcc.role === 'admin'
         ? 'admin_escola'
         : userAcc.role === 'pendente'
-        ? 'professor'
+        ? 'pendente'
         : userAcc.role
     );
     const resolvedSchoolId =
@@ -1198,7 +1207,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         ? (userAcc.defaultSchoolId || '')
         : (userAcc.schoolId || activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID);
     setFormUserSchoolId(resolvedSchoolId);
-    setFormUserActive(userAcc.active !== false);
+    setFormUserActive(isAccountActive(userAcc));
     setFormUserIsAeeSpecialist(userAcc.isAeeSpecialist === true);
 
     // Sincroniza área/disciplinas também do perfil salvo no workspace da grade
@@ -1219,7 +1228,17 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     setFormUserCustomDiscipline('');
     setFormUserWeeklyLimit(userAcc.weeklyLimit || teacherProfile?.weeklyLimit || 32);
     setFormUserNotes(userAcc.notes || '');
+    setFormRoleWarning(
+      options?.promptRoleSelection
+        ? 'Selecione um perfil (Administrador da Escola, Gestão/PAAC, Professor ou AOE) antes de ativar o acesso.'
+        : null
+    );
     setIsUserFormModalOpen(true);
+    if (options?.promptRoleSelection) {
+      setTimeout(() => {
+        userRoleSelectRef.current?.focus();
+      }, 80);
+    }
   };
 
   const userModalCatalogDisciplines = useMemo(() => {
@@ -1239,6 +1258,14 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     }
     if (!cleanEmail || !isValidGoogleEmail(cleanEmail)) {
       showToast('Informe um E-mail Google válido (ex: servidor@gmail.com).', 'erro');
+      return;
+    }
+    if (formUserRole === 'pendente') {
+      const msg =
+        'Selecione um perfil (Administrador da Escola, Gestão/PAAC, Professor ou AOE) antes de salvar ou ativar este usuário.';
+      setFormRoleWarning(msg);
+      showToast(msg, 'erro');
+      userRoleSelectRef.current?.focus();
       return;
     }
     if (formUserRole === 'super_admin' && !isUniversalMaster) {
@@ -1290,9 +1317,10 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         : undefined;
 
       const deterministicUserId = editingUserAccount?.id
-        ? sanitizeDocId(editingUserAccount.id)
+        ? editingUserAccount.id.trim()
         : buildDeterministicUserId(cleanEmail, targetAccountYear);
 
+      const nowIso = new Date().toISOString();
       const accountPayload: UserAccount = {
         ...(editingUserAccount || {}),
         id: deterministicUserId,
@@ -1303,12 +1331,17 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         roleLabel: getRoleLabel(formUserRole),
         active: formUserActive,
         ativo: formUserActive,
+        statusAprovacao:
+          formUserActive && formUserRole !== 'pendente'
+            ? 'aprovado'
+            : editingUserAccount?.statusAprovacao,
+        updatedAt: nowIso,
         isUniversal: formUserRole === 'super_admin',
         isAeeSpecialist: formUserIsAeeSpecialist === true ? true : undefined,
         area: isTeachingRole ? formUserArea || 'LGG' : undefined,
         disciplines: cleanedDisciplines,
         weeklyLimit: isTeachingRole ? Math.max(1, Number(formUserWeeklyLimit) || 32) : undefined,
-        createdAt: editingUserAccount?.createdAt || new Date().toISOString(),
+        createdAt: editingUserAccount?.createdAt || nowIso,
         notes: formUserNotes.trim(),
         schoolId: targetSchoolId,
         anoLetivo: targetAccountYear,
@@ -1395,26 +1428,128 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       showToast('Não é permitido desativar a própria conta autenticada.', 'erro');
       return;
     }
-    const nextActive = target.active === false ? true : false;
-    const normalizedTargetEmail = target.email ? target.email.trim().toLowerCase() : undefined;
-    const updatedUser: UserAccount = {
-      ...target,
-      email: normalizedTargetEmail,
-      active: nextActive,
-      ativo: nextActive,
-    };
-    const updatedList = usuarios.map(u => (u.id === target.id ? updatedUser : u));
-    setUsuarios(updatedList);
-    storageService.setUsers(updatedList);
-    try {
-      await firestoreService.saveUser(updatedUser, updatedUser.schoolId);
+
+    const currentlyActive = isAccountActive(target);
+    const nextActive = !currentlyActive;
+
+    if (target.role === 'pendente' && nextActive) {
       showToast(
-        updatedUser.active
-          ? `Acesso reativado para ${updatedUser.name}.`
+        'Selecione um perfil (Administrador da Escola, Gestão/PAAC, Professor ou AOE) antes de ativar este usuário.',
+        'erro'
+      );
+      openEditUserModal(target, { promptRoleSelection: true });
+      return;
+    }
+
+    setTogglingUserId(target.id);
+    try {
+      const updatedAt = await firestoreService.setUserActiveStatus(target.id, nextActive);
+      const updatedUser: UserAccount = {
+        ...target,
+        active: nextActive,
+        ativo: nextActive,
+        updatedAt,
+      };
+      const updatedList = usuarios.map(u => (u.id === target.id ? updatedUser : u));
+      setUsuarios(updatedList);
+      storageService.setUsers(updatedList);
+      showToast(
+        nextActive
+          ? `Acesso ativado para ${updatedUser.name}.`
           : `Acesso bloqueado (inativo) para ${updatedUser.name}.`
       );
     } catch (err: any) {
       showToast('Erro ao atualizar status do usuário: ' + (err?.message || ''), 'erro');
+    } finally {
+      setTogglingUserId(null);
+    }
+  };
+
+  const handleModalToggleActive = async () => {
+    const nextActive = !formUserActive;
+
+    if (
+      editingUserAccount &&
+      !nextActive &&
+      (editingUserAccount.email?.toLowerCase() === MASTER_ADMIN_EMAIL.toLowerCase() ||
+        editingUserAccount.id === currentUser.id)
+    ) {
+      showToast('Não é permitido desativar a própria conta autenticada.', 'erro');
+      return;
+    }
+
+    if (formUserRole === 'pendente' && nextActive) {
+      const msg =
+        'Selecione um perfil (Administrador da Escola, Gestão/PAAC, Professor ou AOE) antes de ativar o acesso.';
+      setFormRoleWarning(msg);
+      showToast(msg, 'erro');
+      userRoleSelectRef.current?.focus();
+      return;
+    }
+
+    setFormRoleWarning(null);
+    setFormUserActive(nextActive);
+
+    if (!editingUserAccount) return;
+
+    setIsTogglingModalActive(true);
+    try {
+      let updatedAt: string;
+      let nextRole = editingUserAccount.role;
+      let nextRoleLabel = editingUserAccount.roleLabel;
+      let nextSchoolId = editingUserAccount.schoolId;
+      let nextStatusAprovacao = editingUserAccount.statusAprovacao;
+
+      if (
+        editingUserAccount.role === 'pendente' &&
+        nextActive &&
+        (formUserRole === 'admin_escola' ||
+          formUserRole === 'gestao_paac' ||
+          formUserRole === 'professor' ||
+          formUserRole === 'aoe')
+      ) {
+        const resolvedSchoolId = isUniversalMaster
+          ? formUserSchoolId || editingUserAccount.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID
+          : currentUser.schoolId || editingUserAccount.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID;
+        const resolvedRoleLabel = getRoleLabel(formUserRole);
+        updatedAt = await firestoreService.approvePendingUserAccess({
+          uid: editingUserAccount.id,
+          role: formUserRole,
+          schoolId: resolvedSchoolId,
+          roleLabel: resolvedRoleLabel,
+        });
+        nextRole = formUserRole;
+        nextRoleLabel = resolvedRoleLabel;
+        nextSchoolId = resolvedSchoolId;
+        nextStatusAprovacao = 'aprovado';
+      } else {
+        updatedAt = await firestoreService.setUserActiveStatus(editingUserAccount.id, nextActive);
+      }
+
+      const syncedUser: UserAccount = {
+        ...editingUserAccount,
+        role: nextRole,
+        roleLabel: nextRoleLabel,
+        schoolId: nextSchoolId,
+        active: nextActive,
+        ativo: nextActive,
+        statusAprovacao: nextStatusAprovacao,
+        updatedAt,
+      };
+      setEditingUserAccount(syncedUser);
+      const updatedList = usuarios.map(u => (u.id === syncedUser.id ? syncedUser : u));
+      setUsuarios(updatedList);
+      storageService.setUsers(updatedList);
+      showToast(
+        nextActive
+          ? `Acesso ativado para ${syncedUser.name}.`
+          : `Acesso bloqueado (inativo) para ${syncedUser.name}.`
+      );
+    } catch (err: any) {
+      setFormUserActive(!nextActive);
+      showToast('Erro ao sincronizar status no Firestore: ' + (err?.message || ''), 'erro');
+    } finally {
+      setIsTogglingModalActive(false);
     }
   };
 
@@ -3627,6 +3762,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                 <option value="gestao_paac">Gestão / PAAC</option>
                 <option value="aoe">AOE (Secretaria / Entradas &amp; Saídas)</option>
                 <option value="professor">Professor(a)</option>
+                <option value="pendente">Aguardando Aprovação (Pendente)</option>
               </select>
             </div>
           </div>
@@ -3670,8 +3806,10 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                       isSuper ||
                       u.email?.toLowerCase() === MASTER_ADMIN_EMAIL.toLowerCase() ||
                       u.id === currentUser.id;
+                    const userIsActive = isAccountActive(u);
+                    const isRowToggling = togglingUserId === u.id;
                     return (
-                      <tr key={u.id} className={`hover:bg-slate-50/70 transition-colors ${u.active === false ? 'opacity-60 bg-slate-50/40' : ''}`}>
+                      <tr key={u.id} className={`hover:bg-slate-50/70 transition-colors ${!userIsActive ? 'opacity-70 bg-slate-50/40' : ''}`}>
                         <td className="p-3">
                           <div className="font-bold text-slate-900">{u.name}</div>
                           <div className="text-[11px] font-mono text-indigo-700">
@@ -3686,6 +3824,8 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                             className={`text-[10px] font-extrabold px-2.5 py-0.5 rounded-full border ${
                               isSuper
                                 ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                : u.role === 'pendente'
+                                ? 'bg-amber-50 text-amber-900 border-amber-300'
                                 : u.role === 'admin' || u.role === 'admin_escola'
                                 ? 'bg-purple-100 text-purple-900 border-purple-300'
                                 : u.role === 'gestao_paac'
@@ -3707,19 +3847,40 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                           {schoolLabel}
                         </td>
                         <td className="p-3 text-center">
-                          <div className="flex flex-col items-center gap-1">
+                          <div className="flex flex-col items-center gap-1.5">
                             <button
                               type="button"
-                              disabled={isProtected}
-                              onClick={() => handleToggleUserActive(u)}
-                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full border transition-colors ${
-                                u.active !== false
-                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
-                                  : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
-                              } ${isProtected ? 'cursor-default' : 'cursor-pointer'}`}
-                              title={isProtected ? 'Conta protegida' : 'Clique para ativar/desativar o acesso'}
+                              role="switch"
+                              aria-checked={userIsActive}
+                              disabled={isProtected || isRowToggling}
+                              onClick={() => void handleToggleUserActive(u)}
+                              className={`inline-flex items-center gap-2 px-2 py-1 rounded-full border transition-colors ${
+                                userIsActive
+                                  ? 'bg-emerald-50 text-emerald-900 border-emerald-200 hover:bg-emerald-100'
+                                  : 'bg-slate-100 text-slate-600 border-slate-200 hover:bg-slate-200'
+                              } ${isProtected || isRowToggling ? 'opacity-60 cursor-default' : 'cursor-pointer'}`}
+                              title={
+                                isProtected
+                                  ? 'Conta protegida'
+                                  : u.role === 'pendente'
+                                  ? 'Selecione um perfil para ativar o acesso'
+                                  : 'Alternar status Ativo/Inativo'
+                              }
                             >
-                              {u.active !== false ? 'Ativo' : 'Inativo'}
+                              <span
+                                className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                                  userIsActive ? 'bg-emerald-600' : 'bg-slate-400'
+                                }`}
+                              >
+                                <span
+                                  className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
+                                    userIsActive ? 'translate-x-3.5' : 'translate-x-0.5'
+                                  }`}
+                                />
+                              </span>
+                              <span className="text-[10px] font-bold min-w-[38px] text-left">
+                                {isRowToggling ? '...' : userIsActive ? 'Ativo' : 'Inativo'}
+                              </span>
                             </button>
                             <span
                               className={`text-[10px] font-semibold ${
@@ -4084,16 +4245,37 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                   <div>
                     <label className="block font-bold text-slate-700 uppercase mb-1">Perfil *</label>
                     <select
+                      ref={userRoleSelectRef}
                       value={formUserRole}
-                      onChange={e => setFormUserRole(e.target.value as UserRole)}
-                      className="w-full p-2.5 border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
+                      onChange={e => {
+                        const nextRole = e.target.value as UserRole;
+                        setFormUserRole(nextRole);
+                        if (nextRole !== 'pendente') {
+                          setFormRoleWarning(null);
+                        }
+                      }}
+                      className={`w-full p-2.5 border rounded-xl font-bold bg-white text-slate-800 focus:ring-2 focus:outline-hidden ${
+                        formRoleWarning
+                          ? 'border-amber-500 ring-2 ring-amber-300 focus:ring-amber-500'
+                          : 'border-slate-300 focus:ring-purple-500'
+                      }`}
                     >
+                      {formUserRole === 'pendente' && (
+                        <option value="pendente" disabled>
+                          Selecione um perfil antes de ativar...
+                        </option>
+                      )}
                       {isUniversalMaster && <option value="super_admin">Super Admin (Master)</option>}
                       <option value="admin_escola">Administrador da Escola</option>
                       <option value="gestao_paac">Gestão / PAAC</option>
                       <option value="aoe">AOE (Secretaria / Entradas &amp; Saídas)</option>
                       <option value="professor">Professor(a)</option>
                     </select>
+                    {formRoleWarning && (
+                      <p className="mt-1.5 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-300 rounded-lg px-2.5 py-1.5">
+                        {formRoleWarning}
+                      </p>
+                    )}
                   </div>
 
                   <div>
@@ -4140,17 +4322,35 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                       : 'grid grid-cols-1 gap-4'
                   }
                 >
-                  <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-slate-200 bg-slate-50 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={formUserActive}
-                      onChange={e => setFormUserActive(e.target.checked)}
-                      className="rounded text-purple-600 focus:ring-purple-500 shrink-0"
-                    />
-                    <span className="font-bold text-slate-800">
-                      Conta ativa (autorizada a entrar com Google)
-                    </span>
-                  </label>
+                  <div className="flex items-center justify-between gap-3 p-2.5 rounded-xl border border-slate-200 bg-slate-50">
+                    <div className="min-w-0">
+                      <span className="block font-bold text-slate-800">
+                        Status de Acesso ({formUserActive ? 'Ativo' : 'Inativo'})
+                      </span>
+                      <span className="block text-[10px] text-slate-500">
+                        {formUserActive
+                          ? 'Conta autorizada a entrar com Google'
+                          : 'Acesso bloqueado até ativação'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={formUserActive}
+                      disabled={isTogglingModalActive}
+                      onClick={() => void handleModalToggleActive()}
+                      className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
+                        formUserActive ? 'bg-emerald-600' : 'bg-slate-400'
+                      }`}
+                      title="Alternar status Ativo/Inativo"
+                    >
+                      <span
+                        className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                          formUserActive ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
 
                   {formUserRole === 'professor' && (
                     <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-violet-200 bg-violet-50/70 cursor-pointer">

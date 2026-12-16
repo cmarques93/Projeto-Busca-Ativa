@@ -995,7 +995,8 @@ export const firestoreService = {
     role: 'admin_escola' | 'gestao_paac' | 'professor' | 'aoe';
     schoolId: string;
     roleLabel: string;
-  }): Promise<void> {
+  }): Promise<string> {
+    const updatedAt = new Date().toISOString();
     if (isDemoModeActive()) {
       const store = getDemoStore();
       const idx = store.users.findIndex(u => u.id === params.uid || u.uid === params.uid);
@@ -1008,26 +1009,61 @@ export const firestoreService = {
           active: true,
           ativo: true,
           statusAprovacao: 'aprovado',
-          updatedAt: new Date().toISOString(),
+          updatedAt,
         };
       }
-      return;
+      return updatedAt;
     }
 
-    const cleanUid = sanitizeDocId(params.uid);
-    const cleanSchoolId = sanitizeDocId(params.schoolId || DEFAULT_SCHOOL_ID);
-    const path = `users/${cleanUid}`;
+    const docId = params.uid.trim();
+    const cleanSchoolId = (params.schoolId || '').trim() || DEFAULT_SCHOOL_ID;
+    const path = `users/${docId}`;
     try {
-      await updateDoc(doc(db, 'users', cleanUid), {
+      await updateDoc(doc(db, 'users', docId), {
         role: params.role,
         roleLabel: params.roleLabel,
         schoolId: cleanSchoolId,
         active: true,
         ativo: true,
         statusAprovacao: 'aprovado',
-        updatedAt: new Date().toISOString(),
+        updatedAt,
       });
       invalidateCollectionCache('users');
+      return updatedAt;
+    } catch (e) {
+      handleFirestoreError(e, OperationType.UPDATE, path);
+    }
+  },
+
+  /**
+   * Sincroniza simultaneamente { active, ativo, updatedAt } no Firestore ao alternar a chave Ativo/Inativo.
+   */
+  async setUserActiveStatus(userId: string, nextActive: boolean): Promise<string> {
+    const updatedAt = new Date().toISOString();
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const idx = store.users.findIndex(u => u.id === userId || u.uid === userId);
+      if (idx >= 0) {
+        store.users[idx] = {
+          ...store.users[idx],
+          active: nextActive,
+          ativo: nextActive,
+          updatedAt,
+        };
+      }
+      return updatedAt;
+    }
+
+    const docId = userId.trim();
+    const path = `users/${docId}`;
+    try {
+      await updateDoc(doc(db, 'users', docId), {
+        active: nextActive,
+        ativo: nextActive,
+        updatedAt,
+      });
+      invalidateCollectionCache('users');
+      return updatedAt;
     } catch (e) {
       handleFirestoreError(e, OperationType.UPDATE, path);
     }
@@ -1043,10 +1079,10 @@ export const firestoreService = {
       return;
     }
 
-    const cleanUid = sanitizeDocId(uid);
-    const path = `users/${cleanUid}`;
+    const docId = uid.trim();
+    const path = `users/${docId}`;
     try {
-      await deleteDoc(doc(db, 'users', cleanUid));
+      await deleteDoc(doc(db, 'users', docId));
       invalidateCollectionCache('users');
     } catch (e) {
       handleFirestoreError(e, OperationType.DELETE, path);
@@ -1056,7 +1092,7 @@ export const firestoreService = {
   async saveMasterDefaultSchool(uid: string, defaultSchoolId: string | null): Promise<void> {
     if (isDemoModeActive()) return;
     if (!uid) return;
-    const cleanUid = sanitizeDocId(uid);
+    const cleanUid = uid.trim();
     const path = `users/${cleanUid}`;
     try {
       const cleanSchool = defaultSchoolId ? sanitizeDocId(defaultSchoolId) : null;
@@ -1090,15 +1126,24 @@ export const firestoreService = {
 
   async saveUser(user: UserAccount, schoolId?: string): Promise<void> {
     const normalizedEmail = user.email ? normalizeEmail(user.email).trim().toLowerCase() : undefined;
-    const userId = sanitizeDocId(
+    const userId =
       user.id && user.id.trim().length > 0
-        ? user.id
-        : buildDeterministicUserId(normalizedEmail || user.username, user.anoLetivo)
-    );
+        ? user.id.trim()
+        : sanitizeDocId(buildDeterministicUserId(normalizedEmail || user.username, user.anoLetivo));
+    const nowIso = new Date().toISOString();
+    const isActive = user.active !== false && user.ativo !== false;
+
     if (isDemoModeActive()) {
       const store = getDemoStore();
       const idx = store.users.findIndex(u => u.id === userId || u.id === user.id);
-      const copy = { ...user, id: userId, schoolId: DEMO_SCHOOL_ID };
+      const copy: UserAccount = {
+        ...user,
+        id: userId,
+        active: isActive,
+        ativo: isActive,
+        updatedAt: nowIso,
+        schoolId: DEMO_SCHOOL_ID,
+      };
       if (idx >= 0) store.users[idx] = copy;
       else store.users.push(copy);
       return;
@@ -1106,7 +1151,6 @@ export const firestoreService = {
     const path = `users/${userId}`;
     try {
       const isMaster = userId === 'usr-master' || user.role === 'super_admin' || user.isUniversal === true;
-      const isActive = user.active !== false && user.ativo !== false;
       const cleanDefaultSchool = isMaster
         ? (user.defaultSchoolId ? sanitizeDocId(user.defaultSchoolId) : undefined)
         : undefined;
@@ -1117,6 +1161,7 @@ export const firestoreService = {
         username: normalizedEmail || user.username,
         active: isActive,
         ativo: isActive,
+        updatedAt: nowIso,
         schoolId: isMaster ? undefined : (user.schoolId || schoolId || DEFAULT_SCHOOL_ID),
         defaultSchoolId: cleanDefaultSchool,
         isUniversal: isMaster,
