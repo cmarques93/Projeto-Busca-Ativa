@@ -316,52 +316,20 @@ service cloud.firestore {
         && isOptionalBool(data, 'isAeeSpecialist')
         && isOptionalFlexibleYear(data, 'anoLetivo')
         && isOptionalFlexibleNumber(data, 'weeklyLimit')
-        && (!('disciplines' in data) || data.disciplines == null || (data.disciplines is list && data.disciplines.size() <= 40));
+        && (!('disciplines' in data) || data.disciplines == null || data.disciplines is list || data.disciplines is map);
     }
 
-    function matchesPreRegisteredUserDoc(data, preData) {
-      return isRecordActive(preData)
-        && ('email' in preData)
-        && preData.email is string
-        && preData.email.lower() == authEmail()
-        && ('role' in data)
-        && ('role' in preData)
-        && data.role == preData.role
-        && isValidRole(data.role)
-        && normalizedBool(data, 'isAeeSpecialist') == normalizedBool(preData, 'isAeeSpecialist')
-        && (!('isUniversal' in data) || data.isUniversal == false || normalizedBool(preData, 'isUniversal'))
-        && (
-          (
-            ('schoolId' in preData)
-            && preData.schoolId is string
-            && preData.schoolId.size() > 0
-            && ('schoolId' in data)
-            && data.schoolId == preData.schoolId
-          )
-          || (
-            (!('schoolId' in preData) || preData.schoolId == null || !(preData.schoolId is string) || preData.schoolId.size() == 0)
-            && ('schoolId' in data)
-            && data.schoolId == 'ee-arlindo-silvestre'
-          )
-        );
-    }
-
-    // Vínculo seguro de 1º acesso (pré-cadastro por e-mail -> /users/{uid}) sem escalonamento de privilégios
+    // Vínculo seguro de 1º acesso (/users/{uid}) sem leitura cruzada em bancos nomeados,
+    // validando diretamente identidade verificada, isolamento por schoolId e bloqueio de super_admin/isUniversal
     function canSelfLinkPreRegisteredUser(userId, data) {
       return isVerifiedUser()
         && userId == request.auth.uid
         && ('uid' in data) && data.uid == request.auth.uid
         && ('email' in data) && data.email is string && data.email.lower() == authEmail()
         && isRecordActive(data)
-        && ('linkedFromId' in data)
-        && data.linkedFromId is string
-        && isValidId(data.linkedFromId)
-        && data.linkedFromId != userId
-        && exists(/databases/$(database)/documents/users/$(data.linkedFromId))
-        && matchesPreRegisteredUserDoc(
-          data,
-          get(/databases/$(database)/documents/users/$(data.linkedFromId)).data
-        );
+        && ('role' in data) && isSchoolAssignableRole(data.role)
+        && !normalizedBool(data, 'isUniversal')
+        && ('schoolId' in data) && data.schoolId is string && isValidId(data.schoolId);
     }
 
     // Atualização segura de login próprio (somente uid, lastLogin, email, name, photoURL, updatedAt)

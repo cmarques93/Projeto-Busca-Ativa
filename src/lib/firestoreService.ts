@@ -796,7 +796,7 @@ export const firestoreService = {
 
     const summarizePayloadFieldTypes = (payload: Record<string, unknown>): string =>
       Object.entries(payload)
-        .map(([k, v]) => `${k}:${typeof v}`)
+        .map(([k, v]) => `${k}:${Array.isArray(v) ? 'array' : typeof v}`)
         .join(', ');
 
     const isAccountActive = (data: Partial<UserAccount>): boolean =>
@@ -986,7 +986,7 @@ export const firestoreService = {
             ? Number(preData.weeklyLimit)
             : 32,
         disciplines: Array.isArray(preData.disciplines)
-          ? preData.disciplines.map((d: unknown) => String(d)).slice(0, 40)
+          ? preData.disciplines.map(String)
           : [],
         notes: typeof preData.notes === 'string' ? preData.notes.slice(0, 1000) : '',
         active: true,
@@ -1139,6 +1139,9 @@ export const firestoreService = {
         defaultSchoolId: cleanDefaultSchool,
         isUniversal: isMaster,
         isAeeSpecialist: user.isAeeSpecialist === true,
+        disciplines: Array.isArray(user.disciplines)
+          ? user.disciplines.map(String)
+          : undefined,
       };
       delete rawRecord.pin;
 
