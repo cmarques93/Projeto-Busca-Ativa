@@ -34,6 +34,7 @@ interface LoginErrorDiagnostic {
   databaseId: string;
   stage: string;
   errorCode?: string;
+  attemptedFirestoreDocId?: string;
   attemptedRole?: string;
   attemptedSchoolId?: string;
   attemptedLinkedFromId?: string;
@@ -65,6 +66,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     stage: string,
     errorCode?: string,
     attemptedLinkInfo?: {
+      firestoreDocId?: string;
       role?: string;
       schoolId?: string;
       linkedFromId?: string;
@@ -76,6 +78,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     databaseId: getConnectedFirestoreDatabaseId(),
     stage,
     errorCode,
+    attemptedFirestoreDocId: attemptedLinkInfo?.firestoreDocId,
     attemptedRole: attemptedLinkInfo?.role,
     attemptedSchoolId: attemptedLinkInfo?.schoolId,
     attemptedLinkedFromId: attemptedLinkInfo?.linkedFromId,
@@ -105,6 +108,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     let activeStage = 'leitura do vínculo em users/{uid}';
     let lastAttemptedLinkInfo:
       | {
+          firestoreDocId?: string;
           role?: string;
           schoolId?: string;
           linkedFromId?: string;
@@ -177,6 +181,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
 
       const account = resolution.user;
       lastAttemptedLinkInfo = {
+        firestoreDocId:
+          resolution.firestoreDocId || String(account.linkedFromId || account.id || ''),
         role: String(account.role ?? ''),
         schoolId: String(account.schoolId ?? ''),
         linkedFromId: String(account.linkedFromId ?? ''),
@@ -258,22 +264,29 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         googleAccountEmail: normalizedEmail,
       };
 
-      // Passo E.2: Registra auditoria de acesso em audit_logs SOMENTE após /users/{uid} e escola estarem resolvidos
-      activeStage = 'registro de auditoria em audit_logs';
-      const auditSchoolId = isSuperAdmin ? targetSchool.id : (account.schoolId || DEFAULT_SCHOOL_ID);
-      void registrarAuditoria(
-        resolution.linkedNow ? 'VINCULO_PRIMEIRO_ACESSO_GOOGLE' : 'LOGIN_GOOGLE',
-        'autenticacao',
-        fbUser.uid,
-        resolution.linkedNow
-          ? `Primeiro acesso Google vinculado automaticamente ao cadastro escolar${account.linkedFromId ? ` (origem: ${account.linkedFromId})` : ''}.`
-          : 'Autenticação realizada via Conta Google institucional.',
-        {
-          schoolId: auditSchoolId,
-          userRole: account.role,
-          operatorName: session.name,
-        }
-      );
+      // Passo E.2: Registro em audit_logs estritamente isolado e não-bloqueante para nunca impedir o acesso à Tela Inicial
+      try {
+        const auditSchoolId = isSuperAdmin ? targetSchool.id : (account.schoolId || DEFAULT_SCHOOL_ID);
+        Promise.resolve(
+          registrarAuditoria(
+            resolution.linkedNow ? 'VINCULO_PRIMEIRO_ACESSO_GOOGLE' : 'LOGIN_GOOGLE',
+            'autenticacao',
+            fbUser.uid,
+            resolution.linkedNow
+              ? `Primeiro acesso Google vinculado automaticamente ao cadastro escolar${account.linkedFromId ? ` (origem: ${account.linkedFromId})` : ''}.`
+              : 'Autenticação realizada via Conta Google institucional.',
+            {
+              schoolId: auditSchoolId,
+              userRole: account.role,
+              operatorName: session.name,
+            }
+          )
+        ).catch(auditErr => {
+          console.warn('[LGPD Auditoria] Falha não-bloqueante ao gravar audit_logs após login:', auditErr);
+        });
+      } catch (auditErr) {
+        console.warn('[LGPD Auditoria] Falha não-bloqueante ao disparar audit_logs após login:', auditErr);
+      }
 
       onLoginSuccess(session);
     } catch (err: any) {
@@ -449,6 +462,12 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                     <span className="font-bold">Erro na etapa:</span> {errorDiagnostic.stage}
                     {errorDiagnostic.errorCode ? ` (${errorDiagnostic.errorCode})` : ''}
                   </p>
+                  {errorDiagnostic.attemptedFirestoreDocId !== undefined && (
+                    <p className="break-all">
+                      <span className="font-bold">firestoreDocId encontrado:</span>{' '}
+                      {errorDiagnostic.attemptedFirestoreDocId || '(nenhum)'}
+                    </p>
+                  )}
                   {(errorDiagnostic.attemptedRole !== undefined ||
                     errorDiagnostic.attemptedSchoolId !== undefined ||
                     errorDiagnostic.attemptedLinkedFromId !== undefined) && (

@@ -62,6 +62,24 @@ import { normalizeDateStr, isSameDay } from '../utils/dateUtils';
 
 export { sanitizeForFirestore, sanitizeDocId, normalizeDateStr, isSameDay };
 
+/**
+ * Gera um ID determinístico, limpo e compatível com firestore.rules (isValidId)
+ * para documentos de pré-cadastro na coleção "users", garantindo que o ID do
+ * documento no Firestore e o campo interno "id" sejam sempre idênticos.
+ */
+export function buildDeterministicUserId(email?: string | null, academicYear?: number): string {
+  const norm = normalizeEmail(email || '').trim().toLowerCase();
+  const slug = norm
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 110);
+  const normalizedYear =
+    academicYear !== undefined ? normalizeAcademicYear(academicYear) : DEFAULT_ACADEMIC_YEAR;
+  const yearSuffix = normalizedYear !== DEFAULT_ACADEMIC_YEAR ? `-${normalizedYear}` : '';
+  const rawId = slug ? `usr-${slug}${yearSuffix}` : `usr-${Date.now()}`;
+  return sanitizeDocId(rawId);
+}
+
 export enum OperationType {
   CREATE = 'create',
   UPDATE = 'update',
@@ -651,7 +669,11 @@ export const firestoreService = {
     if (isDemoModeActive()) {
       return [...getDemoStore().users].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
     }
-    const list = await querySchoolScopedCollection<UserAccount>('users', schoolId);
+    const list = await querySchoolScopedCollection<UserAccount>(
+      'users',
+      schoolId,
+      (docId, raw) => ({ ...(raw as UserAccount), id: docId })
+    );
     const cleaned = list.filter(
       u => !u.id.includes('cecilia') && !u.id.includes('usr-cec') && u.id !== 'usr-admin-arlindo' && u.id !== 'usr-master'
     );
@@ -707,12 +729,14 @@ export const firestoreService = {
     authorized: boolean;
     user?: UserAccount;
     linkedNow?: boolean;
+    firestoreDocId?: string;
     reason?: 'not_registered' | 'inactive' | 'permission_denied' | 'connection_error' | 'error';
     stage?: 'read_uid' | 'bootstrap_master' | 'query_email' | 'link_uid';
     stageLabel?: string;
     errorCode?: string;
     errorDetails?: string;
     attemptedLinkInfo?: {
+      firestoreDocId?: string;
       role?: string;
       schoolId?: string;
       linkedFromId?: string;
@@ -781,6 +805,7 @@ export const firestoreService = {
     let currentStage: 'read_uid' | 'bootstrap_master' | 'query_email' | 'link_uid' = 'read_uid';
     let attemptedLinkInfo:
       | {
+          firestoreDocId?: string;
           role?: string;
           schoolId?: string;
           linkedFromId?: string;
@@ -793,6 +818,7 @@ export const firestoreService = {
       const uidRef = doc(db, 'users', uid);
       const uidSnap = await getDoc(uidRef);
       if (uidSnap.exists()) {
+        const firestoreDocId = uidSnap.id;
         const data = uidSnap.data() as UserAccount;
         const docEmail = normalizeEmail(data.email || data.username);
         if (!isAccountActive(data)) {
@@ -801,6 +827,13 @@ export const firestoreService = {
             reason: 'inactive',
             stage: 'read_uid',
             stageLabel: STAGE_LABELS.read_uid,
+            firestoreDocId,
+            attemptedLinkInfo: {
+              firestoreDocId,
+              role: String(data.role ?? ''),
+              schoolId: String(data.schoolId ?? ''),
+              linkedFromId: String(data.linkedFromId ?? ''),
+            },
           };
         }
         if (docEmail && docEmail.includes('@') && docEmail !== normalizedEmail && !isMasterAdminEmail(normalizedEmail)) {
@@ -809,6 +842,13 @@ export const firestoreService = {
             reason: 'not_registered',
             stage: 'read_uid',
             stageLabel: STAGE_LABELS.read_uid,
+            firestoreDocId,
+            attemptedLinkInfo: {
+              firestoreDocId,
+              role: String(data.role ?? ''),
+              schoolId: String(data.schoolId ?? ''),
+              linkedFromId: String(data.linkedFromId ?? ''),
+            },
           };
         }
         const safeLoginPatch: Record<string, string> = {
@@ -840,7 +880,7 @@ export const firestoreService = {
           console.warn('Aviso ao atualizar metadados de login em /users/{uid}:', err);
         });
         invalidateCollectionCache('users');
-        return { authorized: true, user: resolved, linkedNow: false };
+        return { authorized: true, user: resolved, linkedNow: false, firestoreDocId };
       }
 
       // 2. Proprietário Master Global (bootstrap automático caso ainda não exista /users/{uid})
@@ -866,6 +906,7 @@ export const firestoreService = {
         };
         const cleanMasterPayload = stripNullUndefinedAndTimestamps(masterUser as Record<string, any>);
         attemptedLinkInfo = {
+          firestoreDocId: uid,
           role: String(cleanMasterPayload.role ?? ''),
           schoolId: String(cleanMasterPayload.schoolId ?? ''),
           linkedFromId: '',
@@ -873,7 +914,7 @@ export const firestoreService = {
         };
         await setDoc(uidRef, cleanMasterPayload, { merge: true });
         invalidateCollectionCache('users');
-        return { authorized: true, user: masterUser, linkedNow: true };
+        return { authorized: true, user: masterUser, linkedNow: true, firestoreDocId: uid };
       }
 
       // 3. Primeiro acesso: busca pré-cadastro ativo pelo e-mail Google normalizado em minúsculas
@@ -887,15 +928,18 @@ export const firestoreService = {
         snap = await getDocs(qExact);
       }
 
-      const activeMatches: { id: string; data: UserAccount }[] = [];
+      const activeMatches: { firestoreDocId: string; data: UserAccount }[] = [];
       let foundInactive = false;
+      let firstInactiveDocId: string | undefined;
 
-      snap.forEach(d => {
-        const data = d.data() as UserAccount;
+      snap.forEach(docSnap => {
+        const firestoreDocId = docSnap.id;
+        const data = docSnap.data() as UserAccount;
         if (!isAccountActive(data)) {
           foundInactive = true;
+          if (!firstInactiveDocId) firstInactiveDocId = firestoreDocId;
         } else {
-          activeMatches.push({ id: d.id, data });
+          activeMatches.push({ firestoreDocId, data });
         }
       });
 
@@ -905,18 +949,30 @@ export const firestoreService = {
           reason: foundInactive ? 'inactive' : 'not_registered',
           stage: 'query_email',
           stageLabel: STAGE_LABELS.query_email,
+          firestoreDocId: firstInactiveDocId,
+          attemptedLinkInfo: firstInactiveDocId
+            ? { firestoreDocId: firstInactiveDocId }
+            : undefined,
         };
       }
 
-      const preMatch = activeMatches[0];
+      // Prioriza obrigatoriamente o documento ativo cujo ID real no Firestore (docSnap.id) seja diferente de user.uid
+      const nonUidMatches = activeMatches.filter(m => m.firestoreDocId !== uid);
+      const preMatch =
+        nonUidMatches.find(m => !m.data.uid && m.firestoreDocId.startsWith('usr-')) ||
+        nonUidMatches.find(m => !m.data.uid) ||
+        nonUidMatches[0] ||
+        activeMatches[0];
+      const firestoreDocId = preMatch.firestoreDocId;
       const preData = preMatch.data as Record<string, any>;
 
       // Montagem limpa e controlada (sem spread ...preData) contendo EXCLUSIVAMENTE os campos tipados esperados
+      // linkedFromId usa obrigatoriamente o ID real do snapshot (docSnap.id), nunca docSnap.data().id
       const linkTimestampIso = new Date().toISOString();
       const linkedPayload = {
         id: uid,
         uid,
-        linkedFromId: String(preMatch.id),
+        linkedFromId: firestoreDocId,
         name: String(preData.name || displayName || normalizedEmail).slice(0, 180),
         email: normalizedEmail,
         role: String(preData.role),
@@ -949,6 +1005,7 @@ export const firestoreService = {
       };
 
       attemptedLinkInfo = {
+        firestoreDocId,
         role: linkedPayload.role,
         schoolId: linkedPayload.schoolId,
         linkedFromId: linkedPayload.linkedFromId,
@@ -960,9 +1017,9 @@ export const firestoreService = {
       await setDoc(uidRef, linkedPayload);
 
       // Etapa 3B: Marca o vínculo no documento provisório de pré-cadastro (sem deleteDoc; limpeza exclusiva do Admin)
-      if (preMatch.id && preMatch.id !== uid) {
+      if (firestoreDocId && firestoreDocId !== uid) {
         try {
-          await updateDoc(doc(db, 'users', preMatch.id), {
+          await updateDoc(doc(db, 'users', firestoreDocId), {
             uid,
             linkedToUid: uid,
             updatedAt: linkTimestampIso,
@@ -973,7 +1030,7 @@ export const firestoreService = {
       }
 
       invalidateCollectionCache('users');
-      return { authorized: true, user: linkedUser, linkedNow: true };
+      return { authorized: true, user: linkedUser, linkedNow: true, firestoreDocId };
     } catch (e: any) {
       markQuotaExceededIfApplicable(e);
       const rawCode = String(e?.code || '').toLowerCase();
@@ -1008,6 +1065,7 @@ export const firestoreService = {
         stageLabel: STAGE_LABELS[currentStage],
         errorCode: rawCode || currentStage,
         errorDetails: `${currentStage}: ${rawMsg}`,
+        firestoreDocId: attemptedLinkInfo?.firestoreDocId,
         attemptedLinkInfo,
       };
     }
@@ -1049,47 +1107,61 @@ export const firestoreService = {
   },
 
   async saveUser(user: UserAccount, schoolId?: string): Promise<void> {
+    const normalizedEmail = user.email ? normalizeEmail(user.email).trim().toLowerCase() : undefined;
+    const userId = sanitizeDocId(
+      user.id && user.id.trim().length > 0
+        ? user.id
+        : buildDeterministicUserId(normalizedEmail || user.username, user.anoLetivo)
+    );
     if (isDemoModeActive()) {
       const store = getDemoStore();
-      const idx = store.users.findIndex(u => u.id === user.id);
-      const copy = { ...user, schoolId: DEMO_SCHOOL_ID };
+      const idx = store.users.findIndex(u => u.id === userId || u.id === user.id);
+      const copy = { ...user, id: userId, schoolId: DEMO_SCHOOL_ID };
       if (idx >= 0) store.users[idx] = copy;
       else store.users.push(copy);
       return;
     }
-    const cleanId = sanitizeDocId(user.id);
-    const path = `users/${cleanId}`;
+    const path = `users/${userId}`;
     try {
-      const isMaster = cleanId === 'usr-master' || user.role === 'super_admin' || user.isUniversal === true;
-      const normalizedEmail = user.email ? normalizeEmail(user.email).trim().toLowerCase() : undefined;
+      const isMaster = userId === 'usr-master' || user.role === 'super_admin' || user.isUniversal === true;
       const isActive = user.active !== false && user.ativo !== false;
       const cleanDefaultSchool = isMaster
-        ? (user.defaultSchoolId ? sanitizeDocId(user.defaultSchoolId) : null)
+        ? (user.defaultSchoolId ? sanitizeDocId(user.defaultSchoolId) : undefined)
         : undefined;
-      const withSchool: UserAccount = {
+      const rawRecord: Record<string, any> = {
         ...user,
-        id: cleanId,
+        id: userId,
         email: normalizedEmail,
         username: normalizedEmail || user.username,
         active: isActive,
         ativo: isActive,
         schoolId: isMaster ? undefined : (user.schoolId || schoolId || DEFAULT_SCHOOL_ID),
-        defaultSchoolId: cleanDefaultSchool as string | undefined,
-        isUniversal: isMaster ? true : undefined,
+        defaultSchoolId: cleanDefaultSchool,
+        isUniversal: isMaster,
+        isAeeSpecialist: user.isAeeSpecialist === true,
       };
-      delete (withSchool as any).pin;
+      delete rawRecord.pin;
 
-      await setDoc(doc(db, 'users', cleanId), sanitizeForFirestore(withSchool), { merge: true });
+      // Remove qualquer campo undefined ou null antes de gravar com setDoc determinístico
+      const preSanitized = sanitizeForFirestore(rawRecord) as Record<string, any>;
+      const sanitizedData: Record<string, any> = {};
+      for (const [k, v] of Object.entries(preSanitized)) {
+        if (v === undefined || v === null) continue;
+        sanitizedData[k] = v;
+      }
+      sanitizedData.id = userId;
+
+      await setDoc(doc(db, 'users', userId), sanitizedData);
 
       // Se o usuário já vinculou seu UID a partir de um pré-cadastro, mantém o documento original sincronizado
-      if (user.linkedFromId && user.linkedFromId !== cleanId) {
+      if (user.linkedFromId && user.linkedFromId !== userId) {
         const cleanPreId = sanitizeDocId(user.linkedFromId);
-        const mirrored = {
-          ...withSchool,
+        const mirroredData = {
+          ...sanitizedData,
           id: cleanPreId,
-          uid: user.uid || cleanId,
+          uid: user.uid || userId,
         };
-        setDoc(doc(db, 'users', cleanPreId), sanitizeForFirestore(mirrored), { merge: true }).catch(() => {});
+        setDoc(doc(db, 'users', cleanPreId), mirroredData).catch(() => {});
       }
 
       invalidateCollectionCache('users');
@@ -1203,7 +1275,7 @@ export const firestoreService = {
 
     if (isDemoModeActive()) {
       const store = getDemoStore();
-      const baseId = targetUser.linkedFromId || (targetUser.id.startsWith('usr-') ? targetUser.id : `usr-${Date.now()}`);
+      const baseId = buildDeterministicUserId(normalizedEmail, targetUser.anoLetivo);
       const cleanRecord = buildCleanPreRegRecord(baseId, targetUser as Record<string, any>);
       const cleanAccount: UserAccount = {
         ...cleanRecord,
@@ -1249,39 +1321,18 @@ export const firestoreService = {
         data.isUniversal !== true
     );
 
-    // Determina o documento base de pré-cadastro (preferindo linkedFromId ou prefixo usr- que não seja UID)
-    let baseDocId = '';
-    if (
-      targetUser.linkedFromId &&
-      targetUser.linkedFromId !== targetUser.uid &&
-      targetUser.linkedFromId !== auth.currentUser?.uid
-    ) {
-      baseDocId = sanitizeDocId(targetUser.linkedFromId);
-    } else {
-      const preRegEntry = entries.find(
-        ([docId, data]) =>
-          docId.startsWith('usr-') && (!data.uid || data.uid !== docId)
-      );
-      if (preRegEntry) {
-        baseDocId = preRegEntry[0];
-      } else {
-        const nonUidEntry = entries.find(([docId, data]) => !data.uid || data.uid !== docId);
-        if (nonUidEntry) {
-          baseDocId = nonUidEntry[0];
-        } else {
-          baseDocId = `usr-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-        }
-      }
-    }
+    // ID determinístico garantido: doc(db, 'users', baseDocId) e campo interno id sempre idênticos
+    const baseDocId = buildDeterministicUserId(normalizedEmail, targetUser.anoLetivo);
 
     // Escolhe os dados mais completos entre o registro alvo e os documentos encontrados
     const mergedSource: Record<string, any> = {
       ...targetUser,
+      ...(entries[0]?.[1] || {}),
       ...(matchedDocs.get(baseDocId) || {}),
       ...(matchedDocs.get(targetUser.id) || {}),
     };
 
-    // Exclui qualquer documento já vinculado (com uid preenchido) ou diferente do documento base
+    // Exclui qualquer documento já vinculado (com uid preenchido) ou com ID diferente do ID determinístico base
     let deletedCount = 0;
     for (const [docId, data] of entries) {
       const hasUidFilled = typeof data.uid === 'string' && data.uid.trim().length > 0;
@@ -1292,7 +1343,7 @@ export const firestoreService = {
       }
     }
 
-    // Sobrescreve (sem merge) o documento base de pré-cadastro com um registro 100% limpo
+    // Sobrescreve (sem merge) o documento base determinístico com registro 100% limpo
     const cleanPreRegDoc = buildCleanPreRegRecord(baseDocId, mergedSource);
     await setDoc(doc(db, 'users', baseDocId), cleanPreRegDoc);
 
@@ -1376,36 +1427,16 @@ export const firestoreService = {
 
     let resetUsersCount = 0;
     let deletedLinkedDocsCount = 0;
-    let seq = 0;
 
     for (const [normalizedEmail, targetUser] of eligibleByEmail.entries()) {
       const matches = docsByEmail.get(normalizedEmail) || [];
-      let baseDocId = '';
-
-      if (
-        targetUser.linkedFromId &&
-        targetUser.linkedFromId !== targetUser.uid &&
-        targetUser.linkedFromId !== auth.currentUser?.uid
-      ) {
-        baseDocId = sanitizeDocId(targetUser.linkedFromId);
-      } else {
-        const preRegMatch = matches.find(
-          m => m.id.startsWith('usr-') && (!m.data.uid || m.data.uid !== m.id)
-        );
-        if (preRegMatch) {
-          baseDocId = preRegMatch.id;
-        } else {
-          const nonUidMatch = matches.find(m => !m.data.uid || m.data.uid !== m.id);
-          baseDocId = nonUidMatch
-            ? nonUidMatch.id
-            : `usr-${Date.now()}-${seq++}-${Math.floor(Math.random() * 1000)}`;
-        }
-      }
+      const baseDocId = buildDeterministicUserId(normalizedEmail, targetUser.anoLetivo);
 
       const baseExisting = matches.find(m => m.id === baseDocId)?.data || {};
       const currentExisting = matches.find(m => m.id === targetUser.id)?.data || {};
       const source: Record<string, any> = {
         ...targetUser,
+        ...(matches[0]?.data || {}),
         ...baseExisting,
         ...currentExisting,
       };

@@ -71,7 +71,7 @@ import {
 } from '../types';
 import { storageService, getRoleLabel } from '../data/storageService';
 import { DEFAULT_SCHOOL_ID } from '../data/fallbackData';
-import { firestoreService } from '../lib/firestoreService';
+import { firestoreService, buildDeterministicUserId, sanitizeDocId } from '../lib/firestoreService';
 import { MASTER_ADMIN_EMAIL } from '../lib/firebase';
 import {
   carregarOcorrenciasSeguro,
@@ -1107,9 +1107,13 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         ? Array.from(new Set(formUserDisciplines.map(d => d.trim()).filter(Boolean)))
         : undefined;
 
+      const deterministicUserId = editingUserAccount?.id
+        ? sanitizeDocId(editingUserAccount.id)
+        : buildDeterministicUserId(cleanEmail, targetAccountYear);
+
       const accountPayload: UserAccount = {
         ...(editingUserAccount || {}),
-        id: editingUserAccount?.id || `usr-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        id: deterministicUserId,
         name: cleanName,
         email: cleanEmail,
         username: editingUserAccount?.username || username,
@@ -1248,7 +1252,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       const updatedList = usuarios.filter(u => u.id !== userToDelete.id);
       setUsuarios(updatedList);
       storageService.setUsers(updatedList);
-      await firestoreService.deleteUser(userToDelete.id);
+      await firestoreService.deleteUser(userToDelete.id, userToDelete.linkedFromId);
 
       setUserToDelete(null);
       showToast(`Usuário ${userToDelete.name} excluído com sucesso!`);

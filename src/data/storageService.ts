@@ -27,7 +27,14 @@ import {
   DEFAULT_INTERVENTIONS,
   DEFAULT_REPORT
 } from './fallbackData';
-import { firestoreService, isSameDay, normalizeDateStr, sanitizeDocId, deduplicateAttendanceRecords } from '../lib/firestoreService';
+import {
+  firestoreService,
+  buildDeterministicUserId,
+  isSameDay,
+  normalizeDateStr,
+  sanitizeDocId,
+  deduplicateAttendanceRecords,
+} from '../lib/firestoreService';
 import {
   getActiveAcademicYear,
   setActiveAcademicYear,
@@ -1020,7 +1027,7 @@ export const storageService = {
     const isActive = data.active !== false && data.ativo !== false;
 
     const newUser: UserAccount = {
-      id: `usr-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+      id: buildDeterministicUserId(cleanEmail || cleanUsername, data.anoLetivo),
       name: cleanName,
       username: cleanUsername,
       email: cleanEmail,
