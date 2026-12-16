@@ -1,5 +1,5 @@
 rules_version = '2';
-// VERSAO ATUALIZADA: SOLICITACAO DE ACESSO (ROLE: PENDENTE)
+// VERSAO ATUALIZADA v2: CAN_SELF_REQUEST_ACCESS EM PRIMEIRO LUGAR
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -17,12 +17,14 @@ service cloud.firestore {
 
     function isSignedIn() {
       return request.auth != null
+        && ('email' in request.auth.token)
         && request.auth.token.email is string
         && request.auth.token.email.size() > 0;
     }
 
     function isVerifiedUser() {
       return isSignedIn()
+        && ('email_verified' in request.auth.token)
         && request.auth.token.email_verified == true;
     }
 
@@ -323,7 +325,7 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'lastLogin', 'email', 'name', 'photoURL', 'updatedAt'])
         && (!('uid' in incoming()) || incoming().uid == request.auth.uid)
         && (!('email' in incoming()) || incoming().email.lower() == authEmail())
-        && incoming().role == existing().role
+        && ('role' in existing()) && ('role' in incoming()) && incoming().role == existing().role
         && (!('active' in existing()) || incoming().active == existing().active)
         && (!('ativo' in existing()) || incoming().ativo == existing().ativo)
         && (!('schoolId' in existing()) || incoming().schoolId == existing().schoolId)
@@ -573,7 +575,8 @@ service cloud.firestore {
         && isValidId(userId)
         && isValidUserPayload(incoming())
         && (
-          isMasterAdmin()
+          canSelfRequestAccess(userId, incoming())
+          || isMasterAdmin()
           || (
             userId != 'usr-master'
             && ('schoolId' in incoming())
@@ -582,14 +585,15 @@ service cloud.firestore {
             && isSchoolAssignableRole(incoming().role)
             && !normalizedBool(incoming(), 'isUniversal')
           )
-          || canSelfRequestAccess(userId, incoming())
         );
 
       allow update: if isSignedIn()
         && isValidId(userId)
         && isValidUserPayload(incoming())
         && (
-          isMasterAdmin()
+          canSelfRequestAccess(userId, incoming())
+          || isSelfSafeLoginUpdate(userId)
+          || isMasterAdmin()
           || (
             userId != 'usr-master'
             && ('schoolId' in existing())
@@ -601,8 +605,6 @@ service cloud.firestore {
             && (!('role' in incoming()) || isSchoolAssignableRole(incoming().role))
             && !normalizedBool(incoming(), 'isUniversal')
           )
-          || isSelfSafeLoginUpdate(userId)
-          || canSelfRequestAccess(userId, incoming())
         );
 
       allow delete: if isSignedIn()
