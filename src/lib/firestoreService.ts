@@ -4,7 +4,6 @@ import {
   getDoc,
   getDocs,
   setDoc,
-  updateDoc,
   deleteDoc,
   writeBatch,
   getDocFromServer,
@@ -1012,22 +1011,9 @@ export const firestoreService = {
         payloadSummary: summarizePayloadFieldTypes(linkedPayload),
       };
 
-      // Etapa 3A: Grava e AGUARDA a criação definitiva de /users/{uid} ANTES de qualquer vínculo ou log em audit_logs
+      // Etapa 3: Grava EXCLUSIVAMENTE o vínculo definitivo em /users/{uid} (sem updateDoc/deleteDoc no pré-cadastro)
       currentStage = 'link_uid';
-      await setDoc(uidRef, linkedPayload);
-
-      // Etapa 3B: Marca o vínculo no documento provisório de pré-cadastro (sem deleteDoc; limpeza exclusiva do Admin)
-      if (firestoreDocId && firestoreDocId !== uid) {
-        try {
-          await updateDoc(doc(db, 'users', firestoreDocId), {
-            uid,
-            linkedToUid: uid,
-            updatedAt: linkTimestampIso,
-          });
-        } catch (markErr) {
-          console.warn('Aviso ao marcar linkedToUid no pré-cadastro (login mantido):', markErr);
-        }
-      }
+      await setDoc(doc(db, 'users', uid), linkedPayload);
 
       invalidateCollectionCache('users');
       return { authorized: true, user: linkedUser, linkedNow: true, firestoreDocId };

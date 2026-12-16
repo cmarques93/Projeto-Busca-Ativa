@@ -4,7 +4,6 @@ service cloud.firestore {
 
     // =========================================================================
     // NEGAÇÃO PADRÃO ABSOLUTA (DEFAULT DENY CATCH-ALL)
-    // Qualquer coleção ou caminho não declarado explicitamente abaixo é bloqueado.
     // =========================================================================
     match /{document=**} {
       allow read, write: if false;
@@ -28,7 +27,6 @@ service cloud.firestore {
         && request.auth.token.email.size() > 0;
     }
 
-    // Exige e-mail verificado (previne spoofing de e-mail; Google Auth sempre marca true)
     function isVerifiedUser() {
       return isSignedIn()
         && request.auth.token.email_verified == true;
@@ -133,7 +131,6 @@ service cloud.firestore {
       return get(userDocPath()).data;
     }
 
-    // Suporta active e ativo (aceita null/ausente desde que ao menos um seja true e nenhum explicitamente false)
     function isRecordActive(data) {
       return ((('active' in data) && data.active == true) || (('ativo' in data) && data.ativo == true))
         && (!('active' in data) || data.active != false)
@@ -213,7 +210,6 @@ service cloud.firestore {
         && normalizedBool(userDoc(), 'isAeeSpecialist');
     }
 
-    // Blindagem LGPD Educação Especial: Master Global, Direção/Admin, Gestão/PAAC e Especialista AEE
     function canManageEducacaoEspecialOf(schoolId) {
       return isGestaoOf(schoolId) || isAeeSpecialistOf(schoolId);
     }
@@ -230,7 +226,6 @@ service cloud.firestore {
       return isGestaoOf(schoolId) || isAoeOf(schoolId);
     }
 
-    // Correspondência determinística (sem interpolação regex) de IDs em system_data por escola + ano
     function matchesSystemPrefix(docId, prefix, schoolId) {
       let base = prefix + '_' + schoolId;
       return docId == base
@@ -266,7 +261,7 @@ service cloud.firestore {
     }
 
     // =========================================================================
-    // 3. VALIDADORES DE SCHEMA (ANTI-POISONING & ANTI-UPDATE-GAP)
+    // 3. VALIDADORES DE SCHEMA
     // =========================================================================
 
     function isValidSchoolPayload(data, schoolId) {
@@ -319,8 +314,7 @@ service cloud.firestore {
         && (!('disciplines' in data) || data.disciplines == null || data.disciplines is list || data.disciplines is map);
     }
 
-    // Vínculo seguro de 1º acesso (/users/{uid}) sem leitura cruzada em bancos nomeados,
-    // validando diretamente identidade verificada, isolamento por schoolId e bloqueio de super_admin/isUniversal
+    // Vínculo seguro de 1º acesso no próprio /users/{uid} sem escalonamento de privilégios
     function canSelfLinkPreRegisteredUser(userId, data) {
       return isVerifiedUser()
         && userId == request.auth.uid
@@ -332,8 +326,6 @@ service cloud.firestore {
         && ('schoolId' in data) && data.schoolId is string && isValidId(data.schoolId);
     }
 
-    // Atualização segura de login próprio (somente uid, lastLogin, email, name, photoURL, updatedAt)
-    // Mantém role, schoolId, active, ativo, isAeeSpecialist e isUniversal estritamente imutáveis
     function isSelfSafeLoginUpdate(userId) {
       return isVerifiedUser()
         && userId == request.auth.uid
@@ -350,8 +342,6 @@ service cloud.firestore {
         && normalizedBool(incoming(), 'isUniversal') == normalizedBool(existing(), 'isUniversal');
     }
 
-    // Atualização segura de vínculo no próprio documento de pré-cadastro no 1º acesso
-    // Permite alterar apenas ['uid', 'linkedToUid', 'updatedAt'] sem alterar role, schoolId, active ou privilégios
     function isSelfPreRegistrationLinkUpdate(userId) {
       return isVerifiedUser()
         && userId != request.auth.uid
@@ -408,7 +398,6 @@ service cloud.firestore {
         && isOptionalYear(data, 'anoLetivo');
     }
 
-    // Suporta 2026 (1 doc/aluno/dia) e 2027+ consolidado (format == 'class_day_v2', 1 doc/turma/dia)
     function isValidAttendancePayload(data) {
       return data.keys().size() >= 3 && data.keys().size() <= 60
         && ('schoolId' in data) && isValidId(data.schoolId)
@@ -516,7 +505,6 @@ service cloud.firestore {
         && isOptionalString(data, 'profissionalResponsavel', 200);
     }
 
-    // Blindagem estrita: Guia DUA NUNCA pode armazenar observacoesSigilosas, laudos ou dados clínicos
     function isValidGuiaDuaPayload(data, schoolId) {
       return isValidSchoolScopedBase(data, schoolId)
         && ('studentId' in data) && data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 160
@@ -695,8 +683,6 @@ service cloud.firestore {
 
       allow delete: if isMasterAdmin() && isValidId(schoolId);
 
-      // 6.1 Configurações Estruturais de Módulo (ocorrencias, tablets, tutoria_ciclo_{ano})
-      //     Escrita estrutural restrita ao Admin da Escola e Master Global (+ ciclo de tutoria pela Gestão)
       match /module_config/{moduleId} {
         allow get: if isValidId(schoolId) && isValidId(moduleId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -710,7 +696,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(moduleId) && isSchoolAdminOf(schoolId);
       }
 
-      // 6.2 Base Oficial do Currículo Priorizado
       match /curriculo_priorizado/{entryId} {
         allow get: if isValidId(schoolId) && isValidId(entryId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -721,7 +706,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(entryId) && isGestaoOf(schoolId);
       }
 
-      // 6.3 Ocorrências Escolares & Mediação
       match /ocorrencias/{recordId} {
         allow get: if isValidId(schoolId) && isValidId(recordId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -732,7 +716,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(recordId) && isGestaoOf(schoolId);
       }
 
-      // 6.4 Tratativas com a Família
       match /tratativas_familia/{tratativaId} {
         allow get: if isValidId(schoolId) && isValidId(tratativaId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -743,7 +726,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(tratativaId) && isGestaoOf(schoolId);
       }
 
-      // 6.5 Agendamentos / Reservas de Equipamentos e Tablets
       match /tablets_agendamentos/{agendamentoId} {
         allow get: if isValidId(schoolId) && isValidId(agendamentoId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -754,7 +736,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(agendamentoId) && isAttendanceOperatorOf(schoolId);
       }
 
-      // 6.6 Prazos de Planejamento Pedagógico
       match /planejamento_prazos/{deadlineId} {
         allow get: if isValidId(schoolId) && isValidId(deadlineId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -765,7 +746,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(deadlineId) && isGestaoOf(schoolId);
       }
 
-      // 6.7 Documentos de Planejamento Pedagógico (Plano de Ensino, Guia, Quinzenal)
       match /planejamento_docs/{docId} {
         allow get: if isValidId(schoolId) && isValidId(docId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -776,7 +756,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(docId) && isPedagogicalOrAdminOf(schoolId);
       }
 
-      // 6.8 Agenda Docente
       match /agenda_docente/{entryId} {
         allow get: if isValidId(schoolId) && isValidId(entryId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -787,7 +766,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(entryId) && isPedagogicalOrAdminOf(schoolId);
       }
 
-      // 6.9 Síntese Bimestral / Conselho de Classe
       match /sintese_bimestral/{sheetId} {
         allow get: if isValidId(schoolId) && isValidId(sheetId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -798,7 +776,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(sheetId) && isGestaoOf(schoolId);
       }
 
-      // 6.10 Central de Notificações em Tempo Real
       match /notificacoes/{notificationId} {
         allow get: if isValidId(schoolId) && isValidId(notificationId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -820,7 +797,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(notificationId) && isGestaoOf(schoolId);
       }
 
-      // 6.11 Mural de Comunicados Internos e Comprovantes de Leitura Imutáveis
       match /comunicados/{announcementId} {
         allow get: if isValidId(schoolId) && isValidId(announcementId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -843,7 +819,6 @@ service cloud.firestore {
         }
       }
 
-      // 6.12 Tutoria PEI — Registros de Atendimento
       match /tutoria_registros/{recordId} {
         allow get: if isValidId(schoolId) && isValidId(recordId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -854,7 +829,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(recordId) && isPedagogicalOrAdminOf(schoolId);
       }
 
-      // 6.13 Tutoria PEI — Vagas por Tutor (Dia da Escolha)
       match /tutoria_vagas/{vagaId} {
         allow get: if isValidId(schoolId) && isValidId(vagaId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -879,7 +853,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(vagaId) && isGestaoOf(schoolId);
       }
 
-      // 6.14 Tutoria PEI — Escolhas de Estudantes (Dia da Escolha & Auditoria)
       match /tutoria_escolhas/{escolhaId} {
         allow get: if isValidId(schoolId) && isValidId(escolhaId) && belongsToSchool(schoolId);
         allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -895,8 +868,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(escolhaId) && isGestaoOf(schoolId);
       }
 
-      // 6.15 Educação Especial — Planos PAEE (SIGILOSO LGPD / DADOS CLÍNICOS & observacoesSigilosas)
-      // Acesso estrito: Master Global, Direção/Admin da Escola, Gestão/PAAC e Professor Especialista AEE
       match /educacao_especial_planos/{planoId} {
         allow get: if isValidId(schoolId) && isValidId(planoId) && canManageEducacaoEspecialOf(schoolId);
         allow list: if isValidId(schoolId) && canManageEducacaoEspecialOf(schoolId);
@@ -907,8 +878,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(planoId) && canManageEducacaoEspecialOf(schoolId);
       }
 
-      // 6.16 Educação Especial — Diário AEE & Devolutivas (SIGILOSO LGPD)
-      // Acesso estrito: Master Global, Direção/Admin da Escola, Gestão/PAAC e Professor Especialista AEE
       match /educacao_especial_atendimentos/{atendimentoId} {
         allow get: if isValidId(schoolId) && isValidId(atendimentoId) && canManageEducacaoEspecialOf(schoolId);
         allow list: if isValidId(schoolId) && canManageEducacaoEspecialOf(schoolId);
@@ -919,8 +888,6 @@ service cloud.firestore {
         allow delete: if isValidId(schoolId) && isValidId(atendimentoId) && canManageEducacaoEspecialOf(schoolId);
       }
 
-      // 6.17 Educação Especial — Guia DUA Sanitizado (SEM DADOS CLÍNICOS OU SIGILOSOS)
-      // Leitura permitida aos professores regulares da escola; escrita estrita à Gestão e Especialista AEE
       match /educacao_especial_guia_dua/{guiaId} {
         allow get: if isValidId(schoolId)
           && isValidId(guiaId)
@@ -939,7 +906,6 @@ service cloud.firestore {
     // 7. CADASTROS ESTRUTURAIS E ROTINA DIÁRIA TOP-LEVEL (ISOLADOS POR schoolId)
     // =========================================================================
 
-    // 7.1 Turmas Escolares (Cadastro Estrutural: escrita restrita ao Admin da Escola e Master Global)
     match /classes/{classId} {
       allow get: if isValidId(classId) && (
         isMasterAdmin()
@@ -964,8 +930,6 @@ service cloud.firestore {
         && isSchoolAdminOf(existing().schoolId);
     }
 
-    // 7.2 Estudantes (Cadastro Estrutural: create/delete restritos a Admin/Master;
-    //     update operacional permitido à Gestão/PAAC e selo DUA ao Especialista AEE)
     match /students/{studentId} {
       allow get: if isValidId(studentId) && (
         isMasterAdmin()
@@ -1006,7 +970,6 @@ service cloud.firestore {
         && isSchoolAdminOf(existing().schoolId);
     }
 
-    // 7.3 Chamada / Frequência Diária (2026 legado por aluno/dia e 2027+ consolidada por turma/dia)
     match /attendance_records/{recordId} {
       allow get: if isValidId(recordId) && (
         isMasterAdmin()
@@ -1031,7 +994,6 @@ service cloud.firestore {
         && isGateOrAlertOperatorOf(existing().schoolId);
     }
 
-    // 7.4 Portaria — Entradas Tardias e Saídas Antecipadas
     match /gate_records/{recordId} {
       allow get: if isValidId(recordId) && (
         isMasterAdmin()
@@ -1056,7 +1018,6 @@ service cloud.firestore {
         && isGateOrAlertOperatorOf(existing().schoolId);
     }
 
-    // 7.5 Alertas de Busca Ativa / Comunicação WhatsApp com Responsáveis
     match /alerts/{alertId} {
       allow get: if isValidId(alertId) && (
         isMasterAdmin()
@@ -1081,7 +1042,6 @@ service cloud.firestore {
         && isGestaoOf(existing().schoolId);
     }
 
-    // 7.6 Busca Ativa — Casos e Intervenções Pedagógicas
     match /interventions/{interventionId} {
       allow get: if isValidId(interventionId) && (
         isMasterAdmin()
@@ -1106,10 +1066,6 @@ service cloud.firestore {
         && isGestaoOf(existing().schoolId);
     }
 
-    // 7.7 Configurações Estruturais Anuais (/system_data/{docId})
-    //     - calendario*, grade_docente* e estrutura de timetable_workspace*: escrita restrita a Admin da Escola e Master Global
-    //     - substituições/roteiros/multiplica em timetable_workspace*: update restrito de campos operacionais por Gestão e Professores
-    //     - legado 2026 (ocorrencias*, tablets*): somente leitura para migração (escrita exclusiva Master)
     match /system_data/{docId} {
       allow get: if isValidId(docId) && (
         isMasterAdmin()
@@ -1166,7 +1122,6 @@ service cloud.firestore {
 
     // =========================================================================
     // 8. TRILHA DE AUDITORIA IMUTÁVEL LGPD (/audit_logs/{logId})
-    //    Append-only: update e delete estritamente bloqueados para TODOS (inclusive Master).
     // =========================================================================
 
     match /audit_logs/{logId} {

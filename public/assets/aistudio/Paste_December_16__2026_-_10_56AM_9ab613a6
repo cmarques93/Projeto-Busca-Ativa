@@ -1,0 +1,1153 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =========================================================================
+    // NEGAÇÃO PADRÃO ABSOLUTA (DEFAULT DENY CATCH-ALL)
+    // =========================================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // 1. HELPERS BASE DE AUTENTICAÇÃO, IDENTIDADE E VALIDAÇÃO ESTÁTICA
+    // =========================================================================
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null
+        && request.auth.token.email is string
+        && request.auth.token.email.size() > 0;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true;
+    }
+
+    function authEmail() {
+      return request.auth.token.email.lower();
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 160
+        && id != '.'
+        && id != '..'
+        && !id.matches('.*[/\\\\\\s].*');
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data)
+        || data[field] == null
+        || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] is bool;
+    }
+
+    function isOptionalNumber(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] is int
+        || data[field] is float;
+    }
+
+    function isOptionalYear(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || ((data[field] is int || data[field] is float) && data[field] >= 2020 && data[field] <= 2100);
+    }
+
+    function isOptionalDateOrTimestamp(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] is string
+        || data[field] is timestamp
+        || data[field] is int
+        || data[field] is float;
+    }
+
+    function isOptionalFlexibleYear(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] is int
+        || data[field] is float
+        || data[field] is string;
+    }
+
+    function isOptionalFlexibleNumber(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] is int
+        || data[field] is float
+        || data[field] is string;
+    }
+
+    function isOptionalAnyString(data, field) {
+      return !(field in data)
+        || data[field] == null
+        || data[field] is string;
+    }
+
+    function normalizedBool(data, field) {
+      return (field in data) && data[field] == true;
+    }
+
+    function isValidRole(role) {
+      return role is string
+        && role in ['super_admin', 'admin_escola', 'admin', 'gestao_paac', 'gestao', 'aoe', 'professor'];
+    }
+
+    function isSchoolAssignableRole(role) {
+      return role is string
+        && role in ['admin_escola', 'admin', 'gestao_paac', 'gestao', 'aoe', 'professor'];
+    }
+
+    // =========================================================================
+    // 2. HELPERS DE PERFIL ATIVO (RBAC) E ISOLAMENTO MULTI-TENANT (schoolId)
+    // =========================================================================
+
+    function userDocPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function hasUserDoc() {
+      return isVerifiedUser() && exists(userDocPath());
+    }
+
+    function userDoc() {
+      return get(userDocPath()).data;
+    }
+
+    function isRecordActive(data) {
+      return ((('active' in data) && data.active == true) || (('ativo' in data) && data.ativo == true))
+        && (!('active' in data) || data.active != false)
+        && (!('ativo' in data) || data.ativo != false);
+    }
+
+    function isMasterAdmin() {
+      return isVerifiedUser() && (
+        authEmail() == 'cmfotosport@gmail.com'
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        || (
+          hasUserDoc()
+          && isRecordActive(userDoc())
+          && (
+            (('role' in userDoc()) && userDoc().role == 'super_admin')
+            || normalizedBool(userDoc(), 'isUniversal')
+          )
+        )
+      );
+    }
+
+    function isActiveStaff() {
+      return isVerifiedUser()
+        && hasUserDoc()
+        && isRecordActive(userDoc())
+        && ('role' in userDoc())
+        && isValidRole(userDoc().role);
+    }
+
+    function userRole() {
+      return userDoc().role;
+    }
+
+    function userSchoolId() {
+      return ('schoolId' in userDoc() && userDoc().schoolId is string && userDoc().schoolId.size() > 0)
+        ? userDoc().schoolId
+        : '';
+    }
+
+    function belongsToSchool(schoolId) {
+      return isValidId(schoolId) && (
+        isMasterAdmin()
+        || (isActiveStaff() && userSchoolId() == schoolId)
+      );
+    }
+
+    function isSchoolAdminOf(schoolId) {
+      return isValidId(schoolId) && (
+        isMasterAdmin()
+        || (isActiveStaff() && userSchoolId() == schoolId && userRole() in ['admin', 'admin_escola', 'super_admin'])
+      );
+    }
+
+    function isGestaoOf(schoolId) {
+      return isValidId(schoolId) && (
+        isMasterAdmin()
+        || (isActiveStaff() && userSchoolId() == schoolId && userRole() in ['admin', 'admin_escola', 'gestao_paac', 'gestao', 'super_admin'])
+      );
+    }
+
+    function isProfessorOf(schoolId) {
+      return isValidId(schoolId)
+        && isActiveStaff()
+        && userSchoolId() == schoolId
+        && userRole() == 'professor';
+    }
+
+    function isAoeOf(schoolId) {
+      return isValidId(schoolId)
+        && isActiveStaff()
+        && userSchoolId() == schoolId
+        && userRole() == 'aoe';
+    }
+
+    function isAeeSpecialistOf(schoolId) {
+      return isProfessorOf(schoolId)
+        && normalizedBool(userDoc(), 'isAeeSpecialist');
+    }
+
+    function canManageEducacaoEspecialOf(schoolId) {
+      return isGestaoOf(schoolId) || isAeeSpecialistOf(schoolId);
+    }
+
+    function isPedagogicalOrAdminOf(schoolId) {
+      return isGestaoOf(schoolId) || isProfessorOf(schoolId);
+    }
+
+    function isAttendanceOperatorOf(schoolId) {
+      return isGestaoOf(schoolId) || isProfessorOf(schoolId) || isAoeOf(schoolId);
+    }
+
+    function isGateOrAlertOperatorOf(schoolId) {
+      return isGestaoOf(schoolId) || isAoeOf(schoolId);
+    }
+
+    function matchesSystemPrefix(docId, prefix, schoolId) {
+      let base = prefix + '_' + schoolId;
+      return docId == base
+        || (
+          docId.size() == base.size() + 5
+          && docId[0:base.size() + 1] == base + '_'
+          && docId[base.size() + 1:docId.size()].matches('^[0-9]{4}$')
+        );
+    }
+
+    function systemDataDocMatchesSchool(docId, schoolId) {
+      return isValidId(docId) && isValidId(schoolId) && (
+        matchesSystemPrefix(docId, 'calendario', schoolId)
+        || matchesSystemPrefix(docId, 'grade_docente', schoolId)
+        || matchesSystemPrefix(docId, 'timetable_workspace', schoolId)
+        || matchesSystemPrefix(docId, 'ocorrencias', schoolId)
+        || matchesSystemPrefix(docId, 'tablets', schoolId)
+        || (
+          schoolId == 'ee-arlindo-silvestre'
+          && docId in ['calendario', 'grade_docente', 'timetable_workspace', 'ocorrencias', 'tablets']
+        )
+      );
+    }
+
+    function isTimetableWorkspaceDoc(docId) {
+      return docId == 'timetable_workspace' || docId.matches('^timetable_workspace_.*');
+    }
+
+    function isLegacySystemDataDoc(docId) {
+      return docId == 'ocorrencias'
+        || docId == 'tablets'
+        || docId.matches('^(ocorrencias|tablets)_.*');
+    }
+
+    // =========================================================================
+    // 3. VALIDADORES DE SCHEMA
+    // =========================================================================
+
+    function isValidSchoolPayload(data, schoolId) {
+      return data.keys().size() >= 2 && data.keys().size() <= 50
+        && isOptionalString(data, 'id', 160)
+        && (!('id' in data) || data.id == schoolId)
+        && (!('name' in data) || (data.name is string && data.name.size() >= 1 && data.name.size() <= 200))
+        && isOptionalString(data, 'codeCie', 60)
+        && isOptionalString(data, 'network', 120)
+        && isOptionalString(data, 'city', 120)
+        && isOptionalString(data, 'address', 300)
+        && isOptionalString(data, 'phone', 60)
+        && isOptionalString(data, 'directorName', 200)
+        && isOptionalBool(data, 'active')
+        && isOptionalYear(data, 'anoVigente')
+        && isOptionalBool(data, 'ano2027Liberado')
+        && isOptionalString(data, 'perfilAcesso2027', 40)
+        && isOptionalString(data, 'ciclo2026EncerradoEm', 60)
+        && isOptionalString(data, 'createdAt', 60);
+    }
+
+    function isValidUserPayload(data) {
+      return data.keys().size() >= 1 && data.keys().size() <= 45
+        && isOptionalString(data, 'id', 160)
+        && isOptionalString(data, 'uid', 160)
+        && isOptionalString(data, 'linkedFromId', 160)
+        && isOptionalString(data, 'linkedToUid', 160)
+        && isOptionalAnyString(data, 'name')
+        && isOptionalAnyString(data, 'username')
+        && isOptionalString(data, 'email', 200)
+        && isOptionalAnyString(data, 'photoURL')
+        && isOptionalString(data, 'role', 40)
+        && (!('role' in data) || isValidRole(data.role))
+        && isOptionalAnyString(data, 'roleLabel')
+        && isOptionalString(data, 'schoolId', 100)
+        && isOptionalString(data, 'defaultSchoolId', 100)
+        && isOptionalAnyString(data, 'area')
+        && isOptionalAnyString(data, 'notes')
+        && isOptionalDateOrTimestamp(data, 'createdAt')
+        && isOptionalDateOrTimestamp(data, 'updatedAt')
+        && isOptionalDateOrTimestamp(data, 'lastLogin')
+        && isOptionalString(data, 'renovadoDeUserId', 160)
+        && isOptionalDateOrTimestamp(data, 'renovadoEm')
+        && isOptionalBool(data, 'active')
+        && isOptionalBool(data, 'ativo')
+        && isOptionalBool(data, 'isUniversal')
+        && isOptionalBool(data, 'isAeeSpecialist')
+        && isOptionalFlexibleYear(data, 'anoLetivo')
+        && isOptionalFlexibleNumber(data, 'weeklyLimit')
+        && (!('disciplines' in data) || data.disciplines == null || data.disciplines is list || data.disciplines is map);
+    }
+
+    // Vínculo seguro de 1º acesso no próprio /users/{uid} sem escalonamento de privilégios
+    function canSelfLinkPreRegisteredUser(userId, data) {
+      return isVerifiedUser()
+        && userId == request.auth.uid
+        && ('uid' in data) && data.uid == request.auth.uid
+        && ('email' in data) && data.email is string && data.email.lower() == authEmail()
+        && isRecordActive(data)
+        && ('role' in data) && isSchoolAssignableRole(data.role)
+        && !normalizedBool(data, 'isUniversal')
+        && ('schoolId' in data) && data.schoolId is string && isValidId(data.schoolId);
+    }
+
+    function isSelfSafeLoginUpdate(userId) {
+      return isVerifiedUser()
+        && userId == request.auth.uid
+        && isRecordActive(existing())
+        && ('email' in existing()) && existing().email is string && existing().email.lower() == authEmail()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'lastLogin', 'email', 'name', 'photoURL', 'updatedAt'])
+        && (!('uid' in incoming()) || incoming().uid == request.auth.uid)
+        && (!('email' in incoming()) || incoming().email.lower() == authEmail())
+        && incoming().role == existing().role
+        && (!('active' in existing()) || incoming().active == existing().active)
+        && (!('ativo' in existing()) || incoming().ativo == existing().ativo)
+        && (!('schoolId' in existing()) || incoming().schoolId == existing().schoolId)
+        && normalizedBool(incoming(), 'isAeeSpecialist') == normalizedBool(existing(), 'isAeeSpecialist')
+        && normalizedBool(incoming(), 'isUniversal') == normalizedBool(existing(), 'isUniversal');
+    }
+
+    function isSelfPreRegistrationLinkUpdate(userId) {
+      return isVerifiedUser()
+        && userId != request.auth.uid
+        && isRecordActive(existing())
+        && ('email' in existing()) && existing().email is string && existing().email.lower() == authEmail()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'linkedToUid', 'updatedAt'])
+        && (!('uid' in incoming()) || incoming().uid == request.auth.uid)
+        && (!('linkedToUid' in incoming()) || incoming().linkedToUid == request.auth.uid)
+        && (!('role' in existing()) || incoming().role == existing().role)
+        && (!('schoolId' in existing()) || incoming().schoolId == existing().schoolId)
+        && (!('active' in existing()) || incoming().active == existing().active)
+        && (!('ativo' in existing()) || incoming().ativo == existing().ativo)
+        && normalizedBool(incoming(), 'isAeeSpecialist') == normalizedBool(existing(), 'isAeeSpecialist')
+        && normalizedBool(incoming(), 'isUniversal') == normalizedBool(existing(), 'isUniversal');
+    }
+
+    function isValidSchoolScopedBase(data, expectedSchoolId) {
+      return data.keys().size() >= 1 && data.keys().size() <= 80
+        && ('schoolId' in data)
+        && data.schoolId is string
+        && data.schoolId == expectedSchoolId
+        && isOptionalYear(data, 'anoLetivo');
+    }
+
+    function isValidClassPayload(data) {
+      return data.keys().size() >= 2 && data.keys().size() <= 50
+        && ('schoolId' in data) && isValidId(data.schoolId)
+        && isOptionalString(data, 'id', 160)
+        && isOptionalString(data, 'name', 120)
+        && isOptionalString(data, 'grade', 80)
+        && isOptionalString(data, 'shift', 60)
+        && isOptionalString(data, 'teacher', 200)
+        && isOptionalNumber(data, 'totalStudents')
+        && isOptionalYear(data, 'anoLetivo')
+        && isOptionalBool(data, 'active');
+    }
+
+    function isValidStudentPayload(data) {
+      return data.keys().size() >= 2 && data.keys().size() <= 90
+        && ('schoolId' in data) && isValidId(data.schoolId)
+        && isOptionalString(data, 'id', 160)
+        && isOptionalString(data, 'name', 200)
+        && isOptionalString(data, 'ra', 80)
+        && isOptionalString(data, 'classId', 160)
+        && isOptionalString(data, 'className', 120)
+        && isOptionalString(data, 'guardianName', 200)
+        && isOptionalString(data, 'guardianPhone', 60)
+        && isOptionalString(data, 'status', 60)
+        && isOptionalString(data, 'riskLevel', 60)
+        && isOptionalString(data, 'tutor', 200)
+        && isOptionalBool(data, 'duaEnabled')
+        && isOptionalString(data, 'duaNeeds', 1000)
+        && (!('duaTags' in data) || (data.duaTags is list && data.duaTags.size() <= 20))
+        && isOptionalYear(data, 'anoLetivo');
+    }
+
+    function isValidAttendancePayload(data) {
+      return data.keys().size() >= 3 && data.keys().size() <= 60
+        && ('schoolId' in data) && isValidId(data.schoolId)
+        && ('date' in data) && data.date is string && data.date.size() >= 8 && data.date.size() <= 40
+        && isOptionalString(data, 'id', 160)
+        && isOptionalString(data, 'classId', 160)
+        && isOptionalString(data, 'className', 120)
+        && isOptionalString(data, 'studentId', 160)
+        && isOptionalString(data, 'studentName', 200)
+        && isOptionalString(data, 'status', 60)
+        && isOptionalString(data, 'format', 40)
+        && isOptionalString(data, 'recordedBy', 200)
+        && isOptionalString(data, 'updatedBy', 200)
+        && isOptionalYear(data, 'anoLetivo')
+        && (
+          !('format' in data)
+          || data.format != 'class_day_v2'
+          || (('records' in data) && data.records is map && data.records.keys().size() <= 120)
+        );
+    }
+
+    function isValidGatePayload(data) {
+      return data.keys().size() >= 3 && data.keys().size() <= 45
+        && ('schoolId' in data) && isValidId(data.schoolId)
+        && ('date' in data) && data.date is string && data.date.size() >= 8 && data.date.size() <= 40
+        && isOptionalString(data, 'id', 160)
+        && isOptionalString(data, 'studentId', 160)
+        && isOptionalString(data, 'studentName', 200)
+        && isOptionalString(data, 'type', 60)
+        && isOptionalString(data, 'time', 40)
+        && isOptionalString(data, 'reason', 1000)
+        && isOptionalYear(data, 'anoLetivo');
+    }
+
+    function isValidAlertPayload(data) {
+      return data.keys().size() >= 3 && data.keys().size() <= 45
+        && ('schoolId' in data) && isValidId(data.schoolId)
+        && isOptionalString(data, 'id', 160)
+        && isOptionalString(data, 'studentId', 160)
+        && isOptionalString(data, 'studentName', 200)
+        && isOptionalString(data, 'channel', 60)
+        && isOptionalString(data, 'status', 60)
+        && isOptionalString(data, 'messageContent', 4000)
+        && isOptionalYear(data, 'anoLetivo');
+    }
+
+    function isValidInterventionPayload(data) {
+      return data.keys().size() >= 3 && data.keys().size() <= 60
+        && ('schoolId' in data) && isValidId(data.schoolId)
+        && isOptionalString(data, 'id', 160)
+        && isOptionalString(data, 'studentId', 160)
+        && isOptionalString(data, 'studentName', 200)
+        && isOptionalString(data, 'priority', 60)
+        && isOptionalString(data, 'stage', 80)
+        && isOptionalString(data, 'reason', 4000)
+        && isOptionalYear(data, 'anoLetivo');
+    }
+
+    function isValidNotificationPayload(data, schoolId) {
+      return data.keys().size() >= 6 && data.keys().size() <= 35
+        && ('schoolId' in data) && data.schoolId == schoolId
+        && ('category' in data) && data.category is string && data.category.size() <= 40
+        && ('priority' in data) && data.priority in ['alta', 'media', 'baixa']
+        && ('title' in data) && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
+        && ('message' in data) && data.message is string && data.message.size() >= 1 && data.message.size() <= 1200
+        && ('createdBy' in data) && data.createdBy is string && data.createdBy.size() <= 200
+        && ('createdAt' in data) && data.createdAt is string && data.createdAt.size() <= 60
+        && isOptionalYear(data, 'anoLetivo');
+    }
+
+    function isValidAnnouncementPayload(data, schoolId) {
+      return data.keys().size() >= 8 && data.keys().size() <= 25
+        && ('schoolId' in data) && data.schoolId == schoolId
+        && ('title' in data) && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && ('message' in data) && data.message is string && data.message.size() >= 1 && data.message.size() <= 3000
+        && ('category' in data) && data.category in ['urgente', 'pedagogico', 'administrativo']
+        && ('audience' in data) && data.audience in ['todos', 'professores', 'gestao_secretaria']
+        && ('expiresAt' in data) && data.expiresAt is string && data.expiresAt.size() <= 20
+        && ('createdAt' in data) && data.createdAt is string && data.createdAt.size() <= 60
+        && ('createdByUid' in data) && data.createdByUid is string && data.createdByUid.size() <= 128
+        && ('active' in data) && data.active is bool;
+    }
+
+    function isValidReadReceiptPayload(data, schoolId, announcementId, ackId) {
+      return data.keys().size() >= 6 && data.keys().size() <= 15
+        && ('id' in data) && data.id == ackId
+        && ('announcementId' in data) && data.announcementId == announcementId
+        && ('schoolId' in data) && data.schoolId == schoolId
+        && ('uid' in data) && data.uid == request.auth.uid
+        && ('nome' in data) && data.nome is string && data.nome.size() >= 1 && data.nome.size() <= 200
+        && ('perfil' in data) && isValidRole(data.perfil)
+        && ('confirmedAt' in data) && data.confirmedAt is string && data.confirmedAt.size() <= 60;
+    }
+
+    function isValidPaeePlanoPayload(data, schoolId) {
+      return isValidSchoolScopedBase(data, schoolId)
+        && ('studentId' in data) && data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 160
+        && isOptionalString(data, 'studentName', 200)
+        && isOptionalString(data, 'className', 120)
+        && isOptionalString(data, 'status', 40)
+        && isOptionalString(data, 'potencialidades', 4000)
+        && isOptionalString(data, 'barreiras', 4000)
+        && isOptionalString(data, 'estrategiasAvaliacao', 4000)
+        && isOptionalString(data, 'observacoesSigilosas', 8000)
+        && isOptionalString(data, 'profissionalResponsavel', 200);
+    }
+
+    function isValidGuiaDuaPayload(data, schoolId) {
+      return isValidSchoolScopedBase(data, schoolId)
+        && ('studentId' in data) && data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 160
+        && !('observacoesSigilosas' in data)
+        && !('laudo' in data)
+        && !('laudoMedico' in data)
+        && !('cid' in data)
+        && !('diagnostico' in data)
+        && !('dadosClinicos' in data)
+        && isOptionalString(data, 'studentName', 200)
+        && isOptionalString(data, 'className', 120)
+        && isOptionalString(data, 'status', 40)
+        && isOptionalString(data, 'potencialidades', 4000)
+        && isOptionalString(data, 'barreiras', 4000)
+        && isOptionalString(data, 'estrategiasAvaliacao', 4000);
+    }
+
+    function isValidAeeAtendimentoPayload(data, schoolId) {
+      return isValidSchoolScopedBase(data, schoolId)
+        && ('studentId' in data) && data.studentId is string && data.studentId.size() >= 1 && data.studentId.size() <= 160
+        && ('tipo' in data) && data.tipo in ['aee_sala_recursos', 'devolutiva_familia', 'rede_apoio', 'articulacao_docente']
+        && ('data' in data) && data.data is string && data.data.size() >= 8 && data.data.size() <= 40
+        && isOptionalString(data, 'objetivo', 4000)
+        && isOptionalString(data, 'evolucao', 6000)
+        && isOptionalString(data, 'participantes', 1000)
+        && isOptionalString(data, 'encaminhamentos', 4000)
+        && isOptionalBool(data, 'sigiloso');
+    }
+
+    function isValidAuditLogPayload(data) {
+      return data.keys().hasAll([
+          'schoolId', 'userId', 'userEmail', 'userRole',
+          'acao', 'modulo', 'registroId', 'detalhes', 'timestamp'
+        ])
+        && data.keys().hasOnly([
+          'schoolId', 'userId', 'userEmail', 'userRole',
+          'acao', 'modulo', 'registroId', 'detalhes', 'timestamp'
+        ])
+        && data.schoolId is string && data.schoolId.size() >= 1 && data.schoolId.size() <= 100
+        && data.userId is string && data.userId == request.auth.uid
+        && data.userEmail is string && data.userEmail.lower() == authEmail() && data.userEmail.size() <= 200
+        && isValidRole(data.userRole)
+        && data.acao is string && data.acao.size() >= 1 && data.acao.size() <= 80
+        && data.modulo is string && data.modulo.size() >= 1 && data.modulo.size() <= 80
+        && data.registroId is string && data.registroId.size() >= 1 && data.registroId.size() <= 160
+        && data.detalhes is string && data.detalhes.size() >= 1 && data.detalhes.size() <= 1000
+        && data.timestamp == request.time;
+    }
+
+    // =========================================================================
+    // 4. ADMINISTRADORES GLOBAIS E CONECTIVIDADE INICIAL
+    // =========================================================================
+
+    match /admins/{uid} {
+      allow get: if isVerifiedUser() && isValidId(uid) && (request.auth.uid == uid || isMasterAdmin());
+      allow list: if isMasterAdmin();
+      allow create, update, delete: if isMasterAdmin() && isValidId(uid);
+    }
+
+    match /test/connection {
+      allow get: if isVerifiedUser();
+      allow list, create, update, delete: if false;
+    }
+
+    // =========================================================================
+    // 5. USUÁRIOS / EQUIPE ESCOLAR (/users/{userId})
+    // =========================================================================
+
+    match /users/{userId} {
+      allow get: if isVerifiedUser() && isValidId(userId) && (
+        request.auth.uid == userId
+        || (
+          resource != null
+          && ('email' in existing())
+          && existing().email is string
+          && (
+            existing().email == request.auth.token.email
+            || existing().email.lower() == authEmail()
+          )
+        )
+        || isMasterAdmin()
+        || (
+          resource != null
+          && ('schoolId' in existing())
+          && existing().schoolId is string
+          && belongsToSchool(existing().schoolId)
+        )
+      );
+
+      allow list: if (
+          isVerifiedUser()
+          && (
+            resource.data.email == request.auth.token.email
+            || resource.data.email == authEmail()
+          )
+        )
+        || isMasterAdmin()
+        || (isActiveStaff() && userSchoolId() != '' && resource.data.schoolId == userSchoolId());
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserPayload(incoming())
+        && (
+          isMasterAdmin()
+          || (
+            userId != 'usr-master'
+            && ('schoolId' in incoming())
+            && isSchoolAdminOf(incoming().schoolId)
+            && ('role' in incoming())
+            && isSchoolAssignableRole(incoming().role)
+            && !normalizedBool(incoming(), 'isUniversal')
+          )
+          || canSelfLinkPreRegisteredUser(userId, incoming())
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserPayload(incoming())
+        && (
+          isMasterAdmin()
+          || (
+            userId != 'usr-master'
+            && ('schoolId' in existing())
+            && ('schoolId' in incoming())
+            && incoming().schoolId == existing().schoolId
+            && isSchoolAdminOf(existing().schoolId)
+            && (!('role' in existing()) || existing().role != 'super_admin')
+            && !normalizedBool(existing(), 'isUniversal')
+            && (!('role' in incoming()) || isSchoolAssignableRole(incoming().role))
+            && !normalizedBool(incoming(), 'isUniversal')
+          )
+          || isSelfSafeLoginUpdate(userId)
+          || isSelfPreRegistrationLinkUpdate(userId)
+          || canSelfLinkPreRegisteredUser(userId, incoming())
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(userId)
+        && (
+          isMasterAdmin()
+          || (
+            resource != null
+            && userId != 'usr-master'
+            && userId != request.auth.uid
+            && ('schoolId' in existing())
+            && isSchoolAdminOf(existing().schoolId)
+            && (!('role' in existing()) || existing().role != 'super_admin')
+            && !normalizedBool(existing(), 'isUniversal')
+          )
+        );
+    }
+
+    // =========================================================================
+    // 6. UNIDADES ESCOLARES E TODAS AS SUBCOLEÇÕES (/schools/{schoolId}/...)
+    // =========================================================================
+
+    match /schools/{schoolId} {
+      allow get: if isValidId(schoolId) && belongsToSchool(schoolId);
+      allow list: if isMasterAdmin();
+
+      allow create: if isMasterAdmin()
+        && isValidId(schoolId)
+        && isValidSchoolPayload(incoming(), schoolId);
+
+      allow update: if isVerifiedUser()
+        && isValidId(schoolId)
+        && isValidSchoolPayload(incoming(), schoolId)
+        && (
+          isMasterAdmin()
+          || (
+            isSchoolAdminOf(schoolId)
+            && (!('id' in incoming()) || incoming().id == schoolId)
+            && (!('active' in existing()) || !('active' in incoming()) || incoming().active == existing().active)
+          )
+        );
+
+      allow delete: if isMasterAdmin() && isValidId(schoolId);
+
+      match /module_config/{moduleId} {
+        allow get: if isValidId(schoolId) && isValidId(moduleId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(moduleId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && (
+            isSchoolAdminOf(schoolId)
+            || (isGestaoOf(schoolId) && moduleId.matches('^tutoria_ciclo_[0-9]{4}$'))
+          );
+        allow delete: if isValidId(schoolId) && isValidId(moduleId) && isSchoolAdminOf(schoolId);
+      }
+
+      match /curriculo_priorizado/{entryId} {
+        allow get: if isValidId(schoolId) && isValidId(entryId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(entryId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && isGestaoOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(entryId) && isGestaoOf(schoolId);
+      }
+
+      match /ocorrencias/{recordId} {
+        allow get: if isValidId(schoolId) && isValidId(recordId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(recordId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && isAttendanceOperatorOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(recordId) && isGestaoOf(schoolId);
+      }
+
+      match /tratativas_familia/{tratativaId} {
+        allow get: if isValidId(schoolId) && isValidId(tratativaId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(tratativaId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && isAttendanceOperatorOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(tratativaId) && isGestaoOf(schoolId);
+      }
+
+      match /tablets_agendamentos/{agendamentoId} {
+        allow get: if isValidId(schoolId) && isValidId(agendamentoId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(agendamentoId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && isAttendanceOperatorOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(agendamentoId) && isAttendanceOperatorOf(schoolId);
+      }
+
+      match /planejamento_prazos/{deadlineId} {
+        allow get: if isValidId(schoolId) && isValidId(deadlineId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(deadlineId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && isGestaoOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(deadlineId) && isGestaoOf(schoolId);
+      }
+
+      match /planejamento_docs/{docId} {
+        allow get: if isValidId(schoolId) && isValidId(docId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(docId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && isPedagogicalOrAdminOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(docId) && isPedagogicalOrAdminOf(schoolId);
+      }
+
+      match /agenda_docente/{entryId} {
+        allow get: if isValidId(schoolId) && isValidId(entryId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(entryId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && isPedagogicalOrAdminOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(entryId) && isPedagogicalOrAdminOf(schoolId);
+      }
+
+      match /sintese_bimestral/{sheetId} {
+        allow get: if isValidId(schoolId) && isValidId(sheetId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(sheetId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && isPedagogicalOrAdminOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(sheetId) && isGestaoOf(schoolId);
+      }
+
+      match /notificacoes/{notificationId} {
+        allow get: if isValidId(schoolId) && isValidId(notificationId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create: if isValidId(schoolId)
+          && isValidId(notificationId)
+          && isValidNotificationPayload(incoming(), schoolId)
+          && belongsToSchool(schoolId);
+        allow update: if isValidId(schoolId)
+          && isValidId(notificationId)
+          && isValidNotificationPayload(incoming(), schoolId)
+          && incoming().schoolId == existing().schoolId
+          && (
+            isGestaoOf(schoolId)
+            || (
+              belongsToSchool(schoolId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['readBy', 'dismissedBy'])
+            )
+          );
+        allow delete: if isValidId(schoolId) && isValidId(notificationId) && isGestaoOf(schoolId);
+      }
+
+      match /comunicados/{announcementId} {
+        allow get: if isValidId(schoolId) && isValidId(announcementId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(announcementId)
+          && isValidAnnouncementPayload(incoming(), schoolId)
+          && isGestaoOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(announcementId) && isGestaoOf(schoolId);
+
+        match /leituras/{ackId} {
+          allow get: if isValidId(schoolId) && isValidId(announcementId) && isValidId(ackId) && belongsToSchool(schoolId);
+          allow list: if isValidId(schoolId) && isValidId(announcementId) && belongsToSchool(schoolId);
+          allow create: if isValidId(schoolId)
+            && isValidId(announcementId)
+            && isValidId(ackId)
+            && isValidReadReceiptPayload(incoming(), schoolId, announcementId, ackId)
+            && belongsToSchool(schoolId);
+          allow update: if false;
+          allow delete: if isValidId(schoolId) && isValidId(announcementId) && isValidId(ackId) && isGestaoOf(schoolId);
+        }
+      }
+
+      match /tutoria_registros/{recordId} {
+        allow get: if isValidId(schoolId) && isValidId(recordId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(recordId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && isPedagogicalOrAdminOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(recordId) && isPedagogicalOrAdminOf(schoolId);
+      }
+
+      match /tutoria_vagas/{vagaId} {
+        allow get: if isValidId(schoolId) && isValidId(vagaId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create: if isValidId(schoolId)
+          && isValidId(vagaId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && isGestaoOf(schoolId);
+        allow update: if isValidId(schoolId)
+          && isValidId(vagaId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && incoming().schoolId == existing().schoolId
+          && (
+            isGestaoOf(schoolId)
+            || (
+              isAttendanceOperatorOf(schoolId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['vagasOcupadas', 'updatedAt'])
+              && incoming().vagasOcupadas is int
+              && incoming().vagasOcupadas >= 0
+              && incoming().vagasOcupadas <= existing().limiteVagas
+            )
+          );
+        allow delete: if isValidId(schoolId) && isValidId(vagaId) && isGestaoOf(schoolId);
+      }
+
+      match /tutoria_escolhas/{escolhaId} {
+        allow get: if isValidId(schoolId) && isValidId(escolhaId) && belongsToSchool(schoolId);
+        allow list: if isValidId(schoolId) && belongsToSchool(schoolId);
+        allow create: if isValidId(schoolId)
+          && isValidId(escolhaId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && isAttendanceOperatorOf(schoolId);
+        allow update: if isValidId(schoolId)
+          && isValidId(escolhaId)
+          && isValidSchoolScopedBase(incoming(), schoolId)
+          && incoming().schoolId == existing().schoolId
+          && isGestaoOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(escolhaId) && isGestaoOf(schoolId);
+      }
+
+      match /educacao_especial_planos/{planoId} {
+        allow get: if isValidId(schoolId) && isValidId(planoId) && canManageEducacaoEspecialOf(schoolId);
+        allow list: if isValidId(schoolId) && canManageEducacaoEspecialOf(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(planoId)
+          && isValidPaeePlanoPayload(incoming(), schoolId)
+          && canManageEducacaoEspecialOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(planoId) && canManageEducacaoEspecialOf(schoolId);
+      }
+
+      match /educacao_especial_atendimentos/{atendimentoId} {
+        allow get: if isValidId(schoolId) && isValidId(atendimentoId) && canManageEducacaoEspecialOf(schoolId);
+        allow list: if isValidId(schoolId) && canManageEducacaoEspecialOf(schoolId);
+        allow create, update: if isValidId(schoolId)
+          && isValidId(atendimentoId)
+          && isValidAeeAtendimentoPayload(incoming(), schoolId)
+          && canManageEducacaoEspecialOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(atendimentoId) && canManageEducacaoEspecialOf(schoolId);
+      }
+
+      match /educacao_especial_guia_dua/{guiaId} {
+        allow get: if isValidId(schoolId)
+          && isValidId(guiaId)
+          && (canManageEducacaoEspecialOf(schoolId) || isProfessorOf(schoolId));
+        allow list: if isValidId(schoolId)
+          && (canManageEducacaoEspecialOf(schoolId) || isProfessorOf(schoolId));
+        allow create, update: if isValidId(schoolId)
+          && isValidId(guiaId)
+          && isValidGuiaDuaPayload(incoming(), schoolId)
+          && canManageEducacaoEspecialOf(schoolId);
+        allow delete: if isValidId(schoolId) && isValidId(guiaId) && canManageEducacaoEspecialOf(schoolId);
+      }
+    }
+
+    // =========================================================================
+    // 7. CADASTROS ESTRUTURAIS E ROTINA DIÁRIA TOP-LEVEL (ISOLADOS POR schoolId)
+    // =========================================================================
+
+    match /classes/{classId} {
+      allow get: if isValidId(classId) && (
+        isMasterAdmin()
+        || (resource != null && ('schoolId' in existing()) && belongsToSchool(existing().schoolId))
+      );
+      allow list: if isMasterAdmin()
+        || (isActiveStaff() && userSchoolId() != '' && resource.data.schoolId == userSchoolId());
+
+      allow create: if isValidId(classId)
+        && isValidClassPayload(incoming())
+        && isSchoolAdminOf(incoming().schoolId);
+
+      allow update: if isValidId(classId)
+        && isValidClassPayload(incoming())
+        && ('schoolId' in existing())
+        && incoming().schoolId == existing().schoolId
+        && isSchoolAdminOf(existing().schoolId);
+
+      allow delete: if isValidId(classId)
+        && resource != null
+        && ('schoolId' in existing())
+        && isSchoolAdminOf(existing().schoolId);
+    }
+
+    match /students/{studentId} {
+      allow get: if isValidId(studentId) && (
+        isMasterAdmin()
+        || (resource != null && ('schoolId' in existing()) && belongsToSchool(existing().schoolId))
+      );
+      allow list: if isMasterAdmin()
+        || (isActiveStaff() && userSchoolId() != '' && resource.data.schoolId == userSchoolId());
+
+      allow create: if isValidId(studentId)
+        && isValidStudentPayload(incoming())
+        && isSchoolAdminOf(incoming().schoolId);
+
+      allow update: if isValidId(studentId)
+        && isValidStudentPayload(incoming())
+        && ('schoolId' in existing())
+        && incoming().schoolId == existing().schoolId
+        && (
+          isSchoolAdminOf(existing().schoolId)
+          || (
+            isGestaoOf(existing().schoolId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'tutor', 'status', 'riskLevel', 'observations', 'vulnerability',
+              'duaEnabled', 'duaTags', 'duaNeeds', 'guardianName', 'guardianPhone',
+              'anoLetivo', 'schoolId', 'id', 'name'
+            ])
+          )
+          || (
+            isAeeSpecialistOf(existing().schoolId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'duaEnabled', 'duaTags', 'duaNeeds', 'anoLetivo', 'schoolId', 'id', 'name'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(studentId)
+        && resource != null
+        && ('schoolId' in existing())
+        && isSchoolAdminOf(existing().schoolId);
+    }
+
+    match /attendance_records/{recordId} {
+      allow get: if isValidId(recordId) && (
+        isMasterAdmin()
+        || (resource != null && ('schoolId' in existing()) && belongsToSchool(existing().schoolId))
+      );
+      allow list: if isMasterAdmin()
+        || (isActiveStaff() && userSchoolId() != '' && resource.data.schoolId == userSchoolId());
+
+      allow create: if isValidId(recordId)
+        && isValidAttendancePayload(incoming())
+        && isAttendanceOperatorOf(incoming().schoolId);
+
+      allow update: if isValidId(recordId)
+        && isValidAttendancePayload(incoming())
+        && ('schoolId' in existing())
+        && incoming().schoolId == existing().schoolId
+        && isAttendanceOperatorOf(existing().schoolId);
+
+      allow delete: if isValidId(recordId)
+        && resource != null
+        && ('schoolId' in existing())
+        && isGateOrAlertOperatorOf(existing().schoolId);
+    }
+
+    match /gate_records/{recordId} {
+      allow get: if isValidId(recordId) && (
+        isMasterAdmin()
+        || (resource != null && ('schoolId' in existing()) && belongsToSchool(existing().schoolId))
+      );
+      allow list: if isMasterAdmin()
+        || (isActiveStaff() && userSchoolId() != '' && resource.data.schoolId == userSchoolId());
+
+      allow create: if isValidId(recordId)
+        && isValidGatePayload(incoming())
+        && isGateOrAlertOperatorOf(incoming().schoolId);
+
+      allow update: if isValidId(recordId)
+        && isValidGatePayload(incoming())
+        && ('schoolId' in existing())
+        && incoming().schoolId == existing().schoolId
+        && isGateOrAlertOperatorOf(existing().schoolId);
+
+      allow delete: if isValidId(recordId)
+        && resource != null
+        && ('schoolId' in existing())
+        && isGateOrAlertOperatorOf(existing().schoolId);
+    }
+
+    match /alerts/{alertId} {
+      allow get: if isValidId(alertId) && (
+        isMasterAdmin()
+        || (resource != null && ('schoolId' in existing()) && belongsToSchool(existing().schoolId))
+      );
+      allow list: if isMasterAdmin()
+        || (isActiveStaff() && userSchoolId() != '' && resource.data.schoolId == userSchoolId());
+
+      allow create: if isValidId(alertId)
+        && isValidAlertPayload(incoming())
+        && isGateOrAlertOperatorOf(incoming().schoolId);
+
+      allow update: if isValidId(alertId)
+        && isValidAlertPayload(incoming())
+        && ('schoolId' in existing())
+        && incoming().schoolId == existing().schoolId
+        && isGateOrAlertOperatorOf(existing().schoolId);
+
+      allow delete: if isValidId(alertId)
+        && resource != null
+        && ('schoolId' in existing())
+        && isGestaoOf(existing().schoolId);
+    }
+
+    match /interventions/{interventionId} {
+      allow get: if isValidId(interventionId) && (
+        isMasterAdmin()
+        || (resource != null && ('schoolId' in existing()) && belongsToSchool(existing().schoolId))
+      );
+      allow list: if isMasterAdmin()
+        || (isActiveStaff() && userSchoolId() != '' && resource.data.schoolId == userSchoolId());
+
+      allow create: if isValidId(interventionId)
+        && isValidInterventionPayload(incoming())
+        && isAttendanceOperatorOf(incoming().schoolId);
+
+      allow update: if isValidId(interventionId)
+        && isValidInterventionPayload(incoming())
+        && ('schoolId' in existing())
+        && incoming().schoolId == existing().schoolId
+        && isAttendanceOperatorOf(existing().schoolId);
+
+      allow delete: if isValidId(interventionId)
+        && resource != null
+        && ('schoolId' in existing())
+        && isGestaoOf(existing().schoolId);
+    }
+
+    match /system_data/{docId} {
+      allow get: if isValidId(docId) && (
+        isMasterAdmin()
+        || (
+          isActiveStaff()
+          && (
+            (resource != null && ('schoolId' in existing()) && existing().schoolId == userSchoolId())
+            || (resource != null && !('schoolId' in existing()) && systemDataDocMatchesSchool(docId, userSchoolId()))
+            || (resource == null && systemDataDocMatchesSchool(docId, userSchoolId()))
+          )
+        )
+      );
+
+      allow list: if isMasterAdmin()
+        || (isActiveStaff() && userSchoolId() != '' && resource.data.schoolId == userSchoolId());
+
+      allow create: if isValidId(docId)
+        && (
+          isMasterAdmin()
+          || (
+            ('schoolId' in incoming())
+            && isValidId(incoming().schoolId)
+            && systemDataDocMatchesSchool(docId, incoming().schoolId)
+            && !isLegacySystemDataDoc(docId)
+            && isSchoolAdminOf(incoming().schoolId)
+          )
+        );
+
+      allow update: if isValidId(docId)
+        && (
+          isMasterAdmin()
+          || (
+            ('schoolId' in incoming())
+            && isValidId(incoming().schoolId)
+            && systemDataDocMatchesSchool(docId, incoming().schoolId)
+            && (!('schoolId' in existing()) || incoming().schoolId == existing().schoolId)
+            && !isLegacySystemDataDoc(docId)
+            && (
+              isSchoolAdminOf(incoming().schoolId)
+              || (
+                isTimetableWorkspaceDoc(docId)
+                && isPedagogicalOrAdminOf(incoming().schoolId)
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'substitutions', 'substitutionPlans', 'teachers',
+                  'updatedAt', 'updatedBy', 'activeYear', 'anoLetivo', 'schoolId'
+                ])
+              )
+            )
+          )
+        );
+
+      allow delete: if isMasterAdmin() && isValidId(docId);
+    }
+
+    // =========================================================================
+    // 8. TRILHA DE AUDITORIA IMUTÁVEL LGPD (/audit_logs/{logId})
+    // =========================================================================
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && (
+        isMasterAdmin()
+        || (resource != null && ('schoolId' in existing()) && isGestaoOf(existing().schoolId))
+      );
+
+      allow list: if isMasterAdmin()
+        || (
+          isActiveStaff()
+          && userRole() in ['admin', 'admin_escola', 'gestao_paac', 'gestao']
+          && userSchoolId() != ''
+          && resource.data.schoolId == userSchoolId()
+        );
+
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidAuditLogPayload(incoming())
+        && (
+          isMasterAdmin()
+          || (isActiveStaff() && incoming().schoolId == userSchoolId())
+        );
+
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}
