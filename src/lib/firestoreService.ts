@@ -784,6 +784,110 @@ export const firestoreService = {
       const uidRef = doc(db, 'users', uid);
       const uidSnap = await getDoc(uidRef);
 
+      const SCHOOL_ASSIGNABLE_ROLES = new Set([
+        'admin_escola',
+        'admin',
+        'gestao_paac',
+        'gestao',
+        'aoe',
+        'professor',
+      ]);
+
+      const tryAutoLinkPreRegisteredUser = async (): Promise<{
+        user: UserAccount;
+        firestoreDocId: string;
+      } | null> => {
+        try {
+          const emailQuery = query(
+            collection(db, 'users'),
+            where('email', '==', normalizedEmail)
+          );
+          const snap = await getDocs(emailQuery);
+          if (snap.empty) return null;
+
+          const candidates = snap.docs
+            .map(docSnap => ({
+              firestoreDocId: docSnap.id,
+              data: docSnap.data() as UserAccount,
+            }))
+            .filter(({ firestoreDocId, data }) => {
+              if (!firestoreDocId || firestoreDocId === uid) return false;
+              if (data.isUniversal === true || data.role === 'super_admin') return false;
+              if (!data.role || !SCHOOL_ASSIGNABLE_ROLES.has(data.role)) return false;
+              const activeOk =
+                (data.active === true || data.ativo === true) &&
+                data.active !== false &&
+                data.ativo !== false;
+              if (!activeOk) return false;
+              return Boolean(data.schoolId && String(data.schoolId).trim().length > 0);
+            })
+            .sort((a, b) => {
+              const yearA = Number(a.data.anoLetivo) || 2026;
+              const yearB = Number(b.data.anoLetivo) || 2026;
+              if (yearA !== yearB) return yearB - yearA;
+              return String(b.data.updatedAt || b.data.createdAt || '').localeCompare(
+                String(a.data.updatedAt || a.data.createdAt || '')
+              );
+            });
+
+          const chosen = candidates[0];
+          if (!chosen) return null;
+
+          const preDocId = chosen.firestoreDocId;
+          const preData = chosen.data;
+          const resolvedSchoolId = String(preData.schoolId || DEFAULT_SCHOOL_ID).trim();
+          const resolvedRole = preData.role;
+          const resolvedRoleLabel = preData.roleLabel || roleLabelFor(resolvedRole);
+          const resolvedAnoLetivo =
+            preData.anoLetivo !== undefined && preData.anoLetivo !== null && String(preData.anoLetivo).trim() !== ''
+              ? Number(preData.anoLetivo) || 2027
+              : 2027;
+          const resolvedDisciplines = Array.isArray(preData.disciplines)
+            ? preData.disciplines.map(String)
+            : [];
+
+          const linkedPayload: Record<string, any> = {
+            id: uid,
+            uid,
+            linkedFromId: preDocId,
+            name: (preData.name || displayName?.trim() || normalizedEmail.split('@')[0]).slice(0, 180),
+            username: preData.username || normalizedEmail,
+            email: normalizedEmail,
+            role: resolvedRole,
+            roleLabel: resolvedRoleLabel,
+            schoolId: resolvedSchoolId,
+            active: true,
+            ativo: true,
+            statusAprovacao: 'aprovado',
+            isUniversal: false,
+            isAeeSpecialist: preData.isAeeSpecialist === true,
+            anoLetivo: resolvedAnoLetivo,
+            disciplines: resolvedDisciplines,
+            createdAt: preData.createdAt || nowIso,
+            updatedAt: nowIso,
+            lastLogin: nowIso,
+          };
+          if (safePhotoURL) linkedPayload.photoURL = safePhotoURL;
+          if (preData.area) linkedPayload.area = String(preData.area);
+          if (preData.weeklyLimit !== undefined && preData.weeklyLimit !== null) {
+            linkedPayload.weeklyLimit = Number(preData.weeklyLimit) || 32;
+          }
+          if (preData.notes) linkedPayload.notes = String(preData.notes);
+
+          // Executa EXCLUSIVAMENTE setDoc em /users/{uid} (nunca updateDoc no documento provisório preDocId)
+          await setDoc(uidRef, linkedPayload);
+          invalidateCollectionCache('users');
+
+          return {
+            user: linkedPayload as UserAccount,
+            firestoreDocId: uid,
+          };
+        } catch (linkErr) {
+          console.warn('[Auth] Auto-vínculo de pré-cadastro indisponível, seguindo fluxo padrão:', linkErr);
+          return null;
+        }
+      };
+
       if (uidSnap.exists()) {
         const firestoreDocId = uidSnap.id;
         const data = uidSnap.data() as UserAccount;
@@ -793,8 +897,21 @@ export const firestoreService = {
           data.ativo === false ||
           (data.active !== true && data.ativo !== true);
 
-        // Caso B — Documento existe e está pendente ou inativo (não grava audit_logs nem lê /schools)
+        // Caso B — Documento existe e está pendente ou inativo:
+        // Só tenta auto-vínculo se ainda estiver em 'pendente' (nunca reativa conta já aprovada e desativada pelo Admin)
         if (isPendingOrInactive) {
+          if (data.role === 'pendente') {
+            const autoLinked = await tryAutoLinkPreRegisteredUser();
+            if (autoLinked) {
+              return {
+                status: 'authorized',
+                authorized: true,
+                user: autoLinked.user,
+                firestoreDocId: autoLinked.firestoreDocId,
+              };
+            }
+          }
+
           return {
             status: 'pending',
             authorized: false,
@@ -890,7 +1007,18 @@ export const firestoreService = {
         };
       }
 
-      // Caso C — Documento /users/{uid} ainda não existe: exibe formulário de solicitação de acesso
+      // Verifica se já existe um pré-cadastro ativo criado pelo Admin/Master para este e-mail Google
+      const autoLinked = await tryAutoLinkPreRegisteredUser();
+      if (autoLinked) {
+        return {
+          status: 'authorized',
+          authorized: true,
+          user: autoLinked.user,
+          firestoreDocId: autoLinked.firestoreDocId,
+        };
+      }
+
+      // Caso C — Documento /users/{uid} ainda não existe e não há pré-cadastro ativo: exibe formulário de solicitação de acesso
       return {
         status: 'needs_request',
         authorized: false,
@@ -938,7 +1066,7 @@ export const firestoreService = {
   },
 
   /**
-   * Envia uma solicitação de acesso em /users/{uid} com role: 'pendente' e active: false.
+   * Envia uma solicitação de acesso em /users/{uid} com role: 'pendente' e active: false (ano letivo 2027).
    * Executa EXCLUSIVAMENTE setDoc em /users/{uid}, sem gravação em audit_logs nem leitura de /schools.
    */
   async submitAccessRequest(params: {
@@ -946,11 +1074,13 @@ export const firestoreService = {
     name: string;
     email: string;
     schoolId: string;
+    anoLetivo?: number;
   }): Promise<UserAccount> {
     const uid = params.uid;
     const normalizedEmail = (params.email || '').trim().toLowerCase();
     const cleanName = params.name.trim();
     const selectedSchoolId = (params.schoolId || '').trim() || DEFAULT_SCHOOL_ID;
+    const resolvedAnoLetivo = params.anoLetivo ?? 2027;
     const nowIso = new Date().toISOString();
 
     const payload = {
@@ -960,6 +1090,7 @@ export const firestoreService = {
       email: normalizedEmail,
       role: 'pendente' as const,
       schoolId: selectedSchoolId,
+      anoLetivo: resolvedAnoLetivo,
       active: false,
       ativo: false,
       isUniversal: false,
@@ -988,15 +1119,17 @@ export const firestoreService = {
   },
 
   /**
-   * Aprova uma solicitação pendente via updateDoc em /users/{uid}, ativando o acesso com perfil e escola definidos.
+   * Aprova uma solicitação pendente via updateDoc em /users/{uid}, ativando o acesso com perfil, escola e ano letivo (padrão 2027).
    */
   async approvePendingUserAccess(params: {
     uid: string;
     role: 'admin_escola' | 'gestao_paac' | 'professor' | 'aoe';
     schoolId: string;
     roleLabel: string;
+    anoLetivo?: number;
   }): Promise<string> {
     const updatedAt = new Date().toISOString();
+    const resolvedAnoLetivo = params.anoLetivo ?? 2027;
     if (isDemoModeActive()) {
       const store = getDemoStore();
       const idx = store.users.findIndex(u => u.id === params.uid || u.uid === params.uid);
@@ -1006,6 +1139,7 @@ export const firestoreService = {
           role: params.role,
           roleLabel: params.roleLabel,
           schoolId: DEMO_SCHOOL_ID,
+          anoLetivo: resolvedAnoLetivo,
           active: true,
           ativo: true,
           statusAprovacao: 'aprovado',
@@ -1023,6 +1157,7 @@ export const firestoreService = {
         role: params.role,
         roleLabel: params.roleLabel,
         schoolId: cleanSchoolId,
+        anoLetivo: resolvedAnoLetivo,
         active: true,
         ativo: true,
         statusAprovacao: 'aprovado',

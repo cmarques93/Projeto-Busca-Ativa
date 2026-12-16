@@ -502,6 +502,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         isUniversal: false,
         isAeeSpecialist: false,
         statusAprovacao: 'pendente',
+        anoLetivo: 2027,
         createdAt: new Date().toISOString(),
         lastLogin: new Date().toISOString(),
       };
@@ -804,7 +805,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 Entre com sua conta Google
               </h2>
               <p className="text-xs text-slate-500 leading-relaxed">
-                Usuários já aprovados entram diretamente na unidade escolar. Novos servidores podem solicitar acesso logo após autenticar com o Google.
+                Usuários pré-cadastrados pela escola ou já aprovados entram diretamente no painel. Novos servidores também podem solicitar acesso após autenticar com o Google.
               </p>
             </div>
 

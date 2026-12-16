@@ -678,6 +678,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   });
   const [buscaUsuarios, setBuscaUsuarios] = useState('');
   const [filtroRoleUsuario, setFiltroRoleUsuario] = useState('todos');
+  const [filtroAnoUsuario, setFiltroAnoUsuario] = useState<'todos' | '2027' | '2026'>('todos');
 
   // Modal de Cadastro / Edição de Usuário (Login Exclusivo por E-mail Google)
   const [isUserFormModalOpen, setIsUserFormModalOpen] = useState(false);
@@ -688,6 +689,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   const [formUserSchoolId, setFormUserSchoolId] = useState<string>(
     activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID
   );
+  const [formUserAnoLetivo, setFormUserAnoLetivo] = useState<number>(2027);
   const [formUserActive, setFormUserActive] = useState<boolean>(true);
   const [formUserIsAeeSpecialist, setFormUserIsAeeSpecialist] = useState<boolean>(false);
   const [formUserArea, setFormUserArea] = useState<string>('LGG');
@@ -716,6 +718,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       {
         role: 'admin_escola' | 'gestao_paac' | 'professor' | 'aoe';
         schoolId: string;
+        anoLetivo: number;
       }
     >
   >({});
@@ -1007,10 +1010,19 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     }
   };
 
+  const linkedPreRegIds = useMemo(() => {
+    const ids = new Set<string>();
+    usuarios.forEach(u => {
+      if (u.linkedFromId) ids.add(u.linkedFromId);
+    });
+    return ids;
+  }, [usuarios]);
+
   const solicitacoesPendentes = useMemo(() => {
     const targetSchool = activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID;
     return usuarios
       .filter(u => {
+        if (!u.uid && linkedPreRegIds.has(u.id)) return false;
         const isSuper = u.isUniversal || u.role === 'super_admin' || u.id === 'usr-master';
         if (isSuper) return false;
         const isPendingOrInactive =
@@ -1025,13 +1037,14 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         if (aIsPend !== bIsPend) return aIsPend - bIsPend;
         return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
       });
-  }, [usuarios, activeSchoolId, currentUser.schoolId, isUniversalMaster]);
+  }, [usuarios, linkedPreRegIds, activeSchoolId, currentUser.schoolId, isUniversalMaster]);
 
   const getPendingDraft = (
     u: UserAccount
   ): {
     role: 'admin_escola' | 'gestao_paac' | 'professor' | 'aoe';
     schoolId: string;
+    anoLetivo: number;
   } => {
     const existingDraft = pendingDrafts[u.id];
     if (existingDraft) return existingDraft;
@@ -1046,7 +1059,8 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     const defaultSchool = isUniversalMaster
       ? u.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID
       : currentUser.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID;
-    return { role: defaultRole, schoolId: defaultSchool };
+    const defaultYear = Number(u.anoLetivo) === 2026 ? 2026 : 2027;
+    return { role: defaultRole, schoolId: defaultSchool, anoLetivo: defaultYear };
   };
 
   const updatePendingDraft = (
@@ -1054,6 +1068,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     patch: Partial<{
       role: 'admin_escola' | 'gestao_paac' | 'professor' | 'aoe';
       schoolId: string;
+      anoLetivo: number;
     }>
   ) => {
     setPendingDrafts(prev => {
@@ -1074,6 +1089,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       : currentUser.schoolId || target.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID;
     const roleLabel = getRoleLabel(draft.role);
     const targetDocId = target.id || target.uid || '';
+    const resolvedAnoLetivo = draft.anoLetivo || 2027;
 
     setProcessingPendingUid(target.id);
     try {
@@ -1082,6 +1098,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         role: draft.role,
         schoolId: resolvedSchoolId,
         roleLabel,
+        anoLetivo: resolvedAnoLetivo,
       });
 
       const nextList = usuarios.map(u =>
@@ -1091,6 +1108,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
               role: draft.role,
               roleLabel,
               schoolId: resolvedSchoolId,
+              anoLetivo: resolvedAnoLetivo,
               active: true,
               ativo: true,
               statusAprovacao: 'aprovado',
@@ -1107,7 +1125,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       });
       onRefresh();
       showToast(
-        `Acesso aprovado para ${target.name} como ${roleLabel}! Chave de acesso ativada.`,
+        `Acesso aprovado para ${target.name} como ${roleLabel} (Ano Letivo ${resolvedAnoLetivo})! Chave de acesso ativada.`,
         'sucesso'
       );
     } catch (err: any) {
@@ -1148,6 +1166,9 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   const usuariosFiltrados = useMemo(() => {
     const targetSchool = activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID;
     return usuarios.filter(u => {
+      if (!u.uid && linkedPreRegIds.has(u.id)) {
+        return false;
+      }
       const isSuper = u.isUniversal || u.role === 'super_admin' || u.id === 'usr-master';
       if (isSuper && !isUniversalMaster) {
         return false;
@@ -1155,7 +1176,9 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       const userSchool = u.schoolId || DEFAULT_SCHOOL_ID;
       const matchSchool = isSuper ? true : userSchool === targetSchool;
       const matchYear =
-        isSuper || u.role === 'pendente' ? true : matchesAcademicYear(u.anoLetivo, activeAcademicYear);
+        isSuper || filtroAnoUsuario === 'todos'
+          ? true
+          : matchesAcademicYear(u.anoLetivo, Number(filtroAnoUsuario));
       const query = buscaUsuarios.trim().toLowerCase();
       const matchQuery =
         !query ||
@@ -1169,7 +1192,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         (filtroRoleUsuario === 'admin_escola' && u.role === 'admin');
       return matchSchool && matchYear && matchQuery && matchRole;
     });
-  }, [usuarios, buscaUsuarios, filtroRoleUsuario, activeSchoolId, currentUser.schoolId, isUniversalMaster, activeAcademicYear]);
+  }, [usuarios, linkedPreRegIds, buscaUsuarios, filtroRoleUsuario, filtroAnoUsuario, activeSchoolId, currentUser.schoolId, isUniversalMaster]);
 
   const openCreateUserModal = () => {
     setEditingUserAccount(null);
@@ -1177,6 +1200,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     setFormUserEmail('');
     setFormUserRole('professor');
     setFormUserSchoolId(activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID);
+    setFormUserAnoLetivo(2027);
     setFormUserActive(true);
     setFormUserIsAeeSpecialist(false);
     setFormUserArea('LGG');
@@ -1207,6 +1231,13 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         ? (userAcc.defaultSchoolId || '')
         : (userAcc.schoolId || activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID);
     setFormUserSchoolId(resolvedSchoolId);
+    setFormUserAnoLetivo(
+      userAcc.role === 'pendente' && !userAcc.anoLetivo
+        ? 2027
+        : Number(userAcc.anoLetivo) === 2027
+        ? 2027
+        : 2026
+    );
     setFormUserActive(isAccountActive(userAcc));
     setFormUserIsAeeSpecialist(userAcc.isAeeSpecialist === true);
 
@@ -1288,21 +1319,22 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     const targetAccountYear =
       formUserRole === 'super_admin'
         ? undefined
-        : editingUserAccount?.anoLetivo ?? activeAcademicYear;
+        : formUserAnoLetivo || 2027;
 
     const duplicate = usuarios.find(u => {
       if (u.id === editingUserAccount?.id) return false;
+      if (!u.uid && linkedPreRegIds.has(u.id)) return false;
       if (!u.email || normalizeEmailInput(u.email) !== cleanEmail) return false;
       if (formUserRole === 'super_admin' || u.role === 'super_admin' || u.isUniversal) {
         return true;
       }
       const sameSchool = (u.schoolId || DEFAULT_SCHOOL_ID) === targetSchoolId;
-      const sameYear = matchesAcademicYear(u.anoLetivo, targetAccountYear ?? activeAcademicYear);
+      const sameYear = matchesAcademicYear(u.anoLetivo, targetAccountYear ?? 2027);
       return sameSchool && sameYear;
     });
     if (duplicate) {
       showToast(
-        `Já existe um cadastro em ${targetAccountYear ?? activeAcademicYear} com o e-mail ${cleanEmail} (${duplicate.name}).`,
+        `Já existe um cadastro em ${targetAccountYear ?? 2027} com o e-mail ${cleanEmail} (${duplicate.name}).`,
         'erro'
       );
       return;
@@ -1407,11 +1439,11 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       setEditingUserAccount(null);
       showToast(
         (editingUserAccount
-          ? `Cadastro de ${accountPayload.name} atualizado com sucesso!`
-          : `Usuário ${accountPayload.name} (${cleanEmail}) cadastrado com acesso Google!`) +
+          ? `Cadastro de ${accountPayload.name} atualizado com sucesso${targetAccountYear ? ` (Ano Letivo ${targetAccountYear})` : ''}!`
+          : `Acesso pré-criado para ${accountPayload.name} (${cleanEmail}) no Ano Letivo ${targetAccountYear || 2027}! No 1º login com Google, o acesso será liberado automaticamente.`) +
           autoLinkSummary,
         'sucesso',
-        autoLinkSummary ? 7000 : 4000
+        autoLinkSummary ? 7000 : 5000
       );
     } catch (err: any) {
       showToast('Erro ao salvar usuário: ' + (err?.message || 'tente novamente.'), 'erro');
@@ -1499,6 +1531,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       let nextRoleLabel = editingUserAccount.roleLabel;
       let nextSchoolId = editingUserAccount.schoolId;
       let nextStatusAprovacao = editingUserAccount.statusAprovacao;
+      let nextAnoLetivo = editingUserAccount.anoLetivo;
 
       if (
         editingUserAccount.role === 'pendente' &&
@@ -1512,16 +1545,19 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
           ? formUserSchoolId || editingUserAccount.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID
           : currentUser.schoolId || editingUserAccount.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID;
         const resolvedRoleLabel = getRoleLabel(formUserRole);
+        const resolvedYear = formUserAnoLetivo || 2027;
         updatedAt = await firestoreService.approvePendingUserAccess({
           uid: editingUserAccount.id,
           role: formUserRole,
           schoolId: resolvedSchoolId,
           roleLabel: resolvedRoleLabel,
+          anoLetivo: resolvedYear,
         });
         nextRole = formUserRole;
         nextRoleLabel = resolvedRoleLabel;
         nextSchoolId = resolvedSchoolId;
         nextStatusAprovacao = 'aprovado';
+        nextAnoLetivo = resolvedYear;
       } else {
         updatedAt = await firestoreService.setUserActiveStatus(editingUserAccount.id, nextActive);
       }
@@ -1531,6 +1567,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
         role: nextRole,
         roleLabel: nextRoleLabel,
         schoolId: nextSchoolId,
+        anoLetivo: nextAnoLetivo,
         active: nextActive,
         ativo: nextActive,
         statusAprovacao: nextStatusAprovacao,
@@ -3655,6 +3692,23 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                           </select>
                         </div>
 
+                        <div className="flex flex-col gap-1">
+                          <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                            Ano Letivo
+                          </label>
+                          <select
+                            value={draft.anoLetivo}
+                            disabled={isBusyRow}
+                            onChange={e =>
+                              updatePendingDraft(req, { anoLetivo: Number(e.target.value) || 2027 })
+                            }
+                            className="px-2.5 py-2 text-xs font-bold border border-slate-300 rounded-xl bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                          >
+                            <option value={2027}>2027</option>
+                            <option value={2026}>2026</option>
+                          </select>
+                        </div>
+
                         <div className="flex items-center gap-2 sm:pt-4">
                           <button
                             type="button"
@@ -3690,16 +3744,16 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-black text-slate-900 flex items-center gap-2 flex-wrap">
-                <span>Gestão de Contas & Acesso Google</span>
+                <span>Gestão de Contas &amp; Acesso Google</span>
                 <span className="bg-slate-100 text-slate-800 text-xs px-2.5 py-0.5 rounded-full font-bold border border-slate-200">
-                  Ano {activeAcademicYear}
+                  {filtroAnoUsuario === 'todos' ? 'Todos os Anos (2026 / 2027)' : `Ano ${filtroAnoUsuario}`}
                 </span>
                 <span className="bg-purple-100 text-purple-900 text-xs px-2.5 py-0.5 rounded-full font-mono font-bold">
                   {usuariosFiltrados.length} cadastrado(s)
                 </span>
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Aprove solicitações recebidas pelo Login com Google acima ou cadastre manualmente um servidor antecipadamente.
+                Use <strong>Novo Usuário</strong> para pré-cadastrar professores e servidores (já vinculados ao Ano Letivo 2027) com acesso direto no 1º Login Google, sem precisar solicitar aprovação.
               </p>
             </div>
 
@@ -3748,6 +3802,18 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                 placeholder="Buscar nome, e-mail ou perfil..."
                 className="w-full pl-9 pr-3 py-2 text-xs border border-slate-300 rounded-xl focus:ring-2 focus:ring-purple-500 focus:outline-hidden bg-slate-50"
               />
+            </div>
+
+            <div className="w-full sm:w-44">
+              <select
+                value={filtroAnoUsuario}
+                onChange={e => setFiltroAnoUsuario(e.target.value as 'todos' | '2027' | '2026')}
+                className="w-full p-2 text-xs border border-slate-300 rounded-xl font-bold bg-white text-slate-800"
+              >
+                <option value="todos">Todos os Anos</option>
+                <option value="2027">Ano Letivo 2027</option>
+                <option value="2026">Ano Letivo 2026</option>
+              </select>
             </div>
 
             <div className="w-full sm:w-64">
@@ -3844,7 +3910,18 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                           )}
                         </td>
                         <td className="p-3 text-slate-700 text-[11px] font-medium">
-                          {schoolLabel}
+                          <div>{schoolLabel}</div>
+                          {!isSuper && (
+                            <span
+                              className={`mt-1 inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                                Number(u.anoLetivo) === 2027
+                                  ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                  : 'bg-slate-100 text-slate-600 border-slate-200'
+                              }`}
+                            >
+                              Ano Letivo {Number(u.anoLetivo) === 2027 ? '2027' : '2026'}
+                            </span>
+                          )}
                         </td>
                         <td className="p-3 text-center">
                           <div className="flex flex-col items-center gap-1.5">
@@ -4317,19 +4394,38 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
 
                 <div
                   className={
-                    formUserRole === 'professor'
+                    formUserRole !== 'super_admin'
                       ? 'grid grid-cols-1 sm:grid-cols-2 gap-4'
                       : 'grid grid-cols-1 gap-4'
                   }
                 >
-                  <div className="flex items-center justify-between gap-3 p-2.5 rounded-xl border border-slate-200 bg-slate-50">
+                  {formUserRole !== 'super_admin' && (
+                    <div>
+                      <label className="block font-bold text-slate-700 uppercase mb-1">
+                        Ano Letivo *
+                      </label>
+                      <select
+                        value={formUserAnoLetivo}
+                        onChange={e => setFormUserAnoLetivo(Number(e.target.value) || 2027)}
+                        className="w-full p-2.5 border border-slate-300 rounded-xl font-bold bg-white text-slate-800 focus:ring-2 focus:ring-purple-500 focus:outline-hidden"
+                      >
+                        <option value={2027}>Ano Letivo 2027 (Padrão)</option>
+                        <option value={2026}>Ano Letivo 2026</option>
+                      </select>
+                      <p className="text-[10px] text-slate-500 mt-1">
+                        Novos cadastros já ficam vinculados ao Ano Letivo 2027.
+                      </p>
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-3 p-2.5 rounded-xl border border-slate-200 bg-slate-50 self-start">
                     <div className="min-w-0">
                       <span className="block font-bold text-slate-800">
                         Status de Acesso ({formUserActive ? 'Ativo' : 'Inativo'})
                       </span>
                       <span className="block text-[10px] text-slate-500">
                         {formUserActive
-                          ? 'Conta autorizada a entrar com Google'
+                          ? 'Entra direto no 1º Login Google (sem solicitar aprovação)'
                           : 'Acesso bloqueado até ativação'}
                       </span>
                     </div>
@@ -4351,21 +4447,21 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                       />
                     </button>
                   </div>
-
-                  {formUserRole === 'professor' && (
-                    <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-violet-200 bg-violet-50/70 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={formUserIsAeeSpecialist}
-                        onChange={e => setFormUserIsAeeSpecialist(e.target.checked)}
-                        className="rounded text-violet-600 focus:ring-violet-500 shrink-0"
-                      />
-                      <span className="font-bold text-violet-950">
-                        Professor Especialista / AEE ou PAEE (acesso completo ao módulo Educação Especial)
-                      </span>
-                    </label>
-                  )}
                 </div>
+
+                {formUserRole === 'professor' && (
+                  <label className="flex items-center gap-2.5 p-2.5 rounded-xl border border-violet-200 bg-violet-50/70 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={formUserIsAeeSpecialist}
+                      onChange={e => setFormUserIsAeeSpecialist(e.target.checked)}
+                      className="rounded text-violet-600 focus:ring-violet-500 shrink-0"
+                    />
+                    <span className="font-bold text-violet-950">
+                      Professor Especialista / AEE ou PAEE (acesso completo ao módulo Educação Especial)
+                    </span>
+                  </label>
+                )}
 
                 {(formUserRole === 'professor' || formUserRole === 'gestao_paac') && (
                   <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-3">
