@@ -2,16 +2,9 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // =========================================================================
-    // NEGAÇÃO PADRÃO ABSOLUTA (DEFAULT DENY CATCH-ALL)
-    // =========================================================================
     match /{document=**} {
       allow read, write: if false;
     }
-
-    // =========================================================================
-    // 1. HELPERS BASE DE AUTENTICAÇÃO, IDENTIDADE E VALIDAÇÃO ESTÁTICA
-    // =========================================================================
 
     function incoming() {
       return request.resource.data;
@@ -114,10 +107,6 @@ service cloud.firestore {
       return role is string
         && role in ['admin_escola', 'admin', 'gestao_paac', 'gestao', 'aoe', 'professor'];
     }
-
-    // =========================================================================
-    // 2. HELPERS DE PERFIL ATIVO (RBAC) E ISOLAMENTO MULTI-TENANT (schoolId)
-    // =========================================================================
 
     function userDocPath() {
       return /databases/$(database)/documents/users/$(request.auth.uid);
@@ -260,10 +249,6 @@ service cloud.firestore {
         || docId.matches('^(ocorrencias|tablets)_.*');
     }
 
-    // =========================================================================
-    // 3. VALIDADORES DE SCHEMA
-    // =========================================================================
-
     function isValidSchoolPayload(data, schoolId) {
       return data.keys().size() >= 2 && data.keys().size() <= 50
         && isOptionalString(data, 'id', 160)
@@ -316,7 +301,6 @@ service cloud.firestore {
         && (!('disciplines' in data) || data.disciplines == null || data.disciplines is list || data.disciplines is map);
     }
 
-    // Auto-solicitação de acesso (grava /users/{uid} estritamente como 'pendente' e active: false)
     function canSelfRequestAccess(userId, data) {
       return isSignedIn()
         && userId == request.auth.uid
@@ -542,10 +526,6 @@ service cloud.firestore {
         && data.timestamp == request.time;
     }
 
-    // =========================================================================
-    // 4. ADMINISTRADORES GLOBAIS E CONECTIVIDADE INICIAL
-    // =========================================================================
-
     match /admins/{uid} {
       allow get: if isVerifiedUser() && isValidId(uid) && (request.auth.uid == uid || isMasterAdmin());
       allow list: if isMasterAdmin();
@@ -556,10 +536,6 @@ service cloud.firestore {
       allow get: if isVerifiedUser();
       allow list, create, update, delete: if false;
     }
-
-    // =========================================================================
-    // 5. USUÁRIOS / EQUIPE ESCOLAR (/users/{userId})
-    // =========================================================================
 
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (
@@ -625,11 +601,7 @@ service cloud.firestore {
             && !normalizedBool(incoming(), 'isUniversal')
           )
           || isSelfSafeLoginUpdate(userId)
-          || (
-            ('role' in existing())
-            && existing().role == 'pendente'
-            && canSelfRequestAccess(userId, incoming())
-          )
+          || canSelfRequestAccess(userId, incoming())
         );
 
       allow delete: if isSignedIn()
@@ -647,10 +619,6 @@ service cloud.firestore {
           )
         );
     }
-
-    // =========================================================================
-    // 6. UNIDADES ESCOLARES E TODAS AS SUBCOLEÇÕES (/schools/{schoolId}/...)
-    // =========================================================================
 
     match /schools/{schoolId} {
       allow get: if isValidId(schoolId) && belongsToSchool(schoolId);
@@ -893,10 +861,6 @@ service cloud.firestore {
       }
     }
 
-    // =========================================================================
-    // 7. CADASTROS ESTRUTURAIS E ROTINA DIÁRIA TOP-LEVEL (ISOLADOS POR schoolId)
-    // =========================================================================
-
     match /classes/{classId} {
       allow get: if isValidId(classId) && (
         isMasterAdmin()
@@ -1110,10 +1074,6 @@ service cloud.firestore {
 
       allow delete: if isMasterAdmin() && isValidId(docId);
     }
-
-    // =========================================================================
-    // 8. TRILHA DE AUDITORIA IMUTÁVEL LGPD (/audit_logs/{logId})
-    // =========================================================================
 
     match /audit_logs/{logId} {
       allow get: if isValidId(logId) && (
