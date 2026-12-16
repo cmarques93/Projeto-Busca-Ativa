@@ -124,7 +124,7 @@ service cloud.firestore {
     }
 
     function hasUserDoc() {
-      return isVerifiedUser() && exists(userDocPath());
+      return isSignedIn() && exists(userDocPath());
     }
 
     function userDoc() {
@@ -153,12 +153,11 @@ service cloud.firestore {
     }
 
     function isActiveStaff() {
-      return isVerifiedUser()
+      return isSignedIn()
         && hasUserDoc()
         && isRecordActive(userDoc())
         && ('role' in userDoc())
-        && isValidRole(userDoc().role)
-        && userDoc().role != 'pendente';
+        && isSchoolAssignableRole(userDoc().role);
     }
 
     function userRole() {
@@ -301,6 +300,8 @@ service cloud.firestore {
         && isOptionalString(data, 'defaultSchoolId', 100)
         && isOptionalAnyString(data, 'area')
         && isOptionalAnyString(data, 'notes')
+        && isOptionalAnyString(data, 'statusAprovacao')
+        && isOptionalDateOrTimestamp(data, 'requestedAt')
         && isOptionalDateOrTimestamp(data, 'createdAt')
         && isOptionalDateOrTimestamp(data, 'updatedAt')
         && isOptionalDateOrTimestamp(data, 'lastLogin')
@@ -308,8 +309,6 @@ service cloud.firestore {
         && isOptionalDateOrTimestamp(data, 'renovadoEm')
         && isOptionalBool(data, 'active')
         && isOptionalBool(data, 'ativo')
-        && isOptionalString(data, 'statusAprovacao', 60)
-        && isOptionalString(data, 'requestedAt', 60)
         && isOptionalBool(data, 'isUniversal')
         && isOptionalBool(data, 'isAeeSpecialist')
         && isOptionalFlexibleYear(data, 'anoLetivo')
@@ -317,9 +316,9 @@ service cloud.firestore {
         && (!('disciplines' in data) || data.disciplines == null || data.disciplines is list || data.disciplines is map);
     }
 
-    // Auto-solicitação segura de acesso em /users/{uid} (sempre pendente, inativo e sem privilégios)
+    // Auto-solicitação de acesso (grava /users/{uid} estritamente como 'pendente' e active: false)
     function canSelfRequestAccess(userId, data) {
-      return isVerifiedUser()
+      return isSignedIn()
         && userId == request.auth.uid
         && ('uid' in data) && data.uid == request.auth.uid
         && ('email' in data) && data.email is string && data.email.lower() == authEmail()
@@ -328,11 +327,11 @@ service cloud.firestore {
         && (!('ativo' in data) || data.ativo == false)
         && !normalizedBool(data, 'isUniversal')
         && !normalizedBool(data, 'isAeeSpecialist')
-        && ('schoolId' in data) && isValidId(data.schoolId);
+        && ('schoolId' in data) && data.schoolId is string && data.schoolId.size() <= 100;
     }
 
     function isSelfSafeLoginUpdate(userId) {
-      return isVerifiedUser()
+      return isSignedIn()
         && userId == request.auth.uid
         && isRecordActive(existing())
         && ('email' in existing()) && existing().email is string && existing().email.lower() == authEmail()
@@ -563,7 +562,7 @@ service cloud.firestore {
     // =========================================================================
 
     match /users/{userId} {
-      allow get: if isVerifiedUser() && isValidId(userId) && (
+      allow get: if isSignedIn() && isValidId(userId) && (
         request.auth.uid == userId
         || (
           resource != null
@@ -584,7 +583,7 @@ service cloud.firestore {
       );
 
       allow list: if (
-          isVerifiedUser()
+          isSignedIn()
           && (
             resource.data.email == request.auth.token.email
             || resource.data.email == authEmail()
@@ -593,7 +592,7 @@ service cloud.firestore {
         || isMasterAdmin()
         || (isActiveStaff() && userSchoolId() != '' && resource.data.schoolId == userSchoolId());
 
-      allow create: if isVerifiedUser()
+      allow create: if isSignedIn()
         && isValidId(userId)
         && isValidUserPayload(incoming())
         && (
@@ -609,7 +608,7 @@ service cloud.firestore {
           || canSelfRequestAccess(userId, incoming())
         );
 
-      allow update: if isVerifiedUser()
+      allow update: if isSignedIn()
         && isValidId(userId)
         && isValidUserPayload(incoming())
         && (
@@ -633,7 +632,7 @@ service cloud.firestore {
           )
         );
 
-      allow delete: if isVerifiedUser()
+      allow delete: if isSignedIn()
         && isValidId(userId)
         && (
           isMasterAdmin()
