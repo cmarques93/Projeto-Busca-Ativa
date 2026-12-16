@@ -107,7 +107,7 @@ service cloud.firestore {
 
     function isValidRole(role) {
       return role is string
-        && role in ['super_admin', 'admin_escola', 'admin', 'gestao_paac', 'gestao', 'aoe', 'professor'];
+        && role in ['super_admin', 'admin_escola', 'admin', 'gestao_paac', 'gestao', 'aoe', 'professor', 'pendente'];
     }
 
     function isSchoolAssignableRole(role) {
@@ -157,7 +157,8 @@ service cloud.firestore {
         && hasUserDoc()
         && isRecordActive(userDoc())
         && ('role' in userDoc())
-        && isValidRole(userDoc().role);
+        && isValidRole(userDoc().role)
+        && userDoc().role != 'pendente';
     }
 
     function userRole() {
@@ -307,6 +308,8 @@ service cloud.firestore {
         && isOptionalDateOrTimestamp(data, 'renovadoEm')
         && isOptionalBool(data, 'active')
         && isOptionalBool(data, 'ativo')
+        && isOptionalString(data, 'statusAprovacao', 60)
+        && isOptionalString(data, 'requestedAt', 60)
         && isOptionalBool(data, 'isUniversal')
         && isOptionalBool(data, 'isAeeSpecialist')
         && isOptionalFlexibleYear(data, 'anoLetivo')
@@ -314,16 +317,18 @@ service cloud.firestore {
         && (!('disciplines' in data) || data.disciplines == null || data.disciplines is list || data.disciplines is map);
     }
 
-    // Vínculo seguro de 1º acesso no próprio /users/{uid} sem escalonamento de privilégios
-    function canSelfLinkPreRegisteredUser(userId, data) {
+    // Auto-solicitação segura de acesso em /users/{uid} (sempre pendente, inativo e sem privilégios)
+    function canSelfRequestAccess(userId, data) {
       return isVerifiedUser()
         && userId == request.auth.uid
         && ('uid' in data) && data.uid == request.auth.uid
         && ('email' in data) && data.email is string && data.email.lower() == authEmail()
-        && isRecordActive(data)
-        && ('role' in data) && isSchoolAssignableRole(data.role)
+        && ('role' in data) && data.role == 'pendente'
+        && ('active' in data) && data.active == false
+        && (!('ativo' in data) || data.ativo == false)
         && !normalizedBool(data, 'isUniversal')
-        && ('schoolId' in data) && data.schoolId is string && isValidId(data.schoolId);
+        && !normalizedBool(data, 'isAeeSpecialist')
+        && ('schoolId' in data) && isValidId(data.schoolId);
     }
 
     function isSelfSafeLoginUpdate(userId) {
@@ -338,22 +343,6 @@ service cloud.firestore {
         && (!('active' in existing()) || incoming().active == existing().active)
         && (!('ativo' in existing()) || incoming().ativo == existing().ativo)
         && (!('schoolId' in existing()) || incoming().schoolId == existing().schoolId)
-        && normalizedBool(incoming(), 'isAeeSpecialist') == normalizedBool(existing(), 'isAeeSpecialist')
-        && normalizedBool(incoming(), 'isUniversal') == normalizedBool(existing(), 'isUniversal');
-    }
-
-    function isSelfPreRegistrationLinkUpdate(userId) {
-      return isVerifiedUser()
-        && userId != request.auth.uid
-        && isRecordActive(existing())
-        && ('email' in existing()) && existing().email is string && existing().email.lower() == authEmail()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['uid', 'linkedToUid', 'updatedAt'])
-        && (!('uid' in incoming()) || incoming().uid == request.auth.uid)
-        && (!('linkedToUid' in incoming()) || incoming().linkedToUid == request.auth.uid)
-        && (!('role' in existing()) || incoming().role == existing().role)
-        && (!('schoolId' in existing()) || incoming().schoolId == existing().schoolId)
-        && (!('active' in existing()) || incoming().active == existing().active)
-        && (!('ativo' in existing()) || incoming().ativo == existing().ativo)
         && normalizedBool(incoming(), 'isAeeSpecialist') == normalizedBool(existing(), 'isAeeSpecialist')
         && normalizedBool(incoming(), 'isUniversal') == normalizedBool(existing(), 'isUniversal');
     }
@@ -617,7 +606,7 @@ service cloud.firestore {
             && isSchoolAssignableRole(incoming().role)
             && !normalizedBool(incoming(), 'isUniversal')
           )
-          || canSelfLinkPreRegisteredUser(userId, incoming())
+          || canSelfRequestAccess(userId, incoming())
         );
 
       allow update: if isVerifiedUser()
@@ -637,8 +626,11 @@ service cloud.firestore {
             && !normalizedBool(incoming(), 'isUniversal')
           )
           || isSelfSafeLoginUpdate(userId)
-          || isSelfPreRegistrationLinkUpdate(userId)
-          || canSelfLinkPreRegisteredUser(userId, incoming())
+          || (
+            ('role' in existing())
+            && existing().role == 'pendente'
+            && canSelfRequestAccess(userId, incoming())
+          )
         );
 
       allow delete: if isVerifiedUser()

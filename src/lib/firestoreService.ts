@@ -4,6 +4,7 @@ import {
   getDoc,
   getDocs,
   setDoc,
+  updateDoc,
   deleteDoc,
   writeBatch,
   getDocFromServer,
@@ -663,10 +664,13 @@ export const firestoreService = {
     }
   },
 
-  // === USERS (Isolamento por schoolId + Login Exclusivo Google + Vínculo Automático de UID) ===
-  async getUsers(schoolId?: string): Promise<UserAccount[]> {
+  // === USERS (Isolamento por schoolId + Login Exclusivo Google + Solicitação com Aprovação) ===
+  async getUsers(schoolId?: string, forceRefresh = false): Promise<UserAccount[]> {
     if (isDemoModeActive()) {
       return [...getDemoStore().users].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+    }
+    if (forceRefresh) {
+      invalidateCollectionCache('users');
     }
     const list = await querySchoolScopedCollection<UserAccount>(
       'users',
@@ -725,39 +729,32 @@ export const firestoreService = {
     displayName?: string | null,
     photoURL?: string | null
   ): Promise<{
+    status: 'authorized' | 'pending' | 'needs_request' | 'error';
     authorized: boolean;
     user?: UserAccount;
-    linkedNow?: boolean;
+    pendingUser?: UserAccount;
     firestoreDocId?: string;
-    reason?: 'not_registered' | 'inactive' | 'permission_denied' | 'connection_error' | 'error';
-    stage?: 'read_uid' | 'bootstrap_master' | 'query_email' | 'link_uid';
+    reason?: 'pending_approval' | 'needs_request' | 'permission_denied' | 'connection_error' | 'error';
+    stage?: 'read_uid' | 'bootstrap_master';
     stageLabel?: string;
     errorCode?: string;
     errorDetails?: string;
-    attemptedLinkInfo?: {
-      firestoreDocId?: string;
-      role?: string;
-      schoolId?: string;
-      linkedFromId?: string;
-      payloadSummary?: string;
-    };
   }> {
     const trimmedRawEmail = (rawEmail || '').trim();
     const normalizedEmail = normalizeEmail(trimmedRawEmail).trim().toLowerCase();
     if (!uid || !normalizedEmail) {
       return {
+        status: 'error',
         authorized: false,
-        reason: 'not_registered',
+        reason: 'error',
         stage: 'read_uid',
         stageLabel: 'validação do e-mail Google',
       };
     }
 
-    const STAGE_LABELS: Record<'read_uid' | 'bootstrap_master' | 'query_email' | 'link_uid', string> = {
-      read_uid: 'leitura do vínculo em users/{uid}',
-      bootstrap_master: 'criação do vínculo Master em users/{uid}',
-      query_email: 'busca de pré-cadastro em users',
-      link_uid: 'criação do vínculo users/{uid}',
+    const STAGE_LABELS: Record<'read_uid' | 'bootstrap_master', string> = {
+      read_uid: 'leitura do cadastro em users/{uid}',
+      bootstrap_master: 'criação do perfil Master em users/{uid}',
     };
 
     const nowIso = new Date().toISOString();
@@ -765,6 +762,7 @@ export const firestoreService = {
       photoURL && photoURL.trim().length > 0 && photoURL.trim().length <= 500
         ? photoURL.trim()
         : undefined;
+
     const roleLabelFor = (role: string): string => {
       switch (role) {
         case 'super_admin': return 'Proprietário / Admin Universal (SaaS)';
@@ -774,82 +772,53 @@ export const firestoreService = {
         case 'gestao': return 'Coordenação Pedagógica / PAAC';
         case 'aoe': return 'Agente de Organização Escolar (AOE)';
         case 'professor': return 'Professor(a) / Docente';
+        case 'pendente': return 'Aguardando Aprovação';
         default: return 'Usuário Escolar';
       }
     };
 
-    const isFirestoreTimestampLike = (val: unknown): boolean =>
-      val !== null &&
-      typeof val === 'object' &&
-      (typeof (val as any).toDate === 'function' ||
-        (typeof (val as any).seconds === 'number' && typeof (val as any).nanoseconds === 'number'));
-
-    const stripNullUndefinedAndTimestamps = (obj: Record<string, any>): Record<string, any> => {
-      const cleaned: Record<string, any> = {};
-      for (const [key, value] of Object.entries(obj)) {
-        if (value === undefined || value === null || isFirestoreTimestampLike(value)) continue;
-        cleaned[key] = value;
-      }
-      return cleaned;
-    };
-
-    const summarizePayloadFieldTypes = (payload: Record<string, unknown>): string =>
-      Object.entries(payload)
-        .map(([k, v]) => `${k}:${Array.isArray(v) ? 'array' : typeof v}`)
-        .join(', ');
-
-    const isAccountActive = (data: Partial<UserAccount>): boolean =>
-      data.active !== false && data.ativo !== false;
-
-    let currentStage: 'read_uid' | 'bootstrap_master' | 'query_email' | 'link_uid' = 'read_uid';
-    let attemptedLinkInfo:
-      | {
-          firestoreDocId?: string;
-          role?: string;
-          schoolId?: string;
-          linkedFromId?: string;
-          payloadSummary?: string;
-        }
-      | undefined;
+    let currentStage: 'read_uid' | 'bootstrap_master' = 'read_uid';
 
     try {
-      // 1. Verifica se já existe documento /users/{uid} vinculado ao usuário autenticado
+      // Consulta direta e exclusiva em /users/{uid}
       const uidRef = doc(db, 'users', uid);
       const uidSnap = await getDoc(uidRef);
+
       if (uidSnap.exists()) {
         const firestoreDocId = uidSnap.id;
         const data = uidSnap.data() as UserAccount;
-        const docEmail = normalizeEmail(data.email || data.username);
-        if (!isAccountActive(data)) {
+        const isPendingOrInactive =
+          data.role === 'pendente' ||
+          data.active === false ||
+          data.ativo === false ||
+          (data.active !== true && data.ativo !== true);
+
+        // Caso B — Documento existe e está pendente ou inativo (não grava audit_logs nem lê /schools)
+        if (isPendingOrInactive) {
           return {
+            status: 'pending',
             authorized: false,
-            reason: 'inactive',
+            reason: 'pending_approval',
             stage: 'read_uid',
             stageLabel: STAGE_LABELS.read_uid,
             firestoreDocId,
-            attemptedLinkInfo: {
-              firestoreDocId,
-              role: String(data.role ?? ''),
-              schoolId: String(data.schoolId ?? ''),
-              linkedFromId: String(data.linkedFromId ?? ''),
+            pendingUser: {
+              ...data,
+              id: uid,
+              uid,
+              name: data.name || displayName?.trim() || normalizedEmail.split('@')[0],
+              email: normalizedEmail,
+              username: data.username || normalizedEmail,
+              role: data.role || 'pendente',
+              roleLabel: data.roleLabel || roleLabelFor(data.role || 'pendente'),
+              schoolId: data.schoolId || DEFAULT_SCHOOL_ID,
+              active: false,
+              ativo: false,
             },
           };
         }
-        if (docEmail && docEmail.includes('@') && docEmail !== normalizedEmail && !isMasterAdminEmail(normalizedEmail)) {
-          return {
-            authorized: false,
-            reason: 'not_registered',
-            stage: 'read_uid',
-            stageLabel: STAGE_LABELS.read_uid,
-            firestoreDocId,
-            attemptedLinkInfo: {
-              firestoreDocId,
-              role: String(data.role ?? ''),
-              schoolId: String(data.schoolId ?? ''),
-              linkedFromId: String(data.linkedFromId ?? ''),
-            },
-          };
-        }
+
+        // Caso A — Documento existe e está ativo: atualiza metadados seguros de login em segundo plano e libera acesso
         const safeLoginPatch: Record<string, string> = {
           uid,
           email: normalizedEmail,
@@ -857,38 +826,44 @@ export const firestoreService = {
           updatedAt: nowIso,
         };
         if (!data.name && displayName?.trim()) {
-          safeLoginPatch.name = displayName.trim().slice(0, 200);
+          safeLoginPatch.name = displayName.trim().slice(0, 180);
         }
         if (safePhotoURL) {
           safeLoginPatch.photoURL = safePhotoURL;
         }
+
         const resolved: UserAccount = {
           ...data,
           id: uid,
           uid,
           name: data.name || displayName?.trim() || normalizedEmail.split('@')[0],
           email: normalizedEmail,
+          username: data.username || normalizedEmail,
           photoURL: safePhotoURL || data.photoURL,
-          updatedAt: nowIso,
+          roleLabel: data.roleLabel || roleLabelFor(data.role),
           active: true,
           ativo: true,
+          updatedAt: nowIso,
           lastLogin: nowIso,
         };
-        // Atualiza apenas campos permitidos em isSelfSafeLoginUpdate (['uid', 'lastLogin', 'email', 'name', 'photoURL', 'updatedAt'])
-        await setDoc(uidRef, stripNullUndefinedAndTimestamps(safeLoginPatch), { merge: true }).catch(err => {
-          console.warn('Aviso ao atualizar metadados de login em /users/{uid}:', err);
-        });
+
+        void setDoc(uidRef, safeLoginPatch, { merge: true }).catch(() => {});
         invalidateCollectionCache('users');
-        return { authorized: true, user: resolved, linkedNow: false, firestoreDocId };
+        return {
+          status: 'authorized',
+          authorized: true,
+          user: resolved,
+          firestoreDocId,
+        };
       }
 
-      // 2. Proprietário Master Global (bootstrap automático caso ainda não exista /users/{uid})
+      // Bootstrap automático exclusivo do Proprietário Master Global caso /users/{uid} ainda não exista
       if (isMasterAdminEmail(normalizedEmail)) {
         currentStage = 'bootstrap_master';
         const masterUser: UserAccount = {
           id: uid,
           uid,
-          name: (displayName?.trim() || 'Proprietário (Painel Master Global)').slice(0, 200),
+          name: (displayName?.trim() || 'Proprietário (Painel Master Global)').slice(0, 180),
           username: normalizedEmail,
           email: normalizedEmail,
           photoURL: safePhotoURL,
@@ -897,132 +872,38 @@ export const firestoreService = {
           active: true,
           ativo: true,
           isUniversal: true,
+          isAeeSpecialist: false,
           weeklyLimit: 32,
           disciplines: [],
           createdAt: nowIso,
           updatedAt: nowIso,
           lastLogin: nowIso,
         };
-        const cleanMasterPayload = stripNullUndefinedAndTimestamps(masterUser as Record<string, any>);
-        attemptedLinkInfo = {
-          firestoreDocId: uid,
-          role: String(cleanMasterPayload.role ?? ''),
-          schoolId: String(cleanMasterPayload.schoolId ?? ''),
-          linkedFromId: '',
-          payloadSummary: summarizePayloadFieldTypes(cleanMasterPayload),
-        };
+        const cleanMasterPayload = sanitizeForFirestore(masterUser) as Record<string, any>;
         await setDoc(uidRef, cleanMasterPayload, { merge: true });
         invalidateCollectionCache('users');
-        return { authorized: true, user: masterUser, linkedNow: true, firestoreDocId: uid };
-      }
-
-      // 3. Primeiro acesso: busca pré-cadastro ativo pelo e-mail Google normalizado em minúsculas
-      currentStage = 'query_email';
-      const qEmail = query(collection(db, 'users'), where('email', '==', normalizedEmail));
-      let snap = await getDocs(qEmail);
-
-      // Fallback legado caso o pré-cadastro antigo tenha sido gravado com maiúsculas idênticas ao token Google
-      if (snap.empty && trimmedRawEmail && trimmedRawEmail !== normalizedEmail) {
-        const qExact = query(collection(db, 'users'), where('email', '==', trimmedRawEmail));
-        snap = await getDocs(qExact);
-      }
-
-      const activeMatches: { firestoreDocId: string; data: UserAccount }[] = [];
-      let foundInactive = false;
-      let firstInactiveDocId: string | undefined;
-
-      snap.forEach(docSnap => {
-        const firestoreDocId = docSnap.id;
-        const data = docSnap.data() as UserAccount;
-        if (!isAccountActive(data)) {
-          foundInactive = true;
-          if (!firstInactiveDocId) firstInactiveDocId = firestoreDocId;
-        } else {
-          activeMatches.push({ firestoreDocId, data });
-        }
-      });
-
-      if (activeMatches.length === 0) {
         return {
-          authorized: false,
-          reason: foundInactive ? 'inactive' : 'not_registered',
-          stage: 'query_email',
-          stageLabel: STAGE_LABELS.query_email,
-          firestoreDocId: firstInactiveDocId,
-          attemptedLinkInfo: firstInactiveDocId
-            ? { firestoreDocId: firstInactiveDocId }
-            : undefined,
+          status: 'authorized',
+          authorized: true,
+          user: masterUser,
+          firestoreDocId: uid,
         };
       }
 
-      // Prioriza obrigatoriamente o documento ativo cujo ID real no Firestore (docSnap.id) seja diferente de user.uid
-      const nonUidMatches = activeMatches.filter(m => m.firestoreDocId !== uid);
-      const preMatch =
-        nonUidMatches.find(m => !m.data.uid && m.firestoreDocId.startsWith('usr-')) ||
-        nonUidMatches.find(m => !m.data.uid) ||
-        nonUidMatches[0] ||
-        activeMatches[0];
-      const firestoreDocId = preMatch.firestoreDocId;
-      const preData = preMatch.data as Record<string, any>;
-
-      // Montagem limpa e controlada (sem spread ...preData) contendo EXCLUSIVAMENTE os campos tipados esperados
-      // linkedFromId usa obrigatoriamente o ID real do snapshot (docSnap.id), nunca docSnap.data().id
-      const linkTimestampIso = new Date().toISOString();
-      const linkedPayload = {
-        id: uid,
-        uid,
-        linkedFromId: firestoreDocId,
-        name: String(preData.name || displayName || normalizedEmail).slice(0, 180),
-        email: normalizedEmail,
-        role: String(preData.role),
-        schoolId: String(preData.schoolId || 'ee-arlindo-silvestre'),
-        area: typeof preData.area === 'string' ? preData.area.slice(0, 120) : '',
-        weeklyLimit:
-          preData.weeklyLimit !== undefined &&
-          preData.weeklyLimit !== null &&
-          String(preData.weeklyLimit).trim() !== '' &&
-          Number.isFinite(Number(preData.weeklyLimit))
-            ? Number(preData.weeklyLimit)
-            : 32,
-        disciplines: Array.isArray(preData.disciplines)
-          ? preData.disciplines.map(String)
-          : [],
-        notes: typeof preData.notes === 'string' ? preData.notes.slice(0, 1000) : '',
-        active: true,
-        ativo: true,
-        isAeeSpecialist: preData.isAeeSpecialist === true,
-        isUniversal: preData.isUniversal === true,
-        createdAt: linkTimestampIso,
-        lastLogin: linkTimestampIso,
+      // Caso C — Documento /users/{uid} ainda não existe: exibe formulário de solicitação de acesso
+      return {
+        status: 'needs_request',
+        authorized: false,
+        reason: 'needs_request',
+        stage: 'read_uid',
+        stageLabel: STAGE_LABELS.read_uid,
       };
-
-      const linkedUser: UserAccount = {
-        ...linkedPayload,
-        role: linkedPayload.role as UserAccount['role'],
-        username: normalizedEmail,
-        roleLabel: roleLabelFor(linkedPayload.role),
-      };
-
-      attemptedLinkInfo = {
-        firestoreDocId,
-        role: linkedPayload.role,
-        schoolId: linkedPayload.schoolId,
-        linkedFromId: linkedPayload.linkedFromId,
-        payloadSummary: summarizePayloadFieldTypes(linkedPayload),
-      };
-
-      // Etapa 3: Grava EXCLUSIVAMENTE o vínculo definitivo em /users/{uid} (sem updateDoc/deleteDoc no pré-cadastro)
-      currentStage = 'link_uid';
-      await setDoc(doc(db, 'users', uid), linkedPayload);
-
-      invalidateCollectionCache('users');
-      return { authorized: true, user: linkedUser, linkedNow: true, firestoreDocId };
     } catch (e: any) {
       markQuotaExceededIfApplicable(e);
       const rawCode = String(e?.code || '').toLowerCase();
       const rawMsg = String(e?.message || e || '');
       const lowerMsg = rawMsg.toLowerCase();
-      console.error(`Erro ao validar e-mail Google no Firestore [${currentStage}]:`, e);
+      console.error(`Erro ao consultar /users/{uid} no Firestore [${currentStage}]:`, e);
 
       const isPermissionDenied =
         rawCode.includes('permission-denied') ||
@@ -1041,6 +922,7 @@ export const firestoreService = {
         lowerMsg.includes('network');
 
       return {
+        status: 'error',
         authorized: false,
         reason: isPermissionDenied
           ? 'permission_denied'
@@ -1051,9 +933,115 @@ export const firestoreService = {
         stageLabel: STAGE_LABELS[currentStage],
         errorCode: rawCode || currentStage,
         errorDetails: `${currentStage}: ${rawMsg}`,
-        firestoreDocId: attemptedLinkInfo?.firestoreDocId,
-        attemptedLinkInfo,
       };
+    }
+  },
+
+  /**
+   * Envia uma solicitação de acesso em /users/{uid} com role: 'pendente' e active: false.
+   * Executa EXCLUSIVAMENTE setDoc em /users/{uid}, sem gravação em audit_logs nem leitura de /schools.
+   */
+  async submitAccessRequest(params: {
+    uid: string;
+    name: string;
+    email: string;
+    schoolId: string;
+  }): Promise<UserAccount> {
+    const cleanUid = sanitizeDocId(params.uid);
+    const normalizedEmail = normalizeEmail(params.email).trim().toLowerCase();
+    const cleanName = params.name.trim().slice(0, 180);
+    const cleanSchoolId = sanitizeDocId(params.schoolId || DEFAULT_SCHOOL_ID);
+    const nowIso = new Date().toISOString();
+
+    const payload = {
+      id: cleanUid,
+      uid: cleanUid,
+      name: cleanName,
+      email: normalizedEmail,
+      role: 'pendente' as const,
+      schoolId: cleanSchoolId,
+      active: false,
+      ativo: false,
+      statusAprovacao: 'pendente',
+      isAeeSpecialist: false,
+      isUniversal: false,
+      createdAt: nowIso,
+      lastLogin: nowIso,
+    };
+
+    await setDoc(doc(db, 'users', cleanUid), payload);
+    invalidateCollectionCache('users');
+
+    return {
+      ...payload,
+      username: normalizedEmail,
+      roleLabel: 'Aguardando Aprovação',
+    };
+  },
+
+  /**
+   * Aprova uma solicitação pendente via updateDoc em /users/{uid}, ativando o acesso com perfil e escola definidos.
+   */
+  async approvePendingUserAccess(params: {
+    uid: string;
+    role: 'admin_escola' | 'gestao_paac' | 'professor' | 'aoe';
+    schoolId: string;
+    roleLabel: string;
+  }): Promise<void> {
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      const idx = store.users.findIndex(u => u.id === params.uid || u.uid === params.uid);
+      if (idx >= 0) {
+        store.users[idx] = {
+          ...store.users[idx],
+          role: params.role,
+          roleLabel: params.roleLabel,
+          schoolId: DEMO_SCHOOL_ID,
+          active: true,
+          ativo: true,
+          statusAprovacao: 'aprovado',
+          updatedAt: new Date().toISOString(),
+        };
+      }
+      return;
+    }
+
+    const cleanUid = sanitizeDocId(params.uid);
+    const cleanSchoolId = sanitizeDocId(params.schoolId || DEFAULT_SCHOOL_ID);
+    const path = `users/${cleanUid}`;
+    try {
+      await updateDoc(doc(db, 'users', cleanUid), {
+        role: params.role,
+        roleLabel: params.roleLabel,
+        schoolId: cleanSchoolId,
+        active: true,
+        ativo: true,
+        statusAprovacao: 'aprovado',
+        updatedAt: new Date().toISOString(),
+      });
+      invalidateCollectionCache('users');
+    } catch (e) {
+      handleFirestoreError(e, OperationType.UPDATE, path);
+    }
+  },
+
+  /**
+   * Recusa e remove (deleteDoc) uma solicitação de acesso pendente em /users/{uid}.
+   */
+  async rejectPendingUserAccess(uid: string): Promise<void> {
+    if (isDemoModeActive()) {
+      const store = getDemoStore();
+      store.users = store.users.filter(u => u.id !== uid && u.uid !== uid);
+      return;
+    }
+
+    const cleanUid = sanitizeDocId(uid);
+    const path = `users/${cleanUid}`;
+    try {
+      await deleteDoc(doc(db, 'users', cleanUid));
+      invalidateCollectionCache('users');
+    } catch (e) {
+      handleFirestoreError(e, OperationType.DELETE, path);
     }
   },
 

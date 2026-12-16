@@ -705,6 +705,19 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
   const [isResetAllLinksModalOpen, setIsResetAllLinksModalOpen] = useState(false);
   const [isResettingAllLinks, setIsResettingAllLinks] = useState(false);
 
+  // Estado do Painel de Aprovação de Solicitações de Acesso Pendentes
+  const [pendingDrafts, setPendingDrafts] = useState<
+    Record<
+      string,
+      {
+        role: 'admin_escola' | 'gestao_paac' | 'professor' | 'aoe';
+        schoolId: string;
+      }
+    >
+  >({});
+  const [processingPendingUid, setProcessingPendingUid] = useState<string | null>(null);
+  const [isRefreshingUsersList, setIsRefreshingUsersList] = useState(false);
+
   // Fechar modais do Gerenciador Central ao pressionar Esc
   useEffect(() => {
     const hasOpenModal = Boolean(
@@ -787,14 +800,39 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       }
     }).catch(() => {});
 
-    // 3. Usuários
-    firestoreService.getUsers().then(users => {
-      if (users && users.length > 0) {
+    // 3. Usuários (escopo multi-tenant: Master vê todas as unidades; Admin da Escola vê sua unidade)
+    const initialUsersSchoolId = isUniversalMaster
+      ? undefined
+      : activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID;
+    firestoreService.getUsers(initialUsersSchoolId).then(users => {
+      if (users) {
         setUsuarios(users);
         storageService.setUsers(users);
       }
     }).catch(() => {});
   }, []);
+
+  const handleRefreshUsersFromFirestore = async (forceRefresh = true) => {
+    setIsRefreshingUsersList(true);
+    try {
+      const targetUsersSchoolId = isUniversalMaster
+        ? undefined
+        : activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID;
+      const fetched = await firestoreService.getUsers(targetUsersSchoolId, forceRefresh);
+      setUsuarios(fetched);
+      storageService.setUsers(fetched);
+    } catch {
+      // mantém cache atual em caso de indisponibilidade transitória
+    } finally {
+      setIsRefreshingUsersList(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeSubTab === 'usuarios') {
+      void handleRefreshUsersFromFirestore(true);
+    }
+  }, [activeSubTab, activeSchoolId]);
 
   // ==========================================
   // HANDLERS: OCORRÊNCIAS (MOTIVOS, MEDIDAS, GRADE)
@@ -965,9 +1003,147 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     }
   };
 
+  const solicitacoesPendentes = useMemo(() => {
+    const targetSchool = activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID;
+    return usuarios
+      .filter(u => {
+        const isSuper = u.isUniversal || u.role === 'super_admin' || u.id === 'usr-master';
+        if (isSuper) return false;
+        const isPendingOrInactive =
+          u.role === 'pendente' || u.active === false || u.ativo === false;
+        if (!isPendingOrInactive) return false;
+        const userSchool = u.schoolId || DEFAULT_SCHOOL_ID;
+        return isUniversalMaster ? true : userSchool === targetSchool;
+      })
+      .sort((a, b) => {
+        const aIsPend = a.role === 'pendente' ? 0 : 1;
+        const bIsPend = b.role === 'pendente' ? 0 : 1;
+        if (aIsPend !== bIsPend) return aIsPend - bIsPend;
+        return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+      });
+  }, [usuarios, activeSchoolId, currentUser.schoolId, isUniversalMaster]);
+
+  const getPendingDraft = (
+    u: UserAccount
+  ): {
+    role: 'admin_escola' | 'gestao_paac' | 'professor' | 'aoe';
+    schoolId: string;
+  } => {
+    const existingDraft = pendingDrafts[u.id];
+    if (existingDraft) return existingDraft;
+    const defaultRole: 'admin_escola' | 'gestao_paac' | 'professor' | 'aoe' =
+      u.role === 'admin_escola' || u.role === 'admin'
+        ? 'admin_escola'
+        : u.role === 'gestao_paac'
+        ? 'gestao_paac'
+        : u.role === 'aoe'
+        ? 'aoe'
+        : 'professor';
+    const defaultSchool = isUniversalMaster
+      ? u.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID
+      : currentUser.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID;
+    return { role: defaultRole, schoolId: defaultSchool };
+  };
+
+  const updatePendingDraft = (
+    u: UserAccount,
+    patch: Partial<{
+      role: 'admin_escola' | 'gestao_paac' | 'professor' | 'aoe';
+      schoolId: string;
+    }>
+  ) => {
+    setPendingDrafts(prev => {
+      const current = prev[u.id] || getPendingDraft(u);
+      return {
+        ...prev,
+        [u.id]: { ...current, ...patch },
+      };
+    });
+  };
+
+  const handleApprovePendingUser = async (target: UserAccount) => {
+    const draft = getPendingDraft(target);
+    const resolvedSchoolId = isUniversalMaster
+      ? draft.schoolId || target.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID
+      : currentUser.schoolId || target.schoolId || activeSchoolId || DEFAULT_SCHOOL_ID;
+    const roleLabel = getRoleLabel(draft.role);
+    const targetUid = target.uid || target.id;
+
+    setProcessingPendingUid(target.id);
+    try {
+      await firestoreService.approvePendingUserAccess({
+        uid: targetUid,
+        role: draft.role,
+        schoolId: resolvedSchoolId,
+        roleLabel,
+      });
+
+      const updatedAt = new Date().toISOString();
+      const nextList = usuarios.map(u =>
+        u.id === target.id
+          ? {
+              ...u,
+              role: draft.role,
+              roleLabel,
+              schoolId: resolvedSchoolId,
+              active: true,
+              ativo: true,
+              statusAprovacao: 'aprovado',
+              updatedAt,
+            }
+          : u
+      );
+      setUsuarios(nextList);
+      storageService.setUsers(nextList);
+      setPendingDrafts(prev => {
+        const copy = { ...prev };
+        delete copy[target.id];
+        return copy;
+      });
+      onRefresh();
+      showToast(
+        `Acesso aprovado para ${target.name} como ${roleLabel}!`,
+        'sucesso'
+      );
+    } catch (err: any) {
+      showToast(
+        'Erro ao aprovar solicitação de acesso: ' + (err?.message || 'verifique as permissões.'),
+        'erro'
+      );
+    } finally {
+      setProcessingPendingUid(null);
+    }
+  };
+
+  const handleRejectPendingUser = async (target: UserAccount) => {
+    const targetUid = target.uid || target.id;
+    setProcessingPendingUid(target.id);
+    try {
+      await firestoreService.rejectPendingUserAccess(targetUid);
+      const nextList = usuarios.filter(u => u.id !== target.id);
+      setUsuarios(nextList);
+      storageService.setUsers(nextList);
+      setPendingDrafts(prev => {
+        const copy = { ...prev };
+        delete copy[target.id];
+        return copy;
+      });
+      onRefresh();
+      showToast(`Solicitação de ${target.name} recusada e removida.`, 'sucesso');
+    } catch (err: any) {
+      showToast(
+        'Erro ao recusar solicitação de acesso: ' + (err?.message || 'tente novamente.'),
+        'erro'
+      );
+    } finally {
+      setProcessingPendingUid(null);
+    }
+  };
+
   const usuariosFiltrados = useMemo(() => {
     const targetSchool = activeSchoolId || currentUser.schoolId || DEFAULT_SCHOOL_ID;
     return usuarios.filter(u => {
+      if (u.role === 'pendente') return false;
       const isSuper = u.isUniversal || u.role === 'super_admin' || u.id === 'usr-master';
       if (isSuper && !isUniversalMaster) {
         return false;
@@ -1010,7 +1186,13 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
     setEditingUserAccount(userAcc);
     setFormUserName(userAcc.name || '');
     setFormUserEmail(userAcc.email || '');
-    setFormUserRole(userAcc.role === 'admin' ? 'admin_escola' : userAcc.role);
+    setFormUserRole(
+      userAcc.role === 'admin'
+        ? 'admin_escola'
+        : userAcc.role === 'pendente'
+        ? 'professor'
+        : userAcc.role
+    );
     const resolvedSchoolId =
       userAcc.role === 'super_admin'
         ? (userAcc.defaultSchoolId || '')
@@ -3200,6 +3382,176 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       {/* ========================================================================= */}
       {activeSubTab === 'usuarios' && (
         <div className="space-y-5">
+          {/* BLOCO DESTACADO: SOLICITAÇÕES DE ACESSO PENDENTES */}
+          <div
+            className={`rounded-2xl border p-5 shadow-xs space-y-4 ${
+              solicitacoesPendentes.length > 0
+                ? 'bg-amber-50/80 border-amber-300'
+                : 'bg-white border-slate-200'
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm sm:text-base font-black text-slate-900 flex items-center gap-2 flex-wrap">
+                  <Clock
+                    className={`w-4 h-4 ${
+                      solicitacoesPendentes.length > 0 ? 'text-amber-600' : 'text-slate-400'
+                    }`}
+                  />
+                  <span>Solicitações de Acesso Pendentes</span>
+                  <span
+                    className={`text-xs px-2.5 py-0.5 rounded-full font-mono font-bold ${
+                      solicitacoesPendentes.length > 0
+                        ? 'bg-amber-200 text-amber-950'
+                        : 'bg-slate-100 text-slate-600'
+                    }`}
+                  >
+                    {solicitacoesPendentes.length} pendente(s)
+                  </span>
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Novos servidores que solicitaram acesso via Login com Google ou contas aguardando liberação. Defina o perfil e a unidade escolar para aprovar.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleRefreshUsersFromFirestore(true)}
+                disabled={isRefreshingUsersList}
+                className="self-start sm:self-auto px-3 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 font-bold text-xs rounded-xl inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${isRefreshingUsersList ? 'animate-spin text-indigo-600' : ''}`}
+                />
+                <span>Atualizar</span>
+              </button>
+            </div>
+
+            {solicitacoesPendentes.length === 0 ? (
+              <div className="rounded-xl bg-slate-50 border border-slate-200/80 px-4 py-3 text-xs text-slate-500 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                <span>Nenhuma solicitação de acesso pendente no momento.</span>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {solicitacoesPendentes.map(req => {
+                  const draft = getPendingDraft(req);
+                  const isBusyRow = processingPendingUid === req.id;
+                  const createdLabel = req.createdAt
+                    ? new Date(req.createdAt).toLocaleString('pt-BR', {
+                        day: '2-digit',
+                        month: '2-digit',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })
+                    : null;
+
+                  return (
+                    <div
+                      key={req.id}
+                      className="bg-white rounded-xl border border-amber-200 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 shadow-2xs"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-bold text-sm text-slate-900">{req.name}</span>
+                          <span
+                            className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${
+                              req.role === 'pendente'
+                                ? 'bg-amber-100 text-amber-900 border-amber-300'
+                                : 'bg-rose-50 text-rose-800 border-rose-200'
+                            }`}
+                          >
+                            {req.role === 'pendente' ? 'Solicitação Nova' : 'Inativo / Pendente'}
+                          </span>
+                        </div>
+                        <div className="text-xs font-mono text-indigo-700 break-all">
+                          {req.email || '(sem e-mail)'}
+                        </div>
+                        {createdLabel && (
+                          <div className="text-[11px] text-slate-400">
+                            Solicitado em {createdLabel}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 shrink-0">
+                        <div className="flex flex-col gap-1">
+                          <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                            Perfil
+                          </label>
+                          <select
+                            value={draft.role}
+                            disabled={isBusyRow}
+                            onChange={e =>
+                              updatePendingDraft(req, {
+                                role: e.target.value as
+                                  | 'admin_escola'
+                                  | 'gestao_paac'
+                                  | 'professor'
+                                  | 'aoe',
+                              })
+                            }
+                            className="px-2.5 py-2 text-xs font-bold border border-slate-300 rounded-xl bg-white text-slate-800 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden"
+                          >
+                            <option value="professor">Professor(a)</option>
+                            <option value="gestao_paac">Gestão / PAAC</option>
+                            <option value="aoe">AOE (Secretaria / Portaria)</option>
+                            <option value="admin_escola">Administrador da Escola</option>
+                          </select>
+                        </div>
+
+                        <div className="flex flex-col gap-1">
+                          <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                            Escola
+                          </label>
+                          <select
+                            value={draft.schoolId}
+                            disabled={isBusyRow || !isUniversalMaster}
+                            onChange={e =>
+                              updatePendingDraft(req, { schoolId: e.target.value })
+                            }
+                            className="px-2.5 py-2 text-xs font-bold border border-slate-300 rounded-xl bg-white text-slate-800 disabled:bg-slate-100 disabled:text-slate-600 focus:ring-2 focus:ring-indigo-500 focus:outline-hidden max-w-[240px]"
+                          >
+                            {allSchools.map(sch => (
+                              <option key={sch.id} value={sch.id}>
+                                {sch.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="flex items-center gap-2 sm:pt-4">
+                          <button
+                            type="button"
+                            disabled={isBusyRow}
+                            onClick={() => void handleApprovePendingUser(req)}
+                            className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:bg-emerald-300 text-white font-bold text-xs rounded-xl inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            {isBusyRow ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <UserCheck className="w-3.5 h-3.5" />
+                            )}
+                            <span>Aprovar Acesso</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusyRow}
+                            onClick={() => void handleRejectPendingUser(req)}
+                            className="px-3 py-2 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 border border-rose-200 font-bold text-xs rounded-xl inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                            <span>Recusar</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
           <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-black text-slate-900 flex items-center gap-2 flex-wrap">
@@ -3212,7 +3564,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                 </span>
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                O login é realizado exclusivamente com conta Google autenticada. Cadastre o e-mail Google de cada servidor; no primeiro acesso, o UID é vinculado automaticamente.
+                Aprove solicitações recebidas pelo Login com Google acima ou cadastre manualmente um servidor antecipadamente.
               </p>
             </div>
 

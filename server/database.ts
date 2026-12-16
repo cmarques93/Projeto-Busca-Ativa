@@ -883,6 +883,7 @@ export class SchoolDatabase {
       gestao_paac: 'Gestão / PAAC',
       aoe: 'AOE - Secretaria & Portaria',
       professor: 'Professor Regente',
+      pendente: 'Aguardando Aprovação',
     };
 
     const role = userData.role || 'professor';
@@ -942,6 +943,7 @@ export class SchoolDatabase {
         gestao_paac: 'Gestão / PAAC',
         aoe: 'AOE - Secretaria & Portaria',
         professor: 'Professor Regente',
+        pendente: 'Aguardando Aprovação',
       };
       // Impedir remover perfil de admin do usr-admin se não houver outro admin ativo
       if (user.id === 'usr-admin' && updates.role !== 'admin') {

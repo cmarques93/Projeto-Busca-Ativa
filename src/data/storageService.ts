@@ -82,6 +82,8 @@ export function getRoleLabel(role: UserRole): string {
       return 'Agente de Organização Escolar (AOE)';
     case 'professor':
       return 'Professor(a) / Docente';
+    case 'pendente':
+      return 'Aguardando Aprovação';
     default:
       return 'Usuário Escolar';
   }

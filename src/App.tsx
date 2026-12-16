@@ -3106,6 +3106,7 @@ export default function App() {
         onLoginSuccess={handleLoginSuccess}
         firebaseUser={firebaseUser}
         authReady={authReady}
+        schools={schools}
       />
     );
   }

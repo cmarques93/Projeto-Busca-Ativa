@@ -11,7 +11,8 @@ export type UserRole =
   | 'admin' // Sinônimo para Administrador Escolar
   | 'gestao_paac' // Coordenação Pedagógica / PAAC
   | 'aoe' // Agente de Organização Escolar (Portaria e Secretaria)
-  | 'professor'; // Professor(a) Regente
+  | 'professor' // Professor(a) Regente
+  | 'pendente'; // Solicitação de acesso aguardando aprovação da gestão/master
 
 export interface SchoolModulesConfig {
   diario?: boolean; // Diário de Classe & Chamada em tempo real
@@ -238,6 +239,8 @@ export interface UserAccount {
   lastLogin?: string;
   active: boolean;
   ativo?: boolean; // Espelho de compatibilidade com regras/consultas em português (sempre sincronizado com active)
+  statusAprovacao?: 'pendente' | 'aprovado' | 'recusado' | string; // Fluxo de solicitação e aprovação de acesso
+  requestedAt?: string; // Data/hora da solicitação de acesso
   notes?: string;
   schoolId?: string; // Vínculo da escola à qual pertence
   anoLetivo?: number; // Ano letivo de lotação do servidor (legados sem campo pertencem a 2026 via matchesAcademicYear)
