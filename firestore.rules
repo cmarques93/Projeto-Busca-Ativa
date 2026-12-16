@@ -297,7 +297,7 @@ service cloud.firestore {
         && isOptionalString(data, 'roleLabel', 120)
         && isOptionalString(data, 'schoolId', 100)
         && isOptionalString(data, 'defaultSchoolId', 100)
-        && isOptionalString(data, 'area', 500)
+        && isOptionalString(data, 'area', 200)
         && isOptionalString(data, 'notes', 10000)
         && isOptionalDateOrTimestamp(data, 'createdAt')
         && isOptionalDateOrTimestamp(data, 'updatedAt')

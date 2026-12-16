@@ -770,21 +770,10 @@ export const firestoreService = {
       return cleaned;
     };
 
-    const summarizePayloadFieldTypes = (payload: Record<string, unknown>): string => {
-      const summary: Record<string, string> = {};
-      for (const [key, value] of Object.entries(payload)) {
-        if (value === null) {
-          summary[key] = 'null';
-        } else if (Array.isArray(value)) {
-          summary[key] = `array(${value.length})`;
-        } else if (typeof value === 'string') {
-          summary[key] = `string(${value.length})`;
-        } else {
-          summary[key] = typeof value;
-        }
-      }
-      return JSON.stringify(summary);
-    };
+    const summarizePayloadFieldTypes = (payload: Record<string, unknown>): string =>
+      Object.entries(payload)
+        .map(([k, v]) => `${k}:${typeof v}`)
+        .join(', ');
 
     const isAccountActive = (data: Partial<UserAccount>): boolean =>
       data.active !== false && data.ativo !== false;
@@ -932,7 +921,7 @@ export const firestoreService = {
         email: normalizedEmail,
         role: String(preData.role),
         schoolId: String(preData.schoolId || 'ee-arlindo-silvestre'),
-        area: typeof preData.area === 'string' ? preData.area.slice(0, 80) : '',
+        area: typeof preData.area === 'string' ? preData.area.slice(0, 120) : '',
         weeklyLimit:
           preData.weeklyLimit !== undefined &&
           preData.weeklyLimit !== null &&
