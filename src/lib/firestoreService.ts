@@ -959,10 +959,28 @@ export const firestoreService = {
           const isPerm =
             rawCode.includes('permission-denied') ||
             rawMsg.toLowerCase().includes('missing or insufficient permissions');
+          const uidDocData = uidSnap.exists() ? (uidSnap.data() as Record<string, any>) : null;
+          const diagnosticInfo = {
+            uidDocExists: uidSnap.exists(),
+            uidDocRole: uidDocData?.role ?? null,
+            uidDocActive: uidDocData?.active ?? null,
+            preDocId,
+            preDocSummary: {
+              email: preData.email ?? null,
+              role: preData.role ?? null,
+              schoolId: preData.schoolId ?? null,
+              active: preData.active ?? null,
+              ativo: preData.ativo ?? null,
+              isUniversal: preData.isUniversal ?? null,
+              isAeeSpecialist: preData.isAeeSpecialist ?? null,
+              anoLetivo: preData.anoLetivo ?? null,
+            },
+            sentPayload: linkedPayload,
+          };
           console.error(
             `[Auth] Pré-cadastro ${preDocId} encontrado, mas setDoc em /users/${uid} falhou:`,
             linkErr,
-            linkedPayload
+            diagnosticInfo
           );
           return {
             kind: 'link_error',
@@ -970,7 +988,7 @@ export const firestoreService = {
             errorCode: rawCode || 'auto-link-error',
             errorMessage: rawMsg,
             isPermissionDenied: isPerm,
-            payload: linkedPayload,
+            payload: diagnosticInfo,
           };
         }
       };

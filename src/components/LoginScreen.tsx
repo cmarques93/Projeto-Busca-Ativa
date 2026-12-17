@@ -213,7 +213,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
           setErrorDiagnostic(
             buildDiagnostic(
               resolution.stage === 'auto_link_pre_reg'
-                ? `Pré-cadastro encontrado, mas houve falha de permissão ao vincular sua conta Google em users/{uid} (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules v4 está publicado no Firestore.`
+                ? `Pré-cadastro encontrado, mas houve falha de permissão ao vincular sua conta Google em users/{uid} (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules v5 está publicado no Firestore.`
                 : `Falha de permissão ao consultar o cadastro no banco de dados (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules atualizado foi publicado.`,
               rawEmail,
               failedStage,
@@ -833,6 +833,16 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                       {errorDiagnostic.errorCode ? ` (${errorDiagnostic.errorCode})` : ''}
                     </p>
                   </div>
+                  {errorDiagnostic.payloadJson && (
+                    <div className="rounded-xl bg-white/90 border border-rose-200 p-2.5 max-h-48 overflow-y-auto">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-rose-700 mb-1">
+                        Diagnóstico enviado (setDoc):
+                      </p>
+                      <pre className="text-[10px] font-mono text-rose-950 whitespace-pre-wrap break-all select-all">
+                        {errorDiagnostic.payloadJson}
+                      </pre>
+                    </div>
+                  )}
                 </div>
               </div>
             )}
