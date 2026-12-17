@@ -47,7 +47,7 @@ import {
   normalizeEmail,
 } from '../types';
 import { getRoleLabel, storageService } from '../data/storageService';
-import { firestoreService } from '../lib/firestoreService';
+import { firestoreService, buildDeterministicUserId } from '../lib/firestoreService';
 import { matchesAcademicYear } from '../lib/academicYearState';
 import { isDemoModeActive } from '../lib/demoSimulationStore';
 import {
@@ -636,7 +636,9 @@ export const YearTransitionTab: React.FC<YearTransitionTabProps> = ({
     try {
       const nowIso = new Date().toISOString();
       const createdClones: UserAccount[] = selectedUsers.map((src, idx) => ({
-        id: `usr-2027-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+        id: src.email
+          ? buildDeterministicUserId(src.email, 2027)
+          : `usr-2027-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
         name: src.name,
         username: normalizeEmail(src.email) || src.username,
         email: src.email ? normalizeEmail(src.email) : undefined,
@@ -768,7 +770,7 @@ export const YearTransitionTab: React.FC<YearTransitionTabProps> = ({
       const nowIso = new Date().toISOString();
       const payload: UserAccount = {
         ...(editing2027User || {
-          id: `usr-2027-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          id: buildDeterministicUserId(cleanEmail, 2027),
           createdAt: nowIso,
           active: true,
         }),

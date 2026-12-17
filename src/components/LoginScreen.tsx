@@ -202,17 +202,23 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         return;
       }
 
-      // Erro de consulta/permissão
+      // Erro de consulta/permissão (inclusive falha ao vincular pré-cadastro encontrado)
       if (resolution.status !== 'authorized' || !resolution.user) {
         setInfoMessage(null);
         const failedStage = resolution.stageLabel || activeStage;
+        const payloadJson = resolution.diagnosticPayload
+          ? JSON.stringify(resolution.diagnosticPayload)
+          : undefined;
         if (resolution.reason === 'permission_denied') {
           setErrorDiagnostic(
             buildDiagnostic(
-              `Falha de permissão ao consultar o cadastro no banco de dados (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules atualizado foi publicado.`,
+              resolution.stage === 'auto_link_pre_reg'
+                ? `Pré-cadastro encontrado, mas houve falha de permissão ao vincular sua conta Google em users/{uid} (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules v4 está publicado no Firestore.`
+                : `Falha de permissão ao consultar o cadastro no banco de dados (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules atualizado foi publicado.`,
               rawEmail,
               failedStage,
-              resolution.errorCode || 'permission-denied'
+              resolution.errorCode || 'permission-denied',
+              payloadJson
             )
           );
         } else {
@@ -221,7 +227,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               `Falha de conexão ao consultar cadastro no banco (${resolution.errorCode || 'erro de comunicação'}). Tente novamente em instantes.`,
               rawEmail,
               failedStage,
-              resolution.errorCode || 'connection-error'
+              resolution.errorCode || 'connection-error',
+              payloadJson
             )
           );
         }

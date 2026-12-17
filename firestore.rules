@@ -1,5 +1,5 @@
 rules_version = '2';
-// VERSAO ATUALIZADA v3: PRE-CADASTRO AUTO-VINCULO + SOLICITACAO DE ACESSO
+// VERSAO ATUALIZADA v4: PRE-CADASTRO AUTO-VINCULO (GET + LIST) + SOLICITACAO DE ACESSO
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -585,13 +585,8 @@ service cloud.firestore {
         )
       );
 
-      allow list: if (
-          isSignedIn()
-          && (
-            resource.data.email == request.auth.token.email
-            || resource.data.email == authEmail()
-          )
-        )
+      allow list: if (isSignedIn() && resource.data.email == request.auth.token.email.lower())
+        || (isSignedIn() && resource.data.email == request.auth.token.email)
         || isMasterAdmin()
         || (isActiveStaff() && userSchoolId() != '' && resource.data.schoolId == userSchoolId());
 

@@ -735,10 +735,12 @@ export const firestoreService = {
     pendingUser?: UserAccount;
     firestoreDocId?: string;
     reason?: 'pending_approval' | 'needs_request' | 'permission_denied' | 'connection_error' | 'error';
-    stage?: 'read_uid' | 'bootstrap_master';
+    stage?: 'read_uid' | 'bootstrap_master' | 'auto_link_pre_reg';
     stageLabel?: string;
     errorCode?: string;
     errorDetails?: string;
+    diagnosticPayload?: Record<string, any>;
+    autoLinkWarning?: string;
   }> {
     const trimmedRawEmail = (rawEmail || '').trim();
     const normalizedEmail = normalizeEmail(trimmedRawEmail).trim().toLowerCase();
@@ -752,9 +754,10 @@ export const firestoreService = {
       };
     }
 
-    const STAGE_LABELS: Record<'read_uid' | 'bootstrap_master', string> = {
+    const STAGE_LABELS: Record<'read_uid' | 'bootstrap_master' | 'auto_link_pre_reg', string> = {
       read_uid: 'leitura do cadastro em users/{uid}',
       bootstrap_master: 'criação do perfil Master em users/{uid}',
+      auto_link_pre_reg: 'vinculação automática do pré-cadastro em users/{uid}',
     };
 
     const nowIso = new Date().toISOString();
@@ -777,7 +780,7 @@ export const firestoreService = {
       }
     };
 
-    let currentStage: 'read_uid' | 'bootstrap_master' = 'read_uid';
+    let currentStage: 'read_uid' | 'bootstrap_master' | 'auto_link_pre_reg' = 'read_uid';
 
     try {
       // Consulta direta e exclusiva em /users/{uid}
@@ -793,98 +796,182 @@ export const firestoreService = {
         'professor',
       ]);
 
-      const tryAutoLinkPreRegisteredUser = async (): Promise<{
-        user: UserAccount;
-        firestoreDocId: string;
-      } | null> => {
-        try {
-          const emailQuery = query(
-            collection(db, 'users'),
-            where('email', '==', normalizedEmail)
-          );
-          const snap = await getDocs(emailQuery);
-          if (snap.empty) return null;
-
-          const candidates = snap.docs
-            .map(docSnap => ({
-              firestoreDocId: docSnap.id,
-              data: docSnap.data() as UserAccount,
-            }))
-            .filter(({ firestoreDocId, data }) => {
-              if (!firestoreDocId || firestoreDocId === uid) return false;
-              if (data.isUniversal === true || data.role === 'super_admin') return false;
-              if (!data.role || !SCHOOL_ASSIGNABLE_ROLES.has(data.role)) return false;
-              const activeOk =
-                (data.active === true || data.ativo === true) &&
-                data.active !== false &&
-                data.ativo !== false;
-              if (!activeOk) return false;
-              return Boolean(data.schoolId && String(data.schoolId).trim().length > 0);
-            })
-            .sort((a, b) => {
-              const yearA = Number(a.data.anoLetivo) || 2026;
-              const yearB = Number(b.data.anoLetivo) || 2026;
-              if (yearA !== yearB) return yearB - yearA;
-              return String(b.data.updatedAt || b.data.createdAt || '').localeCompare(
-                String(a.data.updatedAt || a.data.createdAt || '')
-              );
-            });
-
-          const chosen = candidates[0];
-          if (!chosen) return null;
-
-          const preDocId = chosen.firestoreDocId;
-          const preData = chosen.data;
-          const resolvedSchoolId = String(preData.schoolId || DEFAULT_SCHOOL_ID).trim();
-          const resolvedRole = preData.role;
-          const resolvedRoleLabel = preData.roleLabel || roleLabelFor(resolvedRole);
-          const resolvedAnoLetivo =
-            preData.anoLetivo !== undefined && preData.anoLetivo !== null && String(preData.anoLetivo).trim() !== ''
-              ? Number(preData.anoLetivo) || 2027
-              : 2027;
-          const resolvedDisciplines = Array.isArray(preData.disciplines)
-            ? preData.disciplines.map(String)
-            : [];
-
-          const linkedPayload: Record<string, any> = {
-            id: uid,
-            uid,
-            linkedFromId: preDocId,
-            name: (preData.name || displayName?.trim() || normalizedEmail.split('@')[0]).slice(0, 180),
-            username: preData.username || normalizedEmail,
-            email: normalizedEmail,
-            role: resolvedRole,
-            roleLabel: resolvedRoleLabel,
-            schoolId: resolvedSchoolId,
-            active: true,
-            ativo: true,
-            statusAprovacao: 'aprovado',
-            isUniversal: false,
-            isAeeSpecialist: preData.isAeeSpecialist === true,
-            anoLetivo: resolvedAnoLetivo,
-            disciplines: resolvedDisciplines,
-            createdAt: preData.createdAt || nowIso,
-            updatedAt: nowIso,
-            lastLogin: nowIso,
+      type AutoLinkOutcome =
+        | { kind: 'linked'; user: UserAccount; firestoreDocId: string }
+        | { kind: 'not_found'; warning?: string }
+        | {
+            kind: 'link_error';
+            preDocId: string;
+            errorCode: string;
+            errorMessage: string;
+            isPermissionDenied: boolean;
+            payload: Record<string, any>;
           };
-          if (safePhotoURL) linkedPayload.photoURL = safePhotoURL;
-          if (preData.area) linkedPayload.area = String(preData.area);
-          if (preData.weeklyLimit !== undefined && preData.weeklyLimit !== null) {
-            linkedPayload.weeklyLimit = Number(preData.weeklyLimit) || 32;
-          }
-          if (preData.notes) linkedPayload.notes = String(preData.notes);
 
+      const isEligiblePreReg = (firestoreDocId: string, data: UserAccount): boolean => {
+        if (!firestoreDocId || firestoreDocId === uid) return false;
+        if (data.isUniversal === true || data.role === 'super_admin') return false;
+        if (!data.role || !SCHOOL_ASSIGNABLE_ROLES.has(data.role)) return false;
+        const emailMatch =
+          typeof data.email === 'string' &&
+          normalizeEmail(data.email).trim().toLowerCase() === normalizedEmail;
+        if (!emailMatch) return false;
+        const activeOk =
+          (data.active === true || data.ativo === true) &&
+          data.active !== false &&
+          data.ativo !== false;
+        if (!activeOk) return false;
+        return Boolean(data.schoolId && String(data.schoolId).trim().length > 0);
+      };
+
+      const tryAutoLinkPreRegisteredUser = async (): Promise<AutoLinkOutcome> => {
+        const foundMap = new Map<string, UserAccount>();
+        let queryErrorNote: string | undefined;
+
+        // Estratégia 1 (Principal): leitura direta por IDs determinísticos via allow get (não depende de allow list nem de índice)
+        const deterministicIds = Array.from(
+          new Set([
+            buildDeterministicUserId(normalizedEmail, 2027),
+            buildDeterministicUserId(normalizedEmail, 2026),
+            buildDeterministicUserId(normalizedEmail, 2028),
+            buildDeterministicUserId(normalizedEmail, 2025),
+          ])
+        ).filter(id => Boolean(id) && id !== uid);
+
+        await Promise.all(
+          deterministicIds.map(async candidateId => {
+            try {
+              const snap = await getDoc(doc(db, 'users', candidateId));
+              if (snap.exists()) {
+                foundMap.set(snap.id, snap.data() as UserAccount);
+              }
+            } catch {
+              // Se o documento determinístico não existir, allow get retorna permission-denied — esperado e ignorado por candidato
+            }
+          })
+        );
+
+        // Estratégia 2 (Fallback): consulta por e-mail para pré-cadastros com ID não determinístico (ex.: usr-2027-...)
+        const hasEligibleFromGet = Array.from(foundMap.entries()).some(([id, d]) =>
+          isEligiblePreReg(id, d)
+        );
+        if (!hasEligibleFromGet) {
+          const emailVariants = Array.from(
+            new Set([normalizedEmail, trimmedRawEmail].filter(Boolean))
+          );
+          for (const emailVal of emailVariants) {
+            try {
+              const emailQuery = query(
+                collection(db, 'users'),
+                where('email', '==', emailVal)
+              );
+              const snap = await getDocs(emailQuery);
+              snap.docs.forEach(docSnap => {
+                foundMap.set(docSnap.id, docSnap.data() as UserAccount);
+              });
+              if (!snap.empty) break;
+            } catch (qErr: any) {
+              const qCode = String(qErr?.code || qErr?.message || 'query-error');
+              queryErrorNote = `Consulta por e-mail (${emailVal}) retornou ${qCode}`;
+              console.warn('[Auth] Fallback query de pré-cadastro falhou:', qErr);
+            }
+          }
+        }
+
+        const candidates = Array.from(foundMap.entries())
+          .map(([firestoreDocId, data]) => ({ firestoreDocId, data }))
+          .filter(({ firestoreDocId, data }) => isEligiblePreReg(firestoreDocId, data))
+          .sort((a, b) => {
+            const yearA = Number(a.data.anoLetivo) || 2026;
+            const yearB = Number(b.data.anoLetivo) || 2026;
+            if (yearA !== yearB) return yearB - yearA;
+            return String(b.data.updatedAt || b.data.createdAt || '').localeCompare(
+              String(a.data.updatedAt || a.data.createdAt || '')
+            );
+          });
+
+        const chosen = candidates[0];
+        if (!chosen) {
+          return { kind: 'not_found', warning: queryErrorNote };
+        }
+
+        const preDocId = chosen.firestoreDocId;
+        const preData = chosen.data;
+        const resolvedSchoolId = String(preData.schoolId || DEFAULT_SCHOOL_ID).trim();
+        const resolvedRole = preData.role;
+        const resolvedRoleLabel = preData.roleLabel || roleLabelFor(resolvedRole);
+        const resolvedAnoLetivo =
+          preData.anoLetivo !== undefined &&
+          preData.anoLetivo !== null &&
+          String(preData.anoLetivo).trim() !== ''
+            ? Number(preData.anoLetivo) || 2027
+            : 2027;
+        const resolvedDisciplines = Array.isArray(preData.disciplines)
+          ? preData.disciplines.map(String)
+          : [];
+        const safeCreatedAt =
+          typeof preData.createdAt === 'string' || typeof preData.createdAt === 'number'
+            ? preData.createdAt
+            : nowIso;
+
+        const linkedPayload: Record<string, any> = {
+          id: uid,
+          uid,
+          linkedFromId: preDocId,
+          name: String(preData.name || displayName?.trim() || normalizedEmail.split('@')[0]).slice(0, 180),
+          username: String(preData.username || normalizedEmail),
+          email: normalizedEmail,
+          role: resolvedRole,
+          roleLabel: String(resolvedRoleLabel),
+          schoolId: resolvedSchoolId,
+          active: true,
+          ativo: true,
+          statusAprovacao: 'aprovado',
+          isUniversal: false,
+          isAeeSpecialist: preData.isAeeSpecialist === true,
+          anoLetivo: resolvedAnoLetivo,
+          disciplines: resolvedDisciplines,
+          createdAt: safeCreatedAt,
+          updatedAt: nowIso,
+          lastLogin: nowIso,
+        };
+        if (safePhotoURL) linkedPayload.photoURL = safePhotoURL;
+        if (preData.area) linkedPayload.area = String(preData.area);
+        if (preData.weeklyLimit !== undefined && preData.weeklyLimit !== null) {
+          linkedPayload.weeklyLimit = Number(preData.weeklyLimit) || 32;
+        }
+        if (preData.notes) linkedPayload.notes = String(preData.notes);
+
+        currentStage = 'auto_link_pre_reg';
+        try {
           // Executa EXCLUSIVAMENTE setDoc em /users/{uid} (nunca updateDoc no documento provisório preDocId)
           await setDoc(uidRef, linkedPayload);
           invalidateCollectionCache('users');
 
           return {
+            kind: 'linked',
             user: linkedPayload as UserAccount,
             firestoreDocId: uid,
           };
-        } catch (linkErr) {
-          console.warn('[Auth] Auto-vínculo de pré-cadastro indisponível, seguindo fluxo padrão:', linkErr);
-          return null;
+        } catch (linkErr: any) {
+          const rawCode = String(linkErr?.code || '').toLowerCase();
+          const rawMsg = String(linkErr?.message || linkErr || '');
+          const isPerm =
+            rawCode.includes('permission-denied') ||
+            rawMsg.toLowerCase().includes('missing or insufficient permissions');
+          console.error(
+            `[Auth] Pré-cadastro ${preDocId} encontrado, mas setDoc em /users/${uid} falhou:`,
+            linkErr,
+            linkedPayload
+          );
+          return {
+            kind: 'link_error',
+            preDocId,
+            errorCode: rawCode || 'auto-link-error',
+            errorMessage: rawMsg,
+            isPermissionDenied: isPerm,
+            payload: linkedPayload,
+          };
         }
       };
 
@@ -901,13 +988,25 @@ export const firestoreService = {
         // Só tenta auto-vínculo se ainda estiver em 'pendente' (nunca reativa conta já aprovada e desativada pelo Admin)
         if (isPendingOrInactive) {
           if (data.role === 'pendente') {
-            const autoLinked = await tryAutoLinkPreRegisteredUser();
-            if (autoLinked) {
+            const outcome = await tryAutoLinkPreRegisteredUser();
+            if (outcome.kind === 'linked') {
               return {
                 status: 'authorized',
                 authorized: true,
-                user: autoLinked.user,
-                firestoreDocId: autoLinked.firestoreDocId,
+                user: outcome.user,
+                firestoreDocId: outcome.firestoreDocId,
+              };
+            }
+            if (outcome.kind === 'link_error') {
+              return {
+                status: 'error',
+                authorized: false,
+                reason: outcome.isPermissionDenied ? 'permission_denied' : 'connection_error',
+                stage: 'auto_link_pre_reg',
+                stageLabel: `vinculação automática do pré-cadastro (${outcome.preDocId}) em users/${uid}`,
+                errorCode: outcome.errorCode,
+                errorDetails: outcome.errorMessage,
+                diagnosticPayload: outcome.payload,
               };
             }
           }
@@ -1008,13 +1107,25 @@ export const firestoreService = {
       }
 
       // Verifica se já existe um pré-cadastro ativo criado pelo Admin/Master para este e-mail Google
-      const autoLinked = await tryAutoLinkPreRegisteredUser();
-      if (autoLinked) {
+      const outcome = await tryAutoLinkPreRegisteredUser();
+      if (outcome.kind === 'linked') {
         return {
           status: 'authorized',
           authorized: true,
-          user: autoLinked.user,
-          firestoreDocId: autoLinked.firestoreDocId,
+          user: outcome.user,
+          firestoreDocId: outcome.firestoreDocId,
+        };
+      }
+      if (outcome.kind === 'link_error') {
+        return {
+          status: 'error',
+          authorized: false,
+          reason: outcome.isPermissionDenied ? 'permission_denied' : 'connection_error',
+          stage: 'auto_link_pre_reg',
+          stageLabel: `vinculação automática do pré-cadastro (${outcome.preDocId}) em users/${uid}`,
+          errorCode: outcome.errorCode,
+          errorDetails: outcome.errorMessage,
+          diagnosticPayload: outcome.payload,
         };
       }
 
@@ -1025,6 +1136,7 @@ export const firestoreService = {
         reason: 'needs_request',
         stage: 'read_uid',
         stageLabel: STAGE_LABELS.read_uid,
+        autoLinkWarning: outcome.warning,
       };
     } catch (e: any) {
       markQuotaExceededIfApplicable(e);
