@@ -1440,10 +1440,10 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
       showToast(
         (editingUserAccount
           ? `Cadastro de ${accountPayload.name} atualizado com sucesso${targetAccountYear ? ` (Ano Letivo ${targetAccountYear})` : ''}!`
-          : `Acesso pré-criado para ${accountPayload.name} (${cleanEmail}) no Ano Letivo ${targetAccountYear || 2027}! No 1º login com Google, o acesso será liberado automaticamente.`) +
+          : `Usuário ${accountPayload.name} (${cleanEmail}) cadastrado no Ano Letivo ${targetAccountYear || 2027}!`) +
           autoLinkSummary,
         'sucesso',
-        autoLinkSummary ? 7000 : 5000
+        autoLinkSummary ? 7000 : 4000
       );
     } catch (err: any) {
       showToast('Erro ao salvar usuário: ' + (err?.message || 'tente novamente.'), 'erro');
@@ -3753,7 +3753,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                 </span>
               </h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                Use <strong>Novo Usuário</strong> para pré-cadastrar professores e servidores (já vinculados ao Ano Letivo 2027) com acesso direto no 1º Login Google, sem precisar solicitar aprovação.
+                Aprove acima as solicitações recebidas pelo Login com Google (já vinculadas ao Ano Letivo 2027) ou gerencie as contas cadastradas abaixo.
               </p>
             </div>
 
@@ -4425,7 +4425,7 @@ export const SystemConfigManager: React.FC<SystemConfigManagerProps> = ({
                       </span>
                       <span className="block text-[10px] text-slate-500">
                         {formUserActive
-                          ? 'Entra direto no 1º Login Google (sem solicitar aprovação)'
+                          ? 'Conta autorizada a entrar com Google'
                           : 'Acesso bloqueado até ativação'}
                       </span>
                     </div>

@@ -202,23 +202,17 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
         return;
       }
 
-      // Erro de consulta/permissão (inclusive falha ao vincular pré-cadastro encontrado)
+      // Erro de consulta/permissão
       if (resolution.status !== 'authorized' || !resolution.user) {
         setInfoMessage(null);
         const failedStage = resolution.stageLabel || activeStage;
-        const payloadJson = resolution.diagnosticPayload
-          ? JSON.stringify(resolution.diagnosticPayload)
-          : undefined;
         if (resolution.reason === 'permission_denied') {
           setErrorDiagnostic(
             buildDiagnostic(
-              resolution.stage === 'auto_link_pre_reg'
-                ? `Pré-cadastro encontrado, mas houve falha de permissão ao vincular sua conta Google em users/{uid} (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules v5 está publicado no Firestore.`
-                : `Falha de permissão ao consultar o cadastro no banco de dados (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules atualizado foi publicado.`,
+              `Falha de permissão ao consultar o cadastro no banco de dados (${resolution.errorCode || 'permission-denied'}). Verifique se o arquivo firestore.rules atualizado foi publicado.`,
               rawEmail,
               failedStage,
-              resolution.errorCode || 'permission-denied',
-              payloadJson
+              resolution.errorCode || 'permission-denied'
             )
           );
         } else {
@@ -227,8 +221,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               `Falha de conexão ao consultar cadastro no banco (${resolution.errorCode || 'erro de comunicação'}). Tente novamente em instantes.`,
               rawEmail,
               failedStage,
-              resolution.errorCode || 'connection-error',
-              payloadJson
+              resolution.errorCode || 'connection-error'
             )
           );
         }
@@ -812,7 +805,7 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
                 Entre com sua conta Google
               </h2>
               <p className="text-xs text-slate-500 leading-relaxed">
-                Usuários pré-cadastrados pela escola ou já aprovados entram diretamente no painel. Novos servidores também podem solicitar acesso após autenticar com o Google.
+                Usuários já aprovados entram diretamente na unidade escolar. Novos servidores podem solicitar acesso logo após autenticar com o Google.
               </p>
             </div>
 

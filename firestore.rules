@@ -1,5 +1,5 @@
 rules_version = '2';
-// VERSAO ATUALIZADA v5: PRE-CADASTRO AUTO-VINCULO + SOLICITACAO DE ACESSO
+// VERSAO ATUALIZADA: SOLICITACAO DE ACESSO (ROLE: PENDENTE)
 service cloud.firestore {
   match /databases/{database}/documents {
 
@@ -317,35 +317,6 @@ service cloud.firestore {
         && ('schoolId' in data) && data.schoolId is string && data.schoolId.size() <= 100;
     }
 
-    function matchesPreRegisteredDoc(pre, data) {
-      return isRecordActive(pre)
-        && ('email' in pre) && pre.email is string && pre.email.trim().lower() == authEmail()
-        && ('role' in pre) && isSchoolAssignableRole(pre.role) && pre.role == data.role
-        && ('schoolId' in pre) && pre.schoolId is string && pre.schoolId.trim() == data.schoolId
-        && !normalizedBool(pre, 'isUniversal')
-        && normalizedBool(data, 'isAeeSpecialist') == normalizedBool(pre, 'isAeeSpecialist');
-    }
-
-    function matchesPreRegisteredDocById(linkedFromId, data) {
-      let prePath = /databases/$(database)/documents/users/$(linkedFromId);
-      return exists(prePath)
-        && matchesPreRegisteredDoc(get(prePath).data, data);
-    }
-
-    function canSelfLinkPreRegisteredUser(userId, data) {
-      return isSignedIn()
-        && userId == request.auth.uid
-        && ('uid' in data) && data.uid == request.auth.uid
-        && ('email' in data) && data.email is string && data.email.trim().lower() == authEmail()
-        && isRecordActive(data)
-        && ('role' in data) && isSchoolAssignableRole(data.role)
-        && !normalizedBool(data, 'isUniversal')
-        && ('schoolId' in data) && data.schoolId is string && data.schoolId.size() >= 1 && data.schoolId.size() <= 100
-        && ('linkedFromId' in data) && data.linkedFromId is string && isValidId(data.linkedFromId)
-        && data.linkedFromId != userId
-        && matchesPreRegisteredDocById(data.linkedFromId, data);
-    }
-
     function isSelfSafeLoginUpdate(userId) {
       return isSignedIn()
         && userId == request.auth.uid
@@ -600,7 +571,6 @@ service cloud.firestore {
         && isValidUserPayload(incoming())
         && (
           canSelfRequestAccess(userId, incoming())
-          || canSelfLinkPreRegisteredUser(userId, incoming())
           || isMasterAdmin()
           || (
             userId != 'usr-master'
@@ -617,7 +587,6 @@ service cloud.firestore {
         && isValidUserPayload(incoming())
         && (
           (('role' in existing()) && existing().role == 'pendente' && canSelfRequestAccess(userId, incoming()))
-          || (('role' in existing()) && existing().role == 'pendente' && canSelfLinkPreRegisteredUser(userId, incoming()))
           || isSelfSafeLoginUpdate(userId)
           || isMasterAdmin()
           || (
